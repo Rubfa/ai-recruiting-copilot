@@ -5,10 +5,12 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowRight,
+  Delete as DeleteIcon,
   DocumentAdd,
+  Edit,
   Plus,
   Refresh,
   Upload,
@@ -17,9 +19,9 @@ import {
 import PageHeader from '@/components/PageHeader.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import StatusPill from '@/components/StatusPill.vue'
-import { createJob, listInterviews, listJobs, listScreenings } from '@/api'
+import { createJob, deleteJob, listInterviews, listJobs, listScreenings, updateJob } from '@/api'
 import { errorMessage } from '@/api/client'
-import type { JobRecord, InterviewView, ScreeningRow } from '@/api/types'
+import type { CreateJobPayload, JobRecord, InterviewView, ScreeningRow } from '@/api/types'
 import { linesFromText, parseJdText } from '@/utils/jd'
 
 const router = useRouter()
@@ -37,6 +39,15 @@ const inputMode = ref<'paste' | 'upload'>('paste')
 const jdText = ref('')
 const uploadFileName = ref('')
 const uploadingJd = ref(false)
+/** 当前编辑的岗位 ID；为空表示新建岗位。 */
+const editingJobId = ref<string | null>(null)
+/** 归档中的岗位 ID（防重复点击并展示按钮 loading）。 */
+const archivingJobId = ref<string | null>(null)
+/** 表单未展示但编辑时必须原样保留的字段，避免 PUT 全量覆盖时丢失需求。 */
+const preserved = reactive({
+  job_family: '',
+  disqualifiers: [] as string[],
+})
 
 const form = reactive({
   job_id: '',
@@ -115,6 +126,7 @@ async function refresh(): Promise<void> {
 }
 
 function resetForm(): void {
+  editingJobId.value = null
   form.job_id = ''
   form.title = ''
   form.seniority = 'mid'
@@ -125,6 +137,8 @@ function resetForm(): void {
   form.nice_to_have_text = ''
   form.responsibilities_text = ''
   form.soft_skills_text = ''
+  preserved.job_family = ''
+  preserved.disqualifiers = []
   jdText.value = ''
   uploadFileName.value = ''
   formError.value = ''
@@ -134,6 +148,29 @@ function resetForm(): void {
 function openCreate(): void {
   resetForm()
   dialogVisible.value = true
+}
+
+/** 打开编辑弹窗：回填后端已存字段，并保留界面未展示的 job_family/disqualifiers。 */
+function openEdit(job: JobRecord): void {
+  resetForm()
+  editingJobId.value = job.job_id
+  form.job_id = job.job_id
+  form.title = job.title || ''
+  form.seniority = job.seniority || 'mid'
+  form.domain = job.domain || ''
+  form.years_required = job.years_required ?? null
+  form.min_degree = job.min_degree || 'bachelor'
+  form.must_have_text = (job.must_have || []).join('\n')
+  form.nice_to_have_text = (job.nice_to_have || []).join('\n')
+  form.responsibilities_text = (job.responsibilities || []).join('\n')
+  form.soft_skills_text = (job.soft_skills || []).join('\n')
+  preserved.job_family = job.job_family || ''
+  preserved.disqualifiers = [...(job.disqualifiers || [])]
+  dialogVisible.value = true
+}
+
+function handleDialogClosed(): void {
+  resetForm()
 }
 
 function applyParsedTextField(raw: string): void {
@@ -188,26 +225,67 @@ async function handleSubmit(): Promise<void> {
   }
   creating.value = true
   formError.value = ''
+  const editing = editingJobId.value
+  const payload: CreateJobPayload = {
+    job_id: editing || form.job_id.trim() || undefined,
+    title: form.title.trim(),
+    seniority: form.seniority,
+    domain: form.domain.trim(),
+    job_family: preserved.job_family || undefined,
+    years_required: form.years_required ?? null,
+    min_degree: form.min_degree,
+    must_have: linesFromText(form.must_have_text),
+    nice_to_have: linesFromText(form.nice_to_have_text),
+    responsibilities: linesFromText(form.responsibilities_text),
+    soft_skills: linesFromText(form.soft_skills_text),
+    disqualifiers: [...preserved.disqualifiers],
+  }
   try {
-    await createJob({
-      job_id: form.job_id.trim() || undefined,
-      title: form.title.trim(),
-      seniority: form.seniority,
-      domain: form.domain.trim(),
-      years_required: form.years_required ?? null,
-      min_degree: form.min_degree,
-      must_have: linesFromText(form.must_have_text),
-      nice_to_have: linesFromText(form.nice_to_have_text),
-      responsibilities: linesFromText(form.responsibilities_text),
-      soft_skills: linesFromText(form.soft_skills_text),
-    })
+    if (editing) {
+      await updateJob(editing, payload)
+      ElMessage.success('岗位已更新，后续筛选与报告将使用最新岗位要求。')
+    } else {
+      await createJob(payload)
+      ElMessage.success('岗位已创建，可继续上传简历发起筛选。')
+    }
     dialogVisible.value = false
-    ElMessage.success('岗位已创建，可继续上传简历发起筛选。')
     await refresh()
   } catch (err) {
-    formError.value = errorMessage(err, '创建岗位失败')
+    formError.value = errorMessage(err, editing ? '更新岗位失败' : '创建岗位失败')
   } finally {
     creating.value = false
+  }
+}
+
+/** 归档/删除岗位：无关联运行由后端物理删除，有关联运行则归档并保留历史审计链。 */
+async function handleArchive(job: JobRecord): Promise<void> {
+  if (archivingJobId.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认归档岗位「${job.title}」？若岗位已被锁版题单引用，后端会归档保留；否则将直接删除。已产生的筛选与报告记录仍保留（岗位被删除后标题可能仅按岗位 ID 回显）。`,
+      '归档岗位',
+      {
+        confirmButtonText: '归档岗位',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  archivingJobId.value = job.job_id
+  try {
+    const res = await deleteJob(job.job_id)
+    if (res.archived) {
+      ElMessage.success('岗位已归档（被锁版题单引用），历史筛选与报告记录保留。')
+    } else {
+      ElMessage.success('岗位已删除；已有筛选与报告记录仍保留。')
+    }
+    await refresh()
+  } catch (err) {
+    ElMessage.error(errorMessage(err, '归档岗位失败'))
+  } finally {
+    archivingJobId.value = null
   }
 }
 
@@ -295,7 +373,13 @@ onMounted(() => {
       </StatePanel>
 
       <ul v-else class="job-list" data-testid="job-list">
-        <li v-for="job in jobs" :key="job.job_id" class="job-card" :data-job-id="job.job_id">
+        <li
+          v-for="job in jobs"
+          :key="job.job_id"
+          class="job-card"
+          :data-job-id="job.job_id"
+          :data-testid="`job-card-${job.job_id}`"
+        >
           <div class="job-main">
             <div class="job-head">
               <h3 class="job-title">{{ job.title }}</h3>
@@ -327,9 +411,31 @@ onMounted(() => {
           </div>
           <div class="job-side">
             <span class="pipeline-note">{{ jobPipelineCount(job.job_id) }} 条筛选运行</span>
-            <el-button :icon="UploadFilled" size="small" @click="goUpload(job.job_id)">
-              上传简历
-            </el-button>
+            <div class="job-actions">
+              <el-button :icon="UploadFilled" size="small" @click="goUpload(job.job_id)">
+                上传简历
+              </el-button>
+              <el-button
+                :icon="Edit"
+                size="small"
+                :data-testid="`edit-job-${job.job_id}`"
+                @click="openEdit(job)"
+              >
+                编辑
+              </el-button>
+              <el-button
+                :icon="DeleteIcon"
+                size="small"
+                text
+                type="danger"
+                :loading="archivingJobId === job.job_id"
+                :disabled="Boolean(archivingJobId) && archivingJobId !== job.job_id"
+                :data-testid="`archive-job-${job.job_id}`"
+                @click="handleArchive(job)"
+              >
+                归档
+              </el-button>
+            </div>
           </div>
         </li>
       </ul>
@@ -389,10 +495,11 @@ onMounted(() => {
 
     <el-dialog
       v-model="dialogVisible"
-      title="新建岗位"
+      :title="editingJobId ? '编辑岗位' : '新建岗位'"
       width="min(720px, 92vw)"
       :close-on-click-modal="false"
       destroy-on-close
+      @closed="handleDialogClosed"
     >
       <div class="dialog-body">
         <div class="mode-switch" role="tablist" aria-label="JD 录入方式">
@@ -478,8 +585,15 @@ onMounted(() => {
             </el-select>
           </div>
           <div class="field">
-            <label for="job-id" class="field-label">岗位 ID（可选）</label>
-            <el-input id="job-id" v-model="form.job_id" placeholder="缺省自动生成 job-xxxxxxxx" />
+            <label for="job-id" class="field-label">
+              {{ editingJobId ? '岗位 ID（不可修改）' : '岗位 ID（可选）' }}
+            </label>
+            <el-input
+              id="job-id"
+              v-model="form.job_id"
+              :disabled="Boolean(editingJobId)"
+              :placeholder="editingJobId ? '岗位 ID 创建后不可修改' : '缺省自动生成 job-xxxxxxxx'"
+            />
           </div>
         </div>
 
@@ -495,13 +609,23 @@ onMounted(() => {
           <label for="job-resp" class="field-label">岗位职责（每行一条）</label>
           <el-input id="job-resp" v-model="form.responsibilities_text" type="textarea" :rows="2" />
         </div>
+        <div class="field">
+          <label for="job-soft" class="field-label">软技能要求（每行一条）</label>
+          <el-input
+            id="job-soft"
+            v-model="form.soft_skills_text"
+            type="textarea"
+            :rows="2"
+            placeholder="例如：跨团队沟通与推动能力"
+          />
+        </div>
 
         <p v-if="formError" class="form-error" role="alert">{{ formError }}</p>
       </div>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="creating" data-testid="submit-job-btn" @click="handleSubmit">
-          保存岗位
+          {{ editingJobId ? '保存修改' : '保存岗位' }}
         </el-button>
       </template>
     </el-dialog>
@@ -667,6 +791,14 @@ onMounted(() => {
 .pipeline-note {
   font-size: var(--text-xs);
   color: var(--c-text-muted);
+}
+
+.job-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .recent-table {

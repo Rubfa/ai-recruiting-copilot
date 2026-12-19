@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -24,11 +25,12 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.db import BusinessStore
+from app.core.personas import PersonaError, load_persona_assets
 from app.core.object_store import (
     ObjectStoreError,
     build_object_store,
@@ -434,6 +436,80 @@ def _question_set_markdown(qs_doc: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 前端静态托管（M3-D）：Vue 构建产物由 FastAPI 同源托管
+# --------------------------------------------------------------------------- #
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_FRONTEND_DIST_DIR = _REPO_ROOT / "web" / "dist"
+_FRONTEND_DIST_ENV = "MIANSHIYA_FRONTEND_DIST_DIR"
+
+# dist 缺失时的中文引导页：只给相对构建命令，不暴露本机绝对路径/堆栈。
+_FRONTEND_BUILD_GUIDE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>识才工作台 · 前端尚未构建</title>
+  <style>
+    body { margin: 0; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+           background: #f3f5fb; color: #0f172a; }
+    main { max-width: 720px; margin: 8vh auto; padding: 36px 40px; background: #fff;
+           border: 1px solid #e2e8f0; border-radius: 18px;
+           box-shadow: 0 8px 30px rgba(15, 23, 42, .06); }
+    h1 { margin: 0 0 12px; font-size: 26px; }
+    p { line-height: 1.7; color: #475569; }
+    pre { margin: 18px 0; padding: 16px 18px; background: #0b1324; color: #e2e8f0;
+          border-radius: 12px; overflow-x: auto; font-size: 14px; line-height: 1.7; }
+    code { font-family: "Cascadia Code", Consolas, monospace; }
+    .hint { font-size: 14px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>前端工作台尚未构建</h1>
+    <p>后端服务已正常启动，但没有找到前端构建产物。请先在仓库根目录构建工作台，再刷新本页：</p>
+    <pre><code>cd web
+npm ci
+npm run build</code></pre>
+    <p class="hint">也可以直接在仓库根目录执行：<code>npm --prefix web ci &amp;&amp; npm run build</code>。</p>
+    <p class="hint">构建完成后无需重启后端，刷新本页即可。API 健康检查始终可用：<code>/api/health</code>。</p>
+  </main>
+</body>
+</html>
+"""
+
+
+def _resolve_frontend_dist_dir(frontend_dist_dir: str | Path | None = None) -> Path:
+    """解析前端构建产物目录：显式参数 > 环境变量 > 默认 web/dist。"""
+    if frontend_dist_dir is not None and str(frontend_dist_dir).strip():
+        return Path(frontend_dist_dir).expanduser().resolve()
+    env_value = os.environ.get(_FRONTEND_DIST_ENV, "").strip()
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+    return _DEFAULT_FRONTEND_DIST_DIR.resolve()
+
+
+def _frontend_build_guide() -> HTMLResponse:
+    return HTMLResponse(
+        content=_FRONTEND_BUILD_GUIDE_HTML,
+        status_code=503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _dist_file(dist_dir: Path, rel_path: str) -> Path | None:
+    """把相对路径安全解析到 dist 目录内；越界、目录或不存在一律返回 None。"""
+    candidate_rel = rel_path.lstrip("/")
+    if not candidate_rel:
+        return None
+    try:
+        target = (dist_dir / candidate_rel).resolve()
+        target.relative_to(dist_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    return target if target.is_file() else None
+
+
+# --------------------------------------------------------------------------- #
 # 应用工厂
 # --------------------------------------------------------------------------- #
 def create_app(
@@ -443,9 +519,11 @@ def create_app(
     registry: Any = None,
     business_db_path: str | Path | None = None,
     checkpoint_db_path: str | Path | None = None,
+    frontend_dist_dir: str | Path | None = None,
 ) -> FastAPI:
     """构造 FastAPI 应用；测试可注入临时 DB 路径与确定性 provider。"""
     resolved_settings = settings or load_settings()
+    resolved_dist_dir = _resolve_frontend_dist_dir(frontend_dist_dir)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -484,6 +562,7 @@ def create_app(
 
     application = FastAPI(title="AI Recruiting Copilot API", version="0.1.0", lifespan=lifespan)
     application.state.settings = resolved_settings
+    application.state.frontend_dist_dir = resolved_dist_dir
 
     # 中间件：生成/透传 trace_id，并把 X-Trace-ID 写回响应头
     @application.middleware("http")
@@ -598,6 +677,34 @@ def create_app(
                 "object_store": _object_store_meta(info),
             },
         )
+
+    @application.get("/api/personas")
+    async def list_personas(request: Request) -> JSONResponse:
+        """白名单人设摘要读模型：只暴露标签/版本/描述/真实 prompt_hash，不返回原文。"""
+        try:
+            _core, packages = load_persona_assets(resolved_settings.config_dir)
+        except PersonaError as exc:
+            raise ApiError(
+                500,
+                "PERSONA_ASSETS_INVALID",
+                f"人设资产校验失败（{exc.code}），无法提供面试官人设列表",
+            )
+        personas: list[dict[str, Any]] = []
+        for persona_id, pkg in packages.items():
+            manifest = pkg.manifest or {}
+            personas.append(
+                {
+                    "persona_id": pkg.persona_id,
+                    "label": pkg.label,
+                    "version": pkg.version,
+                    "description": str(manifest.get("description") or ""),
+                    "status": str(manifest.get("status") or "active"),
+                    "available": True,
+                    "prompt_hash": pkg.prompt_hash,
+                    "core_version": pkg.core_version,
+                }
+            )
+        return _ok(request, {"personas": personas, "count": len(personas)})
 
     # ------------------------------------------------------------------ #
     # 职位 CRUD
@@ -786,17 +893,75 @@ def create_app(
     async def list_screenings(
         request: Request,
         application_id: str | None = None,
+        job_id: str | None = None,
+        filename: str | None = None,
+        job_title: str | None = None,
         limit: int = 100,
     ) -> JSONResponse:
         store = _store(request)
         rows = await store.list_runs()
+        jobs = {
+            str(job.get("job_id") or ""): job
+            for job in await store.list_jobs(include_archived=True)
+        }
+        doc_name_cache: dict[str, str] = {}
+        report_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
+        enriched: list[dict[str, Any]] = []
+        for raw in rows:
+            row = _decode_run_row(dict(raw)) or {}
+            app_key = str(row.get("application_id") or "")
+            try:
+                run_version = int(row.get("run_version") or 1)
+            except (TypeError, ValueError):
+                run_version = 1
+            doc_id = str(row.get("resume_doc_id") or "")
+            job_id_value = str(row.get("job_id") or "")
+            if not doc_id or not job_id_value:
+                cache_key = (app_key, run_version)
+                if cache_key not in report_cache:
+                    report_row = await store.get_match_report(app_key, run_version)
+                    report_cache[cache_key] = (
+                        report_row.get("report") if isinstance(report_row, dict) else None
+                    )
+                report = report_cache.get(cache_key) or {}
+                if not isinstance(report, dict):
+                    report = {}
+                if not doc_id:
+                    doc_id = str(report.get("resume_doc_id") or "")
+                if not job_id_value:
+                    job_id_value = str(report.get("job_id") or "")
+            row["resume_doc_id"] = doc_id
+            row["job_id"] = job_id_value
+            job = jobs.get(job_id_value) or {}
+            row["job_title"] = str(job.get("title") or "")
+            filename_value = ""
+            if doc_id:
+                if doc_id not in doc_name_cache:
+                    doc = await store.get_document(doc_id)
+                    doc_name_cache[doc_id] = str(doc.get("filename") or "") if doc else ""
+                filename_value = doc_name_cache[doc_id]
+            row["filename"] = filename_value
+            enriched.append(row)
+
         if application_id:
-            rows = [r for r in rows if r.get("application_id") == application_id]
+            enriched = [r for r in enriched if r.get("application_id") == application_id]
+        if job_id:
+            enriched = [r for r in enriched if str(r.get("job_id") or "") == job_id]
+        if filename and filename.strip():
+            needle = filename.strip().lower()
+            enriched = [
+                r for r in enriched if needle in str(r.get("filename") or "").lower()
+            ]
+        if job_title and job_title.strip():
+            needle = job_title.strip().lower()
+            enriched = [
+                r for r in enriched if needle in str(r.get("job_title") or "").lower()
+            ]
         limit = max(1, min(int(limit), 500))
-        rows = rows[:limit]
+        enriched = enriched[:limit]
         return _ok(
             request,
-            {"screenings": [_decode_run_row(dict(r)) for r in rows], "total": len(rows)},
+            {"screenings": enriched, "total": len(enriched)},
         )
 
     @application.get("/api/screenings/{application_id}")
@@ -1386,6 +1551,53 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    # ------------------------------------------------------------------ #
+    # 前端静态资源与 SPA 回退（必须注册在全部 /api 路由之后）
+    # ------------------------------------------------------------------ #
+    @application.api_route(
+        "/api",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+    )
+    @application.api_route(
+        "/api/{rest:path}",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+    )
+    async def unknown_api_route(rest: str = ""):
+        """兜底未知 /api 路径：任何方法都保持 JSON 404，不被 SPA 回退吞掉。"""
+        raise StarletteHTTPException(status_code=404)
+
+    @application.get("/assets/{asset_path:path}")
+    async def serve_frontend_asset(asset_path: str) -> FileResponse:
+        target = _dist_file(resolved_dist_dir, f"assets/{asset_path}")
+        if target is None:
+            raise StarletteHTTPException(status_code=404)
+        return FileResponse(
+            target,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    @application.get("/{full_path:path}")
+    async def serve_frontend_spa(full_path: str):
+        normalized = full_path.strip("/")
+        # 未知 /api 路径必须继续返回 JSON 404，不能被 SPA 回退吞掉。
+        if normalized == "api" or normalized.startswith("api/"):
+            raise StarletteHTTPException(status_code=404)
+        # /assets 下缺失的静态资源一律 404，不回退到 index.html。
+        if normalized == "assets" or normalized.startswith("assets/"):
+            raise StarletteHTTPException(status_code=404)
+        index_path = resolved_dist_dir / "index.html"
+        if not index_path.is_file():
+            return _frontend_build_guide()
+        if normalized:
+            file_path = _dist_file(resolved_dist_dir, normalized)
+            if file_path is not None:
+                return FileResponse(file_path, headers={"Cache-Control": "no-cache"})
+        try:
+            index_html = index_path.read_text(encoding="utf-8")
+        except OSError:
+            return _frontend_build_guide()
+        return HTMLResponse(content=index_html, headers={"Cache-Control": "no-cache"})
 
     return application
 

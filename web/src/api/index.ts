@@ -23,6 +23,7 @@ import type {
   QuestionSetExportData,
   ResumeUploadData,
   ScreeningListData,
+  ScreeningListQuery,
   ScreeningReportData,
   ScreeningView,
   SubmitAnswerPayload,
@@ -64,9 +65,18 @@ export function uploadResume(file: File, jobId?: string): Promise<ResumeUploadDa
   return request<ResumeUploadData>(`${API_BASE}/resumes`, { formData: form })
 }
 
-export function listScreenings(applicationId?: string): Promise<ScreeningListData> {
+export function listScreenings(
+  query: ScreeningListQuery | string = {},
+): Promise<ScreeningListData> {
+  const q: ScreeningListQuery = typeof query === 'string' ? { applicationId: query } : query
   return request<ScreeningListData>(`${API_BASE}/screenings`, {
-    query: { application_id: applicationId },
+    query: {
+      application_id: q.applicationId,
+      job_id: q.jobId,
+      filename: q.filename,
+      job_title: q.jobTitle,
+      limit: q.limit,
+    },
   })
 }
 

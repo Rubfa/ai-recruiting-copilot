@@ -101,6 +101,14 @@ export interface ScreeningRow {
   job_title?: string
 }
 
+export interface ScreeningListQuery {
+  applicationId?: string
+  jobId?: string
+  filename?: string
+  jobTitle?: string
+  limit?: number
+}
+
 export interface ScreeningListData {
   screenings: ScreeningRow[]
   total?: number
