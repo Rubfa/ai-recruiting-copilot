@@ -7,8 +7,10 @@
 - 读到的对象只读不可变（FrozenDict / tuple / frozen dataclass / frozen Pydantic），
   需要修改时显式 thaw()/copy，不影响缓存；
 - bundle 读取在 L3 单事务内取所有依赖当前版本，保证无半新半旧；
-- 未配置 REDIS_URL 时 L2=NullCache 且日志显式 l2=disabled（不静默假装启用）；
-  M0 即使配置了 REDIS_URL 也显式回退 NullCache 并记录，M1 再接真实 Redis 客户端；
+- 未配置 REDIS_URL 或 Redis 不可用时 L2=NullCache 且日志显式 l2=disabled（不静默假装启用）；
+- 配置 REDIS_URL 时 L2 使用同步 redis-py 客户端：JSON 字节 + schema 版本，key 前缀
+  recruit:cfg:v1:，连接/读超时 200ms/300ms，连接失败熔断 30s；读/写故障记录
+  l2=degraded 并回源 L3，损坏 JSON 视为 miss 并删除 key；
 - 写路径只走 config-sync（先写库后失效）；本模块只负责读与失效。
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import urlsplit
 
 from app.core.config_store import (
     BUNDLE_SPECS,
@@ -42,7 +45,12 @@ logger = logging.getLogger(__name__)
 
 L2_DISABLED = "disabled"
 L2_ENABLED = "enabled"
-CONFIG_L2_TTL_SECONDS = 30 * 24 * 3600  # 30 天 + jitter（M1 Redis 路径）
+CONFIG_L2_TTL_SECONDS = 30 * 24 * 3600  # L2 基准 TTL：30 天，实际写入时再加 0–20% jitter
+L2_PREFIX = "recruit:cfg:v1:"
+L2_CACHE_SCHEMA_VERSION = 1
+L2_CONNECT_TIMEOUT_SECONDS = 0.2
+L2_READ_TIMEOUT_SECONDS = 0.3
+L2_CIRCUIT_BREAK_SECONDS = 30.0
 SOURCE_L1 = "l1"
 SOURCE_REDIS = "redis"
 SOURCE_SQLITE = "sqlite"
@@ -74,6 +82,145 @@ class NullCache:
 
     def invalidate_prefix(self, prefix: str) -> None:
         return None
+
+
+# --------------------------------------------------------------------------- #
+# L2：RedisCache（同步 redis-py，仅配置缓存；故障显式降级，不阻塞主线）
+# --------------------------------------------------------------------------- #
+class RedisCache:
+    """配置缓存 L2（Redis）：JSON 字节 + schema 版本，key 带固定前缀。
+
+    读/写失败记录 l2=degraded 后降级（get 返回 None、set 丢弃），由上层回源 L3；
+    delete 失败向上抛出，保证 config-sync 报失效失败而不是悄悄留下旧缓存。
+    """
+
+    backend = "redis"
+    status = L2_ENABLED
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        prefix: str = L2_PREFIX,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self.prefix = prefix
+        self._clock = clock
+        self._circuit_open_until = 0.0
+
+    def _full_key(self, key: str) -> str:
+        return f"{self.prefix}{key}"
+
+    def _circuit_open(self) -> bool:
+        return self._clock() < self._circuit_open_until
+
+    def _trip_circuit(self) -> None:
+        self._circuit_open_until = self._clock() + L2_CIRCUIT_BREAK_SECONDS
+
+    @staticmethod
+    def _encode_envelope(value: Any) -> bytes:
+        envelope = {"schema_version": L2_CACHE_SCHEMA_VERSION, "payload": value}
+        return json.dumps(
+            envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+
+    @staticmethod
+    def _decode_envelope(raw: Any) -> Any:
+        if isinstance(raw, (bytes, bytearray)):
+            text = bytes(raw).decode("utf-8")
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            raise ValueError("Redis 返回值类型非法")
+        envelope = json.loads(text)
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("schema_version") != L2_CACHE_SCHEMA_VERSION
+            or "payload" not in envelope
+        ):
+            raise ValueError("L2 缓存信封格式或 schema 版本非法")
+        return envelope["payload"]
+
+    def ping(self) -> bool:
+        try:
+            self._client.ping()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def get(self, key: str) -> Any | None:
+        if self._circuit_open():
+            return None
+        full_key = self._full_key(key)
+        try:
+            raw = self._client.get(full_key)
+        except Exception as exc:  # noqa: BLE001
+            self._trip_circuit()
+            logger.warning(
+                "l2=degraded backend=redis op=get key=%s err=%s circuit_open=%ss",
+                key,
+                type(exc).__name__,
+                int(L2_CIRCUIT_BREAK_SECONDS),
+            )
+            return None
+        if raw is None:
+            return None
+        try:
+            return self._decode_envelope(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("l2=corrupt backend=redis key=%s err=%s", key, type(exc).__name__)
+            try:
+                self._client.delete(full_key)
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+    def set(self, key: str, value: Any, ttl_seconds: int = 0) -> None:
+        if self._circuit_open():
+            return None
+        full_key = self._full_key(key)
+        data = self._encode_envelope(value)
+        try:
+            if ttl_seconds and ttl_seconds > 0:
+                self._client.set(full_key, data, ex=max(1, int(round(ttl_seconds))))
+            else:
+                self._client.set(full_key, data)
+        except Exception as exc:  # noqa: BLE001
+            # 写失败不影响本次返回与 SQLite 提交，也不熔断读路径；下次回源会重试写入
+            logger.error("l2=degraded backend=redis op=set key=%s err=%s", key, type(exc).__name__)
+        return None
+
+    def delete(self, key: str) -> bool:
+        full_key = self._full_key(key)
+        try:
+            return bool(self._client.delete(full_key))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("l2=degraded backend=redis op=delete key=%s err=%s", key, type(exc).__name__)
+            raise
+
+    def invalidate_prefix(self, prefix: str) -> int:
+        """按前缀 SCAN + 删除（禁止 FLUSHALL，避免影响同 Redis 的其它用途）。"""
+        match = f"{self.prefix}{prefix}*"
+        try:
+            keys = list(self._client.scan_iter(match=match, count=100))
+            if not keys:
+                return 0
+            return int(self._client.delete(*keys))
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "l2=degraded backend=redis op=invalidate_prefix err=%s",
+                type(exc).__name__,
+            )
+            raise
+
+    def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # --------------------------------------------------------------------------- #
@@ -130,11 +277,55 @@ class L1Cache:
             return len(self._store)
 
 
-def build_l2_cache(redis_url: str | None = None) -> NullCache:
-    """M0 只提供 NullCache；即使配置了 REDIS_URL 也显式回退并记录 l2=disabled。"""
-    if redis_url:
-        logger.info("l2=%s (M0 未接入 Redis 客户端，显式回退 NullCache)", L2_DISABLED)
-    return NullCache()
+def _safe_redis_endpoint(redis_url: str) -> str:
+    """日志用 Redis 端点（去掉用户名密码，避免凭据进日志）。"""
+    try:
+        parts = urlsplit(redis_url)
+        host = parts.hostname or "localhost"
+        port = parts.port or 6379
+        db = (parts.path or "/0").lstrip("/") or "0"
+        return f"{host}:{port}/{db}"
+    except Exception:  # noqa: BLE001
+        return "redis"
+
+
+def build_l2_cache(redis_url: str | None = None) -> NullCache | RedisCache:
+    """按 REDIS_URL 构建 L2：可用返回 RedisCache，未配置/不可用显式回退 NullCache。"""
+    if not redis_url:
+        return NullCache()
+    endpoint = _safe_redis_endpoint(redis_url)
+    try:
+        import redis  # type: ignore[import-not-found]
+        client = redis.Redis.from_url(
+            redis_url,
+            decode_responses=False,
+            socket_connect_timeout=L2_CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=L2_READ_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "l2=%s (Redis 初始化失败 %s，显式回退 NullCache: %s)",
+            L2_DISABLED,
+            endpoint,
+            type(exc).__name__,
+        )
+        return NullCache()
+    try:
+        client.ping()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "l2=%s (Redis 连接失败 %s，显式回退 NullCache: %s)",
+            L2_DISABLED,
+            endpoint,
+            type(exc).__name__,
+        )
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return NullCache()
+    logger.info("l2=%s backend=redis endpoint=%s prefix=%s", L2_ENABLED, endpoint, L2_PREFIX)
+    return RedisCache(client)
 
 
 # --------------------------------------------------------------------------- #
@@ -260,6 +451,7 @@ def _bundle_to_cache_payload(bundle: FrozenBundle) -> dict[str, Any]:
     return {
         "type": "config_bundle",
         "name": bundle.name,
+        "bundle_hash": bundle.bundle_hash,
         "items": [_object_to_cache_payload(obj) for obj in bundle.items.values()],
     }
 
@@ -281,7 +473,7 @@ def _bundle_from_cache_payload(payload: Any) -> FrozenBundle:
 # RuntimeConfigCache 运行时配置缓存
 # --------------------------------------------------------------------------- #
 class RuntimeConfigCache:
-    """三级配置缓存的读取与失效入口（M0：L1 真实 + L2 NullCache/可注入 + L3 SQLite）。"""
+    """三级配置缓存的读取与失效入口（L1 真实 + L2 Redis/NullCache/可注入 + L3 SQLite）。"""
 
     def __init__(
         self,
@@ -332,6 +524,25 @@ class RuntimeConfigCache:
             return 0.0
         return self.l1_ttl * (1.0 + self._rng.uniform(0.0, self.jitter_ratio))
 
+    def _next_l2_ttl(self) -> float:
+        """L2 TTL 同样加 0–20% jitter，避免多 worker 同时过期打回 SQLite。"""
+        return CONFIG_L2_TTL_SECONDS * (1.0 + self._rng.uniform(0.0, self.jitter_ratio))
+
+    def _l2_get(self, key: str) -> Any | None:
+        """L2 读故障降级为 miss（由上层继续回源 L3），不让 Redis 故障打断读取。"""
+        try:
+            return self.l2.get(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("l2=degraded key=%s err=%s", key, type(exc).__name__)
+            return None
+
+    def _l2_delete_quiet(self, key: str) -> None:
+        """删除损坏的 L2 条目；删除失败只告警，不影响后续回源重建。"""
+        try:
+            self.l2.delete(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("l2=degraded key=%s err=%s", key, type(exc).__name__)
+
     def _log_hit(self, source: str, key: str) -> None:
         self.last_source = source
         self.last_key = key
@@ -352,19 +563,25 @@ class RuntimeConfigCache:
             self._log_hit(SOURCE_L1, key)
             return cached
 
-        payload = self.l2.get(key)
+        payload = self._l2_get(key)
         if payload is not None:
-            obj = _object_from_cache_payload(payload)
-            self.l1.set(key, obj, ttl_seconds=self._next_l1_ttl())
-            self._log_hit(SOURCE_REDIS, key)
-            return obj
+            try:
+                obj = _object_from_cache_payload(payload)
+            except Exception as exc:  # noqa: BLE001
+                # L2 内容损坏/结构不兼容：视为 miss，删除坏 key 后回源 L3 重建
+                logger.warning("l2=corrupt key=%s err=%s", key, type(exc).__name__)
+                self._l2_delete_quiet(key)
+            else:
+                self.l1.set(key, obj, ttl_seconds=self._next_l1_ttl())
+                self._log_hit(SOURCE_REDIS, key)
+                return obj
 
         row = self.store.get_current(kind, logical_key)
         if row is None:
             raise ConfigNotFound(f"缺少必需配置 {key}（fail-closed，不取默认值）")
         obj = _object_from_row(row)
         try:
-            self.l2.set(key, _object_to_cache_payload(obj), ttl_seconds=CONFIG_L2_TTL_SECONDS)
+            self.l2.set(key, _object_to_cache_payload(obj), ttl_seconds=self._next_l2_ttl())
         except Exception as exc:  # L2 故障降级：不阻塞读取，记录显式降级
             logger.warning("l2=degraded key=%s err=%s", key, type(exc).__name__)
         self.l1.set(key, obj, ttl_seconds=self._next_l1_ttl())
@@ -386,12 +603,17 @@ class RuntimeConfigCache:
             self._log_hit(SOURCE_L1, bundle_key)
             return cached
 
-        payload = self.l2.get(bundle_key)
+        payload = self._l2_get(bundle_key)
         if payload is not None:
-            bundle = _bundle_from_cache_payload(payload)
-            self.l1.set(bundle_key, bundle, ttl_seconds=self._next_l1_ttl())
-            self._log_hit(SOURCE_REDIS, bundle_key)
-            return bundle
+            try:
+                bundle = _bundle_from_cache_payload(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("l2=corrupt key=%s err=%s", bundle_key, type(exc).__name__)
+                self._l2_delete_quiet(bundle_key)
+            else:
+                self.l1.set(bundle_key, bundle, ttl_seconds=self._next_l1_ttl())
+                self._log_hit(SOURCE_REDIS, bundle_key)
+                return bundle
 
         spec = BUNDLE_SPECS.get(name)
         if spec is None:
@@ -405,7 +627,7 @@ class RuntimeConfigCache:
         objs = {key: _object_from_row(rows[key]) for key in spec}
         bundle = _bundle_from_objects(name, objs)
         try:
-            self.l2.set(bundle_key, _bundle_to_cache_payload(bundle), ttl_seconds=CONFIG_L2_TTL_SECONDS)
+            self.l2.set(bundle_key, _bundle_to_cache_payload(bundle), ttl_seconds=self._next_l2_ttl())
         except Exception as exc:
             logger.warning("l2=degraded key=%s err=%s", bundle_key, type(exc).__name__)
         self.l1.set(bundle_key, bundle, ttl_seconds=self._next_l1_ttl())
@@ -445,9 +667,13 @@ __all__ = [
     "ConfigObject",
     "FrozenBundle",
     "L1Cache",
+    "L2_CACHE_SCHEMA_VERSION",
+    "L2_CIRCUIT_BREAK_SECONDS",
     "L2_DISABLED",
     "L2_ENABLED",
+    "L2_PREFIX",
     "NullCache",
+    "RedisCache",
     "RuntimeConfigCache",
     "SOURCE_L1",
     "SOURCE_REDIS",

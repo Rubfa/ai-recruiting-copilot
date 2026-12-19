@@ -21,8 +21,19 @@ JD_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "jd-ai-agent" / "jd.json
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)
-    for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "MILVUS_URI", "MINIO_ENDPOINT"):
-        env.pop(key, None)
+    # 显式空值挡住仓库 .env 注入，确保端到端子进程走 Mock + 本地存储 + 本地种子题库
+    for key in (
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
+        "MILVUS_URI",
+        "MILVUS_COLLECTION",
+        "MINIO_ENDPOINT",
+        "MINIO_ACCESS_KEY",
+        "MINIO_SECRET_KEY",
+        "REDIS_URL",
+    ):
+        env[key] = ""
     env["LLM_MODE"] = "mock"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONPATH"] = str(REPO_ROOT)

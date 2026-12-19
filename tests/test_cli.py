@@ -17,8 +17,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
-        env.pop(key, None)
+    # 显式隔离仓库 .env：demo 测试必须走 Mock，且不依赖真实 Redis
+    env["LLM_MODE"] = "mock"
+    env["LLM_API_KEY"] = ""
+    env["LLM_BASE_URL"] = ""
+    env["LLM_MODEL"] = ""
+    env["REDIS_URL"] = ""
     return env
 
 

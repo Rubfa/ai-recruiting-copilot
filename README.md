@@ -24,10 +24,10 @@
 
 > [!IMPORTANT]
 > **2026-12-19：M0-A 已签收（35/35 条 P0 通过，evaluator 窄复核通过）；M1 代码已完成、未测试/未验收（按用户要求，M1 代码完成后先与评审讨论验收与测试边界，再定测试动作）；M2–M5 未开始。**
-> M0 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + JSON manifest 驱动注册（7 个 Skill，manifest.json + JSON Schema）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
+> M0 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + JSON manifest 驱动注册（7 个 Skill，manifest.json + JSON Schema）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L2 Redis + L3（L2 真实 Redis 客户端已接入；未配置/不可用时显式 NullCache 降级）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
 > M1 代码已落地（**未测试、未验收**）：解析器（PDF/DOCX/MD/TXT + 注入检测 + `llm_redacted_text` PII 脱敏视图）、对象存储适配器（MinIO S3 兼容 + 显式本地回退）、真实 OpenAI 兼容 LLM Provider（`httpx` 注入、JSON 修复 ≤2、schema 校验、失败显式报错不静默回退 Mock）、`prompts/` 模板加载器（front-matter 版本 + Jinja2 真实中文初稿，已接入 4 个场景一 Skill + 2 个辅助模板）、证据回验接入脱敏视图（回验切片仍用 `parsed_text` 偏移）、RAG Spike 适配器（Milvus REST 优先、失败显式回退本地种子题库；`config/seed_questions.yaml`；面试鸭参考源默认关闭）、FastAPI 路由（health / jobs / resumes / screenings / decisions / question-sets + 统一错误信封与 `trace_id`）、`app.cli screen`（1 JD × 3 简历端到端）、`scripts/seed_demo.py`、`docker-compose.yml`（本地编排 Milvus 2.6.7 + MinIO + Redis；MinIO 使用可拉取的 `bitnamilegacy/minio:latest` 镜像，宿主机端口 19000/19001；Redis 6379），以及对应测试资产文件（未运行）。
 > 环境实测记录（2026-12-19）：DeepSeek 真实 LLM 最小连通检查通过（`mode=real`、`model=deepseek-flash`）；本地 Milvus 2.6.7 容器已启动（`recruit-milvus`，19530 端口，嵌入式 etcd + 本地存储），应用适配器已完成建集合、10 条种子索引与检索实测（检索 3 命中）；本地 MinIO 容器已启动（`recruit-minio`，19000/19001，bucket `recruiting`），应用 `MinioObjectStore` 实测 `put/get/exists` 通过；本地 Redis 容器已启动（`recruit-redis`，6379），PING 与 SET/GET 实测通过。
-> 未实现 / 未验收：前端、M2–M5 功能、真实 Redis L2 代码接入（Redis 基础设施已就绪，应用当前仍 `NullCache(l2=disabled)`）、飞书 Bot、M1 全链路验收、`make eval` 真实评测数字、Demo 视频与截图。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
+> 未实现 / 未验收：前端、M2–M5 功能、飞书 Bot、M1 全链路验收、`make eval` 真实评测数字、Demo 视频与截图。Redis L2 真实客户端已接入并通过单测与本地实测（跨实例命中、TTL 30 天 + jitter，未配置/连接失败显式降级 `NullCache`，详见 `tests/test_redis_cache.py`），仍待验收。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
 
 | 项 | 状态 |
 | --- | --- |
@@ -282,7 +282,7 @@ flowchart TB
 | 编排 | **LangGraph**（`StateGraph` + `AsyncSqliteSaver` Checkpointer + `interrupt` / `Command(resume)`） | 场景一确定性 `Scene1Graph`；场景二按角色 Profile 编译的 `InterviewGraph`、每场独立 `thread_id`；YAML 只作配置资产，见 [ADR-001](docs/adr-001-langgraph.md) |
 | 业务真源 | SQLite（可切 MySQL） | 文档/岗位/候选人/证据/匹配报告/题单/面试/报告/决策/step_runs |
 | 对象存储 | MinIO | 原文件、解析 Markdown、图片 VLM 回填产物；sha256 幂等 |
-| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync` 写库后失效；**L2 Redis 接入未验收**） |
+| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `config-sync` 写库后失效；M1 已接入真实 L2 Redis 客户端，保留 `NullCache(l2=disabled)` 显式降级与失效测试；**L2 Redis 仍待验收**） |
 | 向量库 | Milvus 2.x（BGE-M3 + BGE-Reranker-Large） | 复用前序校园 RAG 链路：稠密+稀疏双索引、`hybrid_search`、RRF k=60、重排、断崖 TopK；不可用时回退 Chroma 本地适配器 |
 | 模型 | OpenAI 兼容 LLM + Mock 兜底 | 无 Key 可跑；Embedding / Rerank 本地模型可配置路径 |
 | 渠道 | 飞书 Bot（`lark-oapi` 长连接 / 事件回调） | Web 上传为必达兜底；未配置飞书时自动关闭且不影响主流程 |
@@ -356,7 +356,7 @@ total           = min(100, base_100 + education_bonus)
 > [!NOTE]
 > **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
 > **M1 代码已落地、未测试/未验收**（按用户要求先讨论验收与测试边界）：`python -m app.cli screen`（1 JD × 3 简历端到端，Mock LLM）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
-> **尚未落地 / 未验收**：`web/` 前端、`make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、`Redis` L2 缓存代码接入（基础设施已就绪，应用当前 `NullCache(l2=disabled)`）、飞书 Bot、M1 全链路验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端已单独实测通过（见上方环境实测记录），但不等同于 M1 业务验收。完整命令与目标状态见[里程碑](#里程碑)。
+> **尚未落地 / 未验收**：`web/` 前端、`make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、飞书 Bot、M1 全链路验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端已单独实测通过；Redis L2 真实客户端已接入并通过单测与本地跨实例命中实测（见上方环境实测记录），但不等同于 M1 业务验收。完整命令与目标状态见[里程碑](#里程碑)。
 
 ### M1 已落地 API 路由（代码完成，未测试/未验收）
 
@@ -402,7 +402,7 @@ make dev                  # 启动 API（:8000）与 Web（:5173），浏览器�
 | 存储 | `SQLITE_PATH` · `MILVUS_URI` · `MILVUS_COLLECTION` · `MINIO_*` · `BGE_M3_MODEL_PATH` · `BGE_RERANKER_PATH` · `EMBEDDING_DEVICE` |
 | 飞书 | `FEISHU_ENABLED` · `FEISHU_APP_ID` · `FEISHU_APP_SECRET` · `FEISHU_VERIFICATION_TOKEN` · `FEISHU_ENCRYPT_KEY` |
 | 题库参考源（可选） | `MIANSHIYA_ENABLED`（默认 `false`） |
-| 配置缓存 | `REDIS_URL`（本地 compose 已提供 `redis://localhost:6379/0`；当前应用代码 L2 仍 `NullCache(l2=disabled)`，接入后生效；不配则关闭 L2，自动降级 L1 → SQLite） |
+| 配置缓存 | `REDIS_URL`（本地 compose 已提供 `redis://localhost:6379/0`；应用已接入真实 `RedisCache`；不配或连接失败则显式 `NullCache(l2=disabled)` 降级 L1 → SQLite） |
 
 ### 飞书 Bot 接入（可选，Web 为必达兜底）
 

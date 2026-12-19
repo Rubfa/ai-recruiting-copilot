@@ -75,6 +75,10 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     for key in ("REDIS_URL", "CONFIG_DIR", "DATABASE_URL", "LLM_MODE", "LLM_API_KEY"):
         env.pop(key, None)
+    # 用显式空值挡住仓库 .env 的同名键注入，保证子进程测试默认 L2 关闭 / Mock 模式
+    env["REDIS_URL"] = ""
+    env["LLM_MODE"] = ""
+    env["LLM_API_KEY"] = ""
     env["PYTHONIOENCODING"] = "utf-8"
     if extra:
         env.update(extra)
@@ -515,7 +519,9 @@ def test_l3_hit_backfills_l1_and_l2_then_l2_hit_backfills_l1(tmp_path):
     assert cache1.last_source == SOURCE_SQLITE
     assert "bundle:scene1" in fake_l2.data
     assert len(cache1.l1) == 1
-    assert fake_l2.set_calls and fake_l2.set_calls[-1][1] == 30 * 24 * 3600
+    # L2 TTL 基准 30 天，叠加 0–20% jitter
+    l2_ttl = fake_l2.set_calls[-1][1]
+    assert 30 * 24 * 3600 <= l2_ttl <= 30 * 24 * 3600 * 1.2
 
     cache2 = RuntimeConfigCache(store, l1=L1Cache(), l2=fake_l2)
     b2 = cache2.get_bundle()

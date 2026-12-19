@@ -4,9 +4,32 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import os
 from typing import Any
 
 import pytest
+
+# 测试环境显式隔离仓库 .env：默认 Mock LLM、关闭 Redis/MinIO/Milvus 真实依赖。
+# load_settings 只补充未设置的键，因此用显式空值挡住 .env 注入；单项测试仍可通过 monkeypatch 覆盖。
+_TEST_ENV_DEFAULTS: dict[str, str] = {
+    "LLM_MODE": "",
+    "LLM_API_KEY": "",
+    "LLM_BASE_URL": "",
+    "LLM_MODEL": "",
+    "LLM_TIMEOUT_SECONDS": "",
+    "LLM_MAX_RETRIES": "",
+    "LLM_JSON_REPAIR_MAX": "",
+    "REDIS_URL": "",
+    "MINIO_ENDPOINT": "",
+    "MINIO_ACCESS_KEY": "",
+    "MINIO_SECRET_KEY": "",
+    "MINIO_BUCKET": "",
+    "MILVUS_URI": "",
+    "MILVUS_COLLECTION": "",
+    "MIANSHIYA_ENABLED": "",
+}
+for _key, _value in _TEST_ENV_DEFAULTS.items():
+    os.environ.setdefault(_key, _value)
 
 from app.domain.enums import (
     DegreeLevel,

@@ -27,6 +27,12 @@ def _clean_env(encoding: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "PYTHONUTF8", "PYTHONIOENCODING"):
         env.pop(key, None)
+    # 显式隔离仓库 .env：Windows 兼容测试固定 Mock 模式、不依赖真实 Redis
+    env["LLM_MODE"] = "mock"
+    env["LLM_API_KEY"] = ""
+    env["LLM_BASE_URL"] = ""
+    env["LLM_MODEL"] = ""
+    env["REDIS_URL"] = ""
     if encoding is not None:
         env["PYTHONIOENCODING"] = encoding
     return env
