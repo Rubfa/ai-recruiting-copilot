@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS screening_runs (
         'pending','awaiting_hr','rejected_hard_gate','needs_manual_education',
         'rejected_by_hr','unqualified','completed','error'
     )),
+    parent_run_id TEXT NOT NULL DEFAULT '',
+    active_run_version INTEGER NOT NULL DEFAULT 1 CHECK (active_run_version >= 1),
     rerun_count INTEGER NOT NULL DEFAULT 0 CHECK (rerun_count >= 0),
     question_round INTEGER NOT NULL DEFAULT 0 CHECK (question_round >= 0),
     current_question_set_id TEXT NOT NULL DEFAULT '',
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS hr_decisions (
     application_id TEXT NOT NULL,
     run_version INTEGER NOT NULL CHECK (run_version >= 1),
     rerun_count INTEGER NOT NULL CHECK (rerun_count >= 0),
+    parent_run_id TEXT NOT NULL DEFAULT '',
     decision TEXT NOT NULL CHECK (decision IN ('通过','待定','驳回','淘汰')),
     reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
     rerun_from TEXT CHECK (rerun_from IS NULL OR rerun_from IN ('match_draft','extract_profile')),
@@ -361,6 +364,12 @@ class QuestionSetImmutableError(RuntimeError):
     """题单已锁版/已判 unqualified，禁止覆盖或回退。"""
 
 
+class RunVersionConflictError(RuntimeError):
+    """并发驳回无法安全创建新版本（版本号被其它运行占用且 parent 不匹配）。"""
+
+    code = "RUN_VERSION_CONFLICT"
+
+
 @dataclass
 class OutboxEvent:
     event_id: str
@@ -402,10 +411,59 @@ def connect_sqlite_sync(
     return conn
 
 
+def _ensure_columns_sync(conn: sqlite3.Connection) -> None:
+    """为旧库幂等补齐新增列（ALTER TABLE ADD COLUMN；不破坏已有数据）。"""
+    additions = {
+        "screening_runs": [
+            ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("active_run_version", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+        "hr_decisions": [
+            ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    }
+    for table, cols in additions.items():
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        existing = {r[1] for r in rows}
+        for name, ddl in cols:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+    conn.execute(
+        "UPDATE screening_runs SET active_run_version = run_version "
+        "WHERE active_run_version = 1 AND run_version > 1"
+    )
+    conn.commit()
+
+
+async def _ensure_columns_async(conn: aiosqlite.Connection) -> None:
+    additions = {
+        "screening_runs": [
+            ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+            ("active_run_version", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+        "hr_decisions": [
+            ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    }
+    for table, cols in additions.items():
+        cur = await conn.execute(f"PRAGMA table_info({table})")
+        rows = await cur.fetchall()
+        existing = {r[1] for r in rows}
+        for name, ddl in cols:
+            if name not in existing:
+                await conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+    await conn.execute(
+        "UPDATE screening_runs SET active_run_version = run_version "
+        "WHERE active_run_version = 1 AND run_version > 1"
+    )
+    await conn.commit()
+
+
 def init_business_schema_sync(db_path: str | Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
     """同步初始化业务库 schema（幂等：全部 IF NOT EXISTS，不破坏已有数据）。"""
     conn = connect_sqlite_sync(db_path, busy_timeout_ms)
     conn.executescript(BUSINESS_SCHEMA)
+    _ensure_columns_sync(conn)
     conn.commit()
     return conn
 
@@ -421,6 +479,7 @@ class BusinessStore:
     async def open(cls, db_path: str | Path, *, busy_timeout_ms: int = 5000) -> "BusinessStore":
         conn = await connect_sqlite(db_path, busy_timeout_ms)
         await conn.executescript(BUSINESS_SCHEMA)
+        await _ensure_columns_async(conn)
         await conn.commit()
         return cls(conn)
 
@@ -438,6 +497,8 @@ class BusinessStore:
         status: str,
         job_id: str | None = None,
         resume_doc_id: str | None = None,
+        parent_run_id: str | None = None,
+        active_run_version: int | None = None,
         rerun_count: int | None = None,
         question_round: int | None = None,
         current_question_set_id: str | None = None,
@@ -450,11 +511,14 @@ class BusinessStore:
         if row is None:
             await self._conn.execute(
                 """INSERT INTO screening_runs
-                (application_id, run_version, job_id, resume_doc_id, status, rerun_count, question_round,
+                (application_id, run_version, job_id, resume_doc_id, status, parent_run_id,
+                 active_run_version, rerun_count, question_round,
                  current_question_set_id, total, decision_suggestion, final_payload_json, created_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     application_id, run_version, job_id or "", resume_doc_id or "", status,
+                    parent_run_id if parent_run_id is not None else "",
+                    int(active_run_version) if active_run_version is not None else int(run_version),
                     int(rerun_count or 0), int(question_round or 0), current_question_set_id or "",
                     total, decision_suggestion or "",
                     json.dumps(final_payload or {}, ensure_ascii=False, sort_keys=True), now, now,
@@ -466,6 +530,10 @@ class BusinessStore:
             "status": status,
             "job_id": job_id if job_id is not None else row["job_id"],
             "resume_doc_id": resume_doc_id if resume_doc_id is not None else row["resume_doc_id"],
+            "parent_run_id": parent_run_id if parent_run_id is not None else row["parent_run_id"],
+            "active_run_version": int(active_run_version)
+            if active_run_version is not None
+            else int(row["active_run_version"]),
             "rerun_count": int(rerun_count) if rerun_count is not None else int(row["rerun_count"]),
             "question_round": int(question_round) if question_round is not None else int(row["question_round"]),
             "current_question_set_id": current_question_set_id
@@ -480,11 +548,13 @@ class BusinessStore:
             else row["final_payload_json"],
         }
         await self._conn.execute(
-            """UPDATE screening_runs SET status=?, job_id=?, resume_doc_id=?, rerun_count=?,
-               question_round=?, current_question_set_id=?, total=?, decision_suggestion=?,
-               final_payload_json=?, updated_at=? WHERE application_id=? AND run_version=?""",
+            """UPDATE screening_runs SET status=?, job_id=?, resume_doc_id=?, parent_run_id=?,
+               active_run_version=?, rerun_count=?, question_round=?, current_question_set_id=?,
+               total=?, decision_suggestion=?, final_payload_json=?, updated_at=?
+               WHERE application_id=? AND run_version=?""",
             (
-                merged["status"], merged["job_id"], merged["resume_doc_id"], merged["rerun_count"],
+                merged["status"], merged["job_id"], merged["resume_doc_id"], merged["parent_run_id"],
+                merged["active_run_version"], merged["rerun_count"],
                 merged["question_round"], merged["current_question_set_id"], merged["total"],
                 merged["decision_suggestion"], merged["final_payload_json"], now,
                 application_id, run_version,
@@ -557,11 +627,12 @@ class BusinessStore:
         """INSERT OR IGNORE；返回是否新插入。重复 decision_id 不覆盖已有记录（幂等）。"""
         cur = await self._conn.execute(
             """INSERT OR IGNORE INTO hr_decisions
-            (decision_id, application_id, run_version, rerun_count, decision, reason, rerun_from, operator, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (decision_id, application_id, run_version, rerun_count, parent_run_id, decision,
+             reason, rerun_from, operator, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (
                 record.decision_id, record.application_id, record.run_version, record.rerun_count,
-                record.decision.value, record.reason,
+                record.parent_run_id, record.decision.value, record.reason,
                 record.rerun_from.value if record.rerun_from is not None else None,
                 record.operator, record.created_at,
             ),
@@ -575,6 +646,142 @@ class BusinessStore:
             (application_id, run_version),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    async def transition_reject(
+        self,
+        *,
+        record: HRDecisionRecord,
+        new_version: int,
+        parent_thread_id: str,
+        outbox_event_id: str,
+        outbox_payload: dict[str, Any],
+        final_payload: dict[str, Any] | None = None,
+        report: dict[str, Any] | None = None,
+        total: float | None = None,
+        score_status: str = "",
+        job_id: str = "",
+        resume_doc_id: str = "",
+    ) -> dict[str, Any]:
+        """驳回原子事务：旧 run 写审批记录 + 转只读终态 + 建新版本 run + outbox。
+
+        - 旧行不存在时先补建（interrupt 之前零写入，所以驳回时才第一次落旧 run 行）；
+        - 以 ``active_run_version`` 做 CAS：``WHERE active_run_version = from_version``；
+          只有一个并发者能创建新版本，其余幂等返回已有新版本（或抛冲突异常）；
+        - 同 decision_id 重放由 ``INSERT OR IGNORE`` 保证只插一次；
+        - 事务内任一步失败整体回滚，不留半新半旧状态。
+        """
+        app = record.application_id
+        from_version = int(record.run_version)
+        now = utc_now_iso()
+        await self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await self._conn.execute(
+                "SELECT * FROM screening_runs WHERE application_id=? AND run_version=?",
+                (app, from_version),
+            )
+            old = await cur.fetchone()
+            if old is None:
+                await self._conn.execute(
+                    """INSERT INTO screening_runs
+                    (application_id, run_version, job_id, resume_doc_id, status, parent_run_id,
+                     active_run_version, rerun_count, question_round, current_question_set_id,
+                     total, decision_suggestion, final_payload_json, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        app, from_version, job_id, resume_doc_id, "pending",
+                        record.parent_run_id, from_version, int(record.rerun_count), 0, "",
+                        None, "", "{}", now, now,
+                    ),
+                )
+            cur2 = await self._conn.execute(
+                """UPDATE screening_runs SET status=?, active_run_version=?,
+                   final_payload_json=?, updated_at=?
+                   WHERE application_id=? AND run_version=? AND active_run_version=?""",
+                (
+                    "rejected_by_hr", int(new_version),
+                    json.dumps(final_payload or {}, ensure_ascii=False), now,
+                    app, from_version, from_version,
+                ),
+            )
+            if cur2.rowcount == 1:
+                await self._conn.execute(
+                    """INSERT OR IGNORE INTO hr_decisions
+                    (decision_id, application_id, run_version, rerun_count, parent_run_id,
+                     decision, reason, rerun_from, operator, created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        record.decision_id, app, from_version, int(record.rerun_count),
+                        record.parent_run_id, record.decision.value, record.reason,
+                        record.rerun_from.value if record.rerun_from is not None else None,
+                        record.operator, record.created_at,
+                    ),
+                )
+                if report is not None:
+                    await self._conn.execute(
+                        """INSERT INTO match_reports
+                        (application_id, run_version, rerun_count, report_json, total, score_status, created_at)
+                        VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(application_id, run_version, rerun_count) DO UPDATE SET
+                          report_json=excluded.report_json, total=excluded.total,
+                          score_status=excluded.score_status""",
+                        (
+                            app, from_version, int(record.rerun_count),
+                            json.dumps(report, ensure_ascii=False, sort_keys=True),
+                            total, score_status, now,
+                        ),
+                    )
+                await self._conn.execute(
+                    """INSERT INTO screening_runs
+                    (application_id, run_version, job_id, resume_doc_id, status, parent_run_id,
+                     active_run_version, rerun_count, question_round, current_question_set_id,
+                     total, decision_suggestion, final_payload_json, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        app, int(new_version), job_id, resume_doc_id, "pending",
+                        parent_thread_id, int(new_version), 0, 0, "",
+                        None, "", "{}", now, now,
+                    ),
+                )
+                await self._conn.execute(
+                    """INSERT OR IGNORE INTO outbox
+                    (event_id, application_id, run_version, event_type, payload_json, created_at, delivered)
+                    VALUES (?,?,?,?,?,?,0)""",
+                    (
+                        outbox_event_id, app, from_version, "rerun_requested",
+                        json.dumps(outbox_payload, ensure_ascii=False, sort_keys=True), now,
+                    ),
+                )
+                await self._conn.execute("COMMIT")
+                return {
+                    "outcome": "created",
+                    "new_version": int(new_version),
+                    "new_thread_id": f"screen:{app}:v{int(new_version)}",
+                    "inserted_decision": True,
+                }
+            # CAS 失败：另一个并发者已推进到新版本；校验 parent 指向后幂等返回
+            cur3 = await self._conn.execute(
+                "SELECT * FROM screening_runs WHERE application_id=? AND run_version=?",
+                (app, int(new_version)),
+            )
+            existing_new = await cur3.fetchone()
+            if existing_new is not None and existing_new["parent_run_id"] == parent_thread_id:
+                await self._conn.execute("COMMIT")
+                return {
+                    "outcome": "existing",
+                    "new_version": int(new_version),
+                    "new_thread_id": f"screen:{app}:v{int(new_version)}",
+                    "inserted_decision": False,
+                }
+            await self._conn.execute("ROLLBACK")
+            raise RunVersionConflictError(
+                f"并发驳回冲突: application={app} from=v{from_version} new=v{new_version} "
+                f"parent_run_id 不匹配或版本已被占用"
+            )
+        except RunVersionConflictError:
+            raise
+        except Exception:
+            await self._conn.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------------ #
     # 题单（草稿可覆盖；locked / unqualified 后不可覆盖/回退）

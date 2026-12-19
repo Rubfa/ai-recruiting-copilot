@@ -143,8 +143,9 @@ async def test_handler_exception_is_wrapped(registry, bundle):
     async def expected(payload, ctx):
         raise SkillExecutionError("CUSTOM_CODE", "expected failure", retryable=True)
 
-    registry.register(SkillSpec(name="boom", version="0.1", description="x", handler=boom))
-    registry.register(SkillSpec(name="expected", version="0.1", description="x", handler=expected))
+    schemas = {"input_schema": {"type": "object", "properties": {}}, "output_schema": {"type": "object", "properties": {}}}
+    registry.register(SkillSpec(name="boom", version="1.0.0", description="x", handler=boom, **schemas))
+    registry.register(SkillSpec(name="expected", version="1.0.0", description="x", handler=expected, **schemas))
     ctx = _ctx(bundle)
 
     r1 = await registry.invoke("boom", {}, ctx)

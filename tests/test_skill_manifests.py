@@ -464,6 +464,7 @@ def test_registry_enforces_input_schema_before_handler():
                 "required": ["text"],
                 "properties": {"text": {"type": "string"}},
             },
+            output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
         )
     )
     ctx = SkillContext(
@@ -496,6 +497,7 @@ def test_registry_enforces_output_schema():
             version="1.0.0",
             description="出参门测试",
             handler=bad_handler,
+            input_schema={"type": "object", "properties": {}},
             output_schema={"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}},
         )
     )
@@ -584,3 +586,61 @@ async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
     )
 
     assert seen == EXPECTED_NAMES
+
+
+# --------------------------------------------------------------------------- #
+# F-P0-06：重复 name 不覆盖 + 非法版本号拒绝（MUT-14）
+# --------------------------------------------------------------------------- #
+def test_register_duplicate_name_rejected_without_overwriting() -> None:
+    from app.skills.base import SkillOutcome, SkillRegistry, SkillSpec
+
+    reg = SkillRegistry()
+
+    def handler(payload, ctx):  # noqa: ANN001
+        return SkillOutcome(data={})
+
+    schemas = {"input_schema": {"type": "object", "properties": {}}, "output_schema": {"type": "object", "properties": {}}}
+    first = SkillSpec(name="dup-skill", version="1.0.0", description="first", handler=handler, **schemas)
+    reg.register(first)
+    before = reg.get("dup-skill")
+    second = SkillSpec(name="dup-skill", version="2.0.0", description="second", handler=handler, **schemas)
+    with pytest.raises(ValueError, match="重复注册"):
+        reg.register(second)
+    after = reg.get("dup-skill")
+    assert after is before
+    assert after.version == "1.0.0"
+    assert after.description == "first"
+
+
+@pytest.mark.parametrize("bad_version", ["", "1", "1.2", "v1.0.0", "1.0.0 ", "1.0.0.0", "abc"])
+def test_register_rejects_invalid_version_with_skill_name(bad_version: str) -> None:
+    from app.skills.base import SkillOutcome, SkillRegistry, SkillSpec
+
+    reg = SkillRegistry()
+
+    def handler(payload, ctx):  # noqa: ANN001
+        return SkillOutcome(data={})
+
+    with pytest.raises(ValueError) as ei:
+        reg.register(
+            SkillSpec(
+                name="bad-ver",
+                version=bad_version,
+                description="x",
+                handler=handler,
+                input_schema={"type": "object", "properties": {}},
+                output_schema={"type": "object", "properties": {}},
+            )
+        )
+    assert "bad-ver" in str(ei.value)
+    assert "bad-ver" not in reg
+
+
+@pytest.mark.parametrize("bad_version", ["", "1", "1.2", "v1.0.0", "1.0.0.0"])
+def test_manifest_rejects_invalid_version_field(bad_version: str) -> None:
+    data = yaml.safe_load((default_manifest_dir() / "ingest-parse" / "manifest.yaml").read_text(encoding="utf-8"))
+    data["version"] = bad_version
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    with pytest.raises(ManifestError) as ei:
+        parse_manifest(text, "bad-version.yaml")
+    assert "version" in str(ei.value)

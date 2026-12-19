@@ -149,8 +149,6 @@ def verify_evidence(
         return None
     norm_text, starts, ends = _normalize_with_map(parsed_text)
     norm_quote = " ".join(quote.split())
-    if not norm_quote:
-        return None
     search_from = 0
     while True:
         idx = norm_text.find(norm_quote, search_from)

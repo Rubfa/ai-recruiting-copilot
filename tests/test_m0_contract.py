@@ -170,7 +170,7 @@ P0_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "test_happy_path_zero_writes_before_resume_then_pass_locks_question_set",
             "test_cross_process_kill_then_resume_no_duplicate_llm_or_notification",
-            "test_invalid_hr_payload_ends_in_error_not_silent_pass",
+            "test_invalid_hr_payload_keeps_interrupt_and_writes_nothing",
             "test_hold_loop_then_eliminate",
         ),
     ),
@@ -256,26 +256,11 @@ P0_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
         "test_golden.py",
         (
             "test_golden_strict_validation_passes",
-            "test_golden_per_jd_counts_tiers_and_categories",
-        ),
-    ),
-    "P0-G6-2": (
-        "test_golden.py",
-        (
             "test_golden_boundary_nine_rejected",
             "test_golden_boundary_sixteen_rejected",
         ),
     ),
-    "P0-G6-3": (
-        "test_golden.py",
-        (
-            "test_pii_scan_rules_direct",
-            "test_golden_pii_in_resume_reported",
-            "test_golden_injection_samples_flagged_and_detected",
-            "test_golden_semantic_injection_flag_mismatch_detected",
-        ),
-    ),
-    "P0-G6-4": (
+    "P0-G6-2": (
         "test_golden.py",
         (
             "test_golden_missing_annotation_reports_file",
@@ -283,14 +268,28 @@ P0_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_golden_unknown_tier_and_degree_report_field",
             "test_golden_duplicate_resume_id_and_orphan_annotation",
             "test_golden_jd_id_mismatch_and_quote_not_in_resume",
+            "test_golden_schema_rejects_malformed_annotations",
+        ),
+    ),
+    "P0-G6-3": (
+        "test_golden.py",
+        (
+            "test_golden_per_jd_counts_tiers_and_categories",
+            "test_golden_handcrafted_edge_samples_match_category_definitions",
+        ),
+    ),
+    "P0-G6-4": (
+        "test_golden.py",
+        (
+            "test_pii_scan_rules_direct",
+            "test_golden_pii_in_resume_reported",
         ),
     ),
     "P0-G6-5": (
         "test_golden.py",
         (
-            "test_golden_cli_strict_exit_zero_and_json",
-            "test_golden_cli_handles_chinese_and_space_path",
-            "test_golden_handcrafted_edge_samples_match_category_definitions",
+            "test_golden_injection_samples_flagged_and_detected",
+            "test_golden_semantic_injection_flag_mismatch_detected",
         ),
     ),
     "P0-G9-1": ("test_m0_contract.py", ("test_env_example_complete_placeholders_and_gitignored",)),
@@ -381,7 +380,7 @@ def test_python_version_312_and_config_consistent() -> None:
     assert sys.version_info[:2] == (3, 12), sys.version
     assert (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip().splitlines()[0] == "3.12"
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'requires-python = ">=3.12"' in pyproject
+    assert 'requires-python = ">=3.12,<3.13"' in pyproject
     assert sys.version_info[:2] >= (3, 12)
 
 

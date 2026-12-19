@@ -213,6 +213,7 @@ def validate_payload(schema: dict[str, Any], data: Any, path: str = "$") -> list
 # --------------------------------------------------------------------------- #
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _HANDLER_RE = re.compile(r"^_[a-z][a-z0-9_]*$")
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 ALLOWED_SIDE_EFFECTS = frozenset({"read_file"})
 REQUIRED_LIMIT_KEYS = ("max_input_chars", "max_output_chars")
 
@@ -244,6 +245,13 @@ class SkillManifest(BaseModel):
     def _check_name(cls, v: str) -> str:
         if not _NAME_RE.match(v):
             raise ValueError(f"非法 skill 名称: {v!r}")
+        return v
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, v: str) -> str:
+        if not _VERSION_RE.match(v):
+            raise ValueError(f"非法版本号 {v!r}（要求 semver，如 1.0.0）")
         return v
 
     @field_validator("handler")

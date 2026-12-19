@@ -5,6 +5,13 @@ from typing import Any, TypedDict
 
 
 class ScreeningState(TypedDict, total=False):
+    # ---- 冻结头 ----
+    thread_id: str
+    parent_run_id: str
+    persona_id: str | None
+    phase: str
+    next_action: str
+
     # ---- 输入（运行开始冻结） ----
     application_id: str
     run_version: int
@@ -13,6 +20,7 @@ class ScreeningState(TypedDict, total=False):
     resume_text: str               # 直接文本输入（与 resume_path 二选一）
     resume_path: str               # 文件路径输入（txt/md/docx/pdf）
     config_snapshot: dict[str, Any]
+    rerun_from: str | None         # 驳回新版本：match_draft | extract_profile
 
     # ---- ingest_parse ----
     parsed: dict[str, Any] | None
@@ -56,6 +64,11 @@ class ScreeningState(TypedDict, total=False):
     route_after_hr: str
     hr_decision: dict[str, Any] | None
     hr_decision_inserted: bool
+    reject_new_version: int | None
+    reject_new_thread_id: str | None
+    reject_rerun_from: str | None
+    reject_existing: bool
+    reject_outcome: str | None
     terminal_payload: dict[str, Any]
 
     # ---- 题单 ----

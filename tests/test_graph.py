@@ -198,58 +198,103 @@ async def test_hold_loop_then_eliminate(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # 3) 非法 HR 决策 / 缺 reason
 # --------------------------------------------------------------------------- #
-async def test_invalid_hr_payload_ends_in_error_not_silent_pass(tmp_path: Path) -> None:
+async def test_invalid_hr_payload_keeps_interrupt_and_writes_nothing(tmp_path: Path) -> None:
     eng, _ = _engine(tmp_path)
     async with eng:
         await eng.start("app-bad", JOB, resume_text=RESUME, resume_doc_id="resume:b")
         r = await eng.resume("app-bad", {"decision": "直接通过吧", "reason": "x"})
-        assert r.interrupted is False
-        assert r.status == RunStatus.ERROR.value
-        assert r.state["status"] == RunStatus.ERROR.value
-        run = await eng.store.get_run("app-bad", 1)
-        assert run["status"] == "error"
+        assert r.interrupted is True
+        assert r.status == RunStatus.AWAITING_HR.value
+        payload = r.interrupt_payload or {}
+        assert payload["gate"] == "hr_gate"
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "INVALID_RESUME"
         assert await eng.store.list_hr_decisions("app-bad", 1) == []
+        assert await eng.store.get_run("app-bad", 1) is None
+        assert await eng.store.list_outbox() == []
+        # 修正后仍可在同一中断点继续
+        r_ok = await eng.resume("app-bad", PASS)
+        assert r_ok.interrupted is False
+        assert r_ok.status == RunStatus.COMPLETED.value
+        assert await eng.store.list_hr_decisions("app-bad", 1)  # 仅最终 1 条通过
 
-        # 缺 reason
+        # 缺 reason：淘汰/通过/驳回都要求理由非空
         r2 = await eng.start("app-bad2", JOB, resume_text=RESUME, resume_doc_id="resume:b2")
         assert r2.interrupted
         r3 = await eng.resume("app-bad2", {"decision": "通过"})
-        assert r3.status == RunStatus.ERROR.value
+        assert r3.interrupted is True
+        assert (r3.interrupt_payload or {})["error"]["code"] == "INVALID_RESUME"
         assert await eng.store.list_hr_decisions("app-bad2", 1) == []
+        r4 = await eng.resume("app-bad2", ELIMINATE)
+        assert r4.interrupted is False
+        assert r4.status == RunStatus.REJECTED_BY_HR.value
+        decisions = await eng.store.list_hr_decisions("app-bad2", 1)
+        assert [d["decision"] for d in decisions] == ["淘汰"]
 
 
 # --------------------------------------------------------------------------- #
 # 4) 驳回重跑两路
 # --------------------------------------------------------------------------- #
 async def test_reject_rerun_from_match_draft(tmp_path: Path) -> None:
+    from app.engine.service import ThreadReadOnlyError
+
     eng, prov = _engine(tmp_path)
     async with eng:
         r1 = await eng.start("app-rerun-md", JOB, resume_text=RESUME, resume_doc_id="resume:rm")
         assert r1.interrupted
+        old_tid = thread_id_for("app-rerun-md", 1)
         r2 = await eng.resume(
             "app-rerun-md",
             {"decision": "驳回", "reason": "初评引用存在疑问，请重新评分", "rerun_from": "match_draft"},
         )
         assert r2.interrupted is True
-        assert r2.state["rerun_count"] == 1
+        assert r2.thread_id == thread_id_for("app-rerun-md", 2)
+        assert r2.interrupt_payload["gate"] == "hr_gate"
+        assert r2.state["parent_run_id"] == old_tid
+        assert r2.state["rerun_from"] == "match_draft"
+        # 驳回只重跑 match_draft/blue_team，不重复 extract_profile
         assert prov.calls_by_purpose == {
             "extract_profile": 1,
             "match_scores": 2,
             "blue_team_review": 2,
         }
-        run = await eng.store.get_run("app-rerun-md", 1)
-        assert run["rerun_count"] == 1
+        # 旧版本只读终态
+        run1 = await eng.store.get_run("app-rerun-md", 1)
+        assert run1["status"] == "rejected_by_hr"
+        assert run1["active_run_version"] == 2
+        assert json.loads(run1["final_payload_json"])["new_run_version"] == 2
+        with pytest.raises(ThreadReadOnlyError) as ei:
+            await eng.resume("app-rerun-md", PASS, run_version=1)
+        assert ei.value.code == "RUN_READ_ONLY"
+        # 新版本 run 行
+        run2 = await eng.store.get_run("app-rerun-md", 2)
+        assert run2["parent_run_id"] == old_tid
+        assert run2["status"] == "pending"
+        # v1 驳回决策保留、v1 match_report 不被 v2 覆盖；v2 完成前无新题单
         decisions = await eng.store.list_hr_decisions("app-rerun-md", 1)
         assert decisions[0]["decision"] == "驳回"
         assert decisions[0]["rerun_from"] == "match_draft"
-        # 第二次通过
-        r3 = await eng.resume("app-rerun-md", PASS)
+        assert decisions[0]["parent_run_id"] == old_tid
+        assert await eng.store.get_match_report("app-rerun-md", 1, rerun_count=0) is not None
+        assert await eng.store.list_hr_decisions("app-rerun-md", 2) == []
+        # outbox 只有 rerun_requested（旧 run）
+        evs = await eng.store.list_outbox()
+        assert [e["event_type"] for e in evs] == ["rerun_requested"]
+        # v2 通过后锁版（新题单 id 属于 v2），v1 仍只读
+        r3 = await eng.resume("app-rerun-md", PASS, run_version=2)
+        assert r3.interrupted is False
         assert r3.status == RunStatus.COMPLETED.value
-        assert r3.state["rerun_count"] == 1
-        reports = await eng.store.get_match_report("app-rerun-md", 1, rerun_count=1)
-        assert reports is not None
-        evs = [e["event_type"] for e in await eng.store.list_outbox()]
-        assert evs == ["rerun_requested", "final_completed"]
+        qs = QuestionSet.model_validate(r3.state["question_set"])
+        assert qs.id == "qs:app-rerun-md:v2"
+        assert qs.status == QuestionSetStatus.LOCKED
+        saved = await eng.store.get_question_set("qs:app-rerun-md:v2", "app-rerun-md", 2)
+        assert saved is not None and saved["status"] == "locked"
+        assert await eng.store.get_question_set("qs:app-rerun-md:v1", "app-rerun-md", 1) is None
+        assert prov.calls_by_purpose["draft_questions"] == 1
+        evs2 = [e["event_type"] for e in await eng.store.list_outbox()]
+        assert evs2 == ["rerun_requested", "final_completed"]
+        with pytest.raises(ThreadReadOnlyError):
+            await eng.resume("app-rerun-md", PASS, run_version=1)
 
 
 async def test_reject_rerun_from_extract_profile(tmp_path: Path) -> None:
@@ -262,12 +307,14 @@ async def test_reject_rerun_from_extract_profile(tmp_path: Path) -> None:
             {"decision": "驳回", "reason": "画像抽取有误，请重抽", "rerun_from": "extract_profile"},
         )
         assert r2.interrupted is True
+        assert r2.thread_id == thread_id_for("app-rerun-ep", 2)
+        assert r2.state["rerun_from"] == "extract_profile"
         assert prov.calls_by_purpose == {
             "extract_profile": 2,
             "match_scores": 2,
             "blue_team_review": 2,
         }
-        r3 = await eng.resume("app-rerun-ep", PASS)
+        r3 = await eng.resume("app-rerun-ep", PASS, run_version=2)
         assert r3.status == RunStatus.COMPLETED.value
         assert prov.calls_by_purpose["draft_questions"] == 1
 
@@ -288,9 +335,9 @@ async def test_fabricated_quote_core_downgraded_to_insufficient_total_null(tmp_p
         assert dims["d03"]["status"] == "insufficient_evidence"
         assert dims["d03"]["score"] is None
         assert "evidence_repair_started" in " ".join(payload["flags"])
-        # 有界修复：初评 1 次 + 修复 2 次（核心维仍无法回验 → 降级）
+        # 有界修复：初评 1 次 + 修复 1 次（配置 repair_attempts=1；核心维仍无法回验 → 降级）
         assert prov.calls_by_purpose["match_scores"] == 1
-        assert prov.calls_by_purpose["repair_evidence"] == 2
+        assert prov.calls_by_purpose["repair_evidence"] == 1
         r2 = await eng.resume("app-neg-core", PASS)
         assert r2.status == RunStatus.COMPLETED.value
         report = r2.state["match_report"]
@@ -321,7 +368,7 @@ async def test_fabricated_quote_optional_forced_zero(tmp_path: Path) -> None:
         assert "evidence_downgraded:d08" in payload["flags"]
         r2 = await eng.resume("app-neg-opt", PASS)
         assert r2.status == RunStatus.COMPLETED.value
-        assert prov.calls_by_purpose["repair_evidence"] == 2
+        assert prov.calls_by_purpose["repair_evidence"] == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -491,7 +538,7 @@ def test_cross_process_kill_then_resume_no_duplicate_llm_or_notification(tmp_pat
     # 进程 1：start → 到 hr_gate 中断后立即硬退出（模拟 kill）
     p1 = _run_proc(tmp_path, {**common, "action": "start", "hard_exit": True})
     assert p1["interrupted"] is True
-    assert p1["status"] == "pending"
+    assert p1["status"] == "awaiting_hr"
     assert p1["counts"] == {
         "screening_runs": 0,
         "match_reports": 0,

@@ -376,6 +376,7 @@ class HRDecisionRecord(BaseModel):
     application_id: str
     run_version: int = 1
     rerun_count: int = 0
+    parent_run_id: str = ""
     decision: HRDecision
     reason: str = Field(min_length=1)
     rerun_from: RerunFrom | None = None

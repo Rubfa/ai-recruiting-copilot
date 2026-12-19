@@ -3,10 +3,13 @@
 - thread_id = ``screen:{application_id}:v{run_version}``（跨进程可恢复）；
 - ``ainvoke`` / ``astream`` 驱动，禁止 ``invoke``（R-09）；
 - 图在 interrupt 之前不写任何业务库表（零副作用）；resume 之前先核对决策合法性；
+- 驳回：旧版本 thread 只读终态（再 resume 抛 ``ThreadReadOnlyError``），
+  服务以新 run_version 启动新 thread（parent_run_id 指向旧 thread，rerun_from 决定起点）；
 - 通知类副作用经 outbox：先落库、后由 ``dispatch_notifications`` 投递，重复投递不重复通知。
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,9 +29,35 @@ from app.skills import SkillRegistry, build_registry
 
 RECURSION_LIMIT = 200
 
+READ_ONLY_STATUSES: frozenset[str] = frozenset(
+    {
+        RunStatus.REJECTED_BY_HR.value,
+        RunStatus.REJECTED_HARD_GATE.value,
+        RunStatus.NEEDS_MANUAL_EDUCATION.value,
+        RunStatus.UNQUALIFIED.value,
+        RunStatus.COMPLETED.value,
+        RunStatus.ERROR.value,
+    }
+)
+
 
 def thread_id_for(application_id: str, run_version: int = 1) -> str:
     return f"screen:{application_id}:v{int(run_version)}"
+
+
+class ThreadReadOnlyError(RuntimeError):
+    """旧版本 thread 已处于只读终态（如驳回后的 rejected_by_hr），不可再 resume。"""
+
+    code = "RUN_READ_ONLY"
+
+    def __init__(self, thread_id: str, status: str, message: str | None = None) -> None:
+        self.thread_id = thread_id
+        self.status = status
+        super().__init__(
+            message
+            or f"线程 {thread_id} 已处于只读终态 {status}，不可再 resume；"
+            f"请改为 resume 新版本线程或重新发起申请"
+        )
 
 
 @dataclass
@@ -157,7 +186,7 @@ class ScreeningEngine:
         resume_path: str | None = None,
         run_version: int = 1,
     ) -> EngineResult:
-        """启动（或恢复同一 thread 上未完成的中断）一次筛选运行。"""
+        """启动一次筛选运行（到 hr_gate interrupt 或终态）。"""
         self._require()
         assert self._graph is not None
         if not application_id or not application_id.strip():
@@ -172,6 +201,12 @@ class ScreeningEngine:
                 f"线程 {tid} 已存在运行状态：不要重复 start；待定/中断请用 resume({application_id!r}, {run_version})"
             )
         init: dict[str, Any] = {
+            "thread_id": tid,
+            "parent_run_id": "",
+            "persona_id": None,
+            "phase": "ingest",
+            "next_action": "ingest_parse",
+            "rerun_from": None,
             "application_id": application_id,
             "run_version": int(run_version),
             "job": job_obj.model_dump(mode="json"),
@@ -199,7 +234,14 @@ class ScreeningEngine:
         *,
         run_version: int = 1,
     ) -> EngineResult:
-        """从 HR 挂起点恢复运行（可以 resume 任意多次：待定 → 再次挂起，或通过/驳回/淘汰）。"""
+        """从 HR 挂起点恢复运行。
+
+        - 旧版本只读终态（如驳回后的 v1）→ 抛 ``ThreadReadOnlyError``；
+        - 非法 resume → 图内不写库，重新 interrupt（状态 awaiting_hr，payload.ok=false）；
+        - 待定 → 写 awaiting_hr + outbox 后再次 interrupt；
+        - 通过 → 继续出题锁版；淘汰 → 终态；
+        - 驳回 → 旧 run 转只读终态（原子事务），随后以新 run_version 启动新 thread 至 hr_gate。
+        """
         self._require()
         assert self._graph is not None
         tid = thread_id_for(application_id, run_version)
@@ -207,14 +249,138 @@ class ScreeningEngine:
         snapshot = await self._graph.aget_state(cfg)
         if snapshot is None or not getattr(snapshot, "values", None):
             raise RuntimeError(f"线程 {tid} 不存在运行状态，请先 start")
+        values = dict(snapshot.values)
+        status = values.get("status")
         interrupts = getattr(snapshot, "interrupts", None) or ()
+        if status in READ_ONLY_STATUSES:
+            extra = ""
+            if status == RunStatus.REJECTED_BY_HR.value:
+                extra = (
+                    f"；该申请已被驳回，请使用新版本线程 {thread_id_for(application_id, int(run_version) + 1)}"
+                )
+            raise ThreadReadOnlyError(
+                tid, str(status), f"线程 {tid} 已处于只读终态 {status}，不可再 resume{extra}"
+            )
         if not interrupts:
             raise RuntimeError(f"线程 {tid} 当前不处于可恢复的中断点（可能已完成）")
         result = await self._graph.ainvoke(
             Command(resume=resume_payload),
             config=self._cfg(application_id, run_version),
         )
-        return self._to_result(tid, result)
+        res = self._to_result(tid, result)
+        if not res.interrupted and res.state.get("reject_new_version"):
+            new_ver = int(res.state["reject_new_version"])
+            new_tid = str(res.state.get("reject_new_thread_id") or thread_id_for(application_id, new_ver))
+            if res.state.get("reject_existing"):
+                existing = await self._await_existing_run(new_tid, timeout_s=5.0)
+                if existing is not None:
+                    return existing
+                return EngineResult(
+                    thread_id=new_tid,
+                    interrupted=False,
+                    interrupt_payload=None,
+                    status=RunStatus.PENDING.value,
+                    state={
+                        "application_id": application_id,
+                        "run_version": new_ver,
+                        "thread_id": new_tid,
+                        "parent_run_id": tid,
+                        "status": RunStatus.PENDING.value,
+                        "reject_existing": True,
+                    },
+                )
+            seed = self._rerun_seed(application_id, new_ver, new_tid, tid, {**values, **res.state})
+            result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
+            return self._to_result(new_tid, result2)
+        return res
+
+    async def _await_existing_run(
+        self, thread_id: str, *, timeout_s: float = 5.0
+    ) -> EngineResult | None:
+        """并发驳回 CAS 失败方：等待并读取已存在的新版本线程结果（幂等返回）。"""
+        assert self._graph is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while True:
+            snap = await self._graph.aget_state({"configurable": {"thread_id": thread_id}})
+            if snap is not None and getattr(snap, "values", None):
+                values = dict(snap.values)
+                interrupts = getattr(snap, "interrupts", None) or ()
+                payload: dict[str, Any] | None = None
+                if interrupts:
+                    first = interrupts[0]
+                    val = getattr(first, "value", first)
+                    payload = val if isinstance(val, dict) else {"value": val}
+                if interrupts:
+                    status = RunStatus.AWAITING_HR.value
+                    values["status"] = status
+                else:
+                    status = values.get("status")
+                return EngineResult(
+                    thread_id=thread_id,
+                    interrupted=bool(interrupts),
+                    interrupt_payload=payload,
+                    status=status,
+                    state=values,
+                )
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(0.05)
+
+    def _rerun_seed(
+        self,
+        application_id: str,
+        new_version: int,
+        new_thread_id: str,
+        old_thread_id: str,
+        src: dict[str, Any],
+    ) -> dict[str, Any]:
+        """从旧 run 状态构造新版本 thread 的初始 state（重新进入 hr_gate）。"""
+        return {
+            "thread_id": new_thread_id,
+            "parent_run_id": old_thread_id,
+            "persona_id": None,
+            "phase": "ingest",
+            "next_action": "ingest_parse",
+            "rerun_from": src.get("reject_rerun_from") or src.get("rerun_from") or "match_draft",
+            "application_id": application_id,
+            "run_version": int(new_version),
+            "job": src.get("job") or {},
+            "resume_doc_id": src.get("resume_doc_id") or "",
+            "resume_text": "",
+            "resume_path": "",
+            "config_snapshot": src.get("config_snapshot") or config_snapshot_dict(self.bundle),
+            "parsed": src.get("parsed"),
+            "parsed_text": src.get("parsed_text") or "",
+            "injection_hits": list(src.get("injection_hits") or []),
+            "profile": src.get("profile"),
+            "unverified_fields": list(src.get("unverified_fields") or []),
+            "hard_gate": src.get("hard_gate"),
+            "bonus": src.get("bonus"),
+            "dimensions": None,
+            "repair_attempts": 0,
+            "repair_misses": [],
+            "evidence_flags": [],
+            "evidence_ids": [],
+            "blue_review": None,
+            "blue_note": "",
+            "blue_failed": False,
+            "reeval_done": False,
+            "reflection": None,
+            "reflection_unresolved": False,
+            "match_report": None,
+            "report_saved": False,
+            "required_gaps": [],
+            "gap_texts": {},
+            "rerun_count": 0,
+            "question_round": 0,
+            "question_set": None,
+            "validation_errors": [],
+            "previous_errors": [],
+            "terminal_payload": {},
+            "status": RunStatus.PENDING.value,
+            "error": None,
+        }
 
     async def get_snapshot(self, application_id: str, run_version: int = 1) -> Any:
         self._require()
@@ -224,11 +390,16 @@ class ScreeningEngine:
     def _to_result(self, tid: str, result: dict[str, Any]) -> EngineResult:
         interrupted, payload = _extract_interrupt(result)
         state = _clean_state(result)
+        status = state.get("status") if state else None
+        if interrupted:
+            gate = (payload or {}).get("gate")
+            status = RunStatus.AWAITING_HR.value if gate == "hr_gate" else (status or RunStatus.PENDING.value)
+            state["status"] = status
         return EngineResult(
             thread_id=tid,
             interrupted=interrupted,
             interrupt_payload=payload,
-            status=state.get("status") if state else None,
+            status=status,
             state=state,
         )
 

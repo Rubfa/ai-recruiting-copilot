@@ -6,6 +6,7 @@ Skill 是带版本的最小能力单元；统一返回 SkillResult{ok, data, err
 - 未知 skill、非法入参、处理器异常一律返回 ok=False + error，不向上抛裸异常。
 """
 from __future__ import annotations
+import re
 
 import json
 import time
@@ -104,6 +105,9 @@ async def call_llm_json(
     return parsed, int(resp.tokens), str(resp.model)
 
 
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
 class SkillRegistry:
     """Skill 注册表与统一执行入口。"""
 
@@ -113,10 +117,23 @@ class SkillRegistry:
         self.call_log: list[str] = []
 
     def register(self, spec: SkillSpec) -> None:
-        if not spec.name:
+        """注册 Skill；对 5 个必填 manifest 字段与 semver 版本号做 fail-closed 校验。"""
+        if not spec.name or not spec.name.strip():
             raise ValueError("SkillSpec.name 不能为空")
+        if not isinstance(spec.version, str) or not _VERSION_RE.match(spec.version):
+            raise ValueError(f"skill {spec.name!r} 的版本号非法: {spec.version!r}（要求 semver，如 1.0.0）")
+        if not isinstance(spec.description, str) or not spec.description.strip():
+            raise ValueError(f"skill {spec.name!r} 缺少必填字段 description")
+        if not callable(spec.handler):
+            raise ValueError(f"skill {spec.name!r} 缺少必填字段 handler（必须可调用）")
+        for field_name in ("input_schema", "output_schema"):
+            schema = getattr(spec, field_name)
+            if not isinstance(schema, dict) or schema.get("type") != "object" or "properties" not in schema:
+                raise ValueError(
+                    f"skill {spec.name!r} 缺少必填字段 {field_name}（必须为 type=object 且含 properties 的 schema）"
+                )
         if spec.name in self._skills:
-            raise ValueError(f"skill 重复注册: {spec.name}")
+            raise ValueError(f"skill 重复注册（不覆盖已有注册）: {spec.name}")
         self._skills[spec.name] = spec
 
     def get(self, name: str) -> SkillSpec:

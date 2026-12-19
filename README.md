@@ -4,7 +4,7 @@
 
 **把「JD + 简历 → 可解释的匹配报告 → 锁版题单 → 有界追问的模拟面试 → 带证据的终评报告 → HR 决策反馈」串成一条可回放、可校验、越用越准的证据链。**
 
-**LangGraph 双图编排**（`Scene1Graph` + 按角色 Profile 编译的 `InterviewGraph`，`SqliteSaver` Checkpointer + `interrupt` 人工门）　｜　**1 Agent Runtime · 多 Skill · RAG · 配置三级缓存**　｜　LLM 只做判断与生成，分数、门槛、预算、校验、回验由代码算
+**LangGraph 双图编排**（`Scene1Graph` + 按角色 Profile 编译的 `InterviewGraph`，`AsyncSqliteSaver` Checkpointer + `interrupt` 人工门）　｜　**1 Agent Runtime · 多 Skill · RAG · 配置三级缓存**　｜　LLM 只做判断与生成，分数、门槛、预算、校验、回验由代码算
 
 [![Status](https://img.shields.io/badge/status-M0%20candidate%20%C2%B7%20M1%E2%80%93M5%20pending-orange)](#当前状态)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -24,7 +24,7 @@
 
 > [!IMPORTANT]
 > **2026-12-19：M0 工程地基为候选实现（待 evaluator 按 `docs/reviews/m0-acceptance-eval-plan-001.md` 复核）；M1–M5 未开始。**
-> 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点；场景二 12 节点）、SkillRegistry + manifest 驱动注册（7 个 Skill）、MockProvider、SQLite 业务库 17 张表 DDL 与约束、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
+> 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + manifest 驱动注册（7 个 Skill）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
 > 未实现 / 未验收：FastAPI 服务与前端、真实 LLM / Milvus / MinIO / Redis 接入、M1–M5 功能、`make eval` 真实评测数字、Demo 视频与截图。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
 
 | 项 | 状态 |
@@ -195,10 +195,10 @@ flowchart TB
         API["/api/jobs · /api/resumes · /api/screenings · /api/decisions<br/>/api/question-sets · /api/interviews · /api/feishu · /api/evals"]
     end
 
-    subgraph ORCH["③ 编排层：LangGraph 是唯一流程控制者（StateGraph + SqliteSaver + interrupt）"]
+    subgraph ORCH["③ 编排层：LangGraph 是唯一流程控制者（StateGraph + AsyncSqliteSaver + interrupt）"]
         S1["Scene1Graph · thread_id = screen:{application_id}:v{run_version}<br/>12 主节点 + 4 辅助/分支；固定顺序 + 三条有上限回退边<br/>HR 门 ⑧ interrupt：通过 / 待定 / 驳回 / 淘汰"]
         S2["InterviewGraph · 按角色 Profile 编译/缓存<br/>thread_id = interview:{interview_id} · 每场独立 Checkpoint/历史/memory<br/>await_answer + hr_decide 两处 interrupt · should_end 条件边"]
-        CK["SqliteSaver Checkpointer<br/>只存图恢复状态；业务真源写 SQLite 业务表"]
+        CK["AsyncSqliteSaver Checkpointer<br/>只存图恢复状态；业务真源写 SQLite 业务表"]
     end
 
     subgraph SKILLS["④ 能力层：Skill Registry（版本化 · schema 约束 · 不传控制流）"]
@@ -263,7 +263,7 @@ flowchart TB
 
 **怎么读这张架构图（与最新 LangGraph v5 真源一致）**
 
-- **流程只归 LangGraph**：所有节点顺序、条件边、循环上限、人工挂起与恢复都由两张 `StateGraph` 控制；LLM 只在节点内做受约束的判断/生成，不决定下一步走向。`SqliteSaver` 只保存图恢复状态，业务事实仍以 SQLite 业务表为唯一真源。
+- **流程只归 LangGraph**：所有节点顺序、条件边、循环上限、人工挂起与恢复都由两张 `StateGraph` 控制；LLM 只在节点内做受约束的判断/生成，不决定下一步走向。`AsyncSqliteSaver` 只保存图恢复状态，业务事实仍以 SQLite 业务表为唯一真源。
 - **场景一 `Scene1Graph`**：`ingest_parse → extract_profile → hard_filter → match_draft → evidence_verify`（可回退 `repair_evidence` ≤1）`→ aggregate_score → blue_team_reflect`（可复评 ≤1）`→ hr_gate`（HR `interrupt`，通过/待定/驳回/淘汰）`→ question_gen → question_validate`（可回退 `question_supplement` ≤2）`→ lock_question_set → persist_and_notify → END`；`thread_id = screen:{application_id}:v{run_version}`（驳回产生新版本新 thread；默认 `rerun_from=match_draft`，可选 `extract_profile` 或重新上传）。详见 [Scene1Graph 流程图](docs/langgraph-architecture.html#scene1)。
 - **场景二 `InterviewGraph`**：每个角色 Profile 编译/缓存一份图，一场面试一个 `thread_id = interview:{interview_id}`；`init_interview → await_answer(interrupt) → analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer → should_end?`（否 → 回 `await_answer`，是 → `aggregate_dimensions → final_report → hr_decide(interrupt) → END`）。详见 [InterviewGraph 流程图](docs/langgraph-architecture.html#scene2)。
 - **角色不是同场多 Agent 对话**：沿用 PUA 的风味机制——同一 Agent Runtime 按角色 Profile 确定性装配核心契约 `interview_core.md` + `persona.md` + `methodology.md` 并锁定 `persona_id / version / prompt_hash`；白名单 3 角色，换角或重开一律新 `thread_id`，历史/记忆/Checkpoint 不继承。**人设只注入 `compose_reply`**，`analyze_answer / plan_turn / validate_turn_plan / evaluate_answer` 均不读人设——人格只改怎么说，不改怎么判：3 个角色的动作序列 / 追问次数 / 评分尺度完全一致，仅开场、追问措辞、澄清、收尾等表达模板不同。多角色对比 = 同一份锁版题单 + 同一候选人 × 3 个独立 thread。
@@ -276,7 +276,7 @@ flowchart TB
 | --- | --- | --- |
 | 前端 | Vue 3 + TypeScript + Vite | 单页工作台：岗位/上传/报告/题单/面试间/终评/校准看板 |
 | 后端 | Python 3.12 + FastAPI + Pydantic v2 | 类型化契约；SSE 流式面试对话 |
-| 编排 | **LangGraph**（`StateGraph` + `SqliteSaver` Checkpointer + `interrupt` / `Command(resume)`） | 场景一确定性 `Scene1Graph`；场景二按角色 Profile 编译的 `InterviewGraph`、每场独立 `thread_id`；YAML 只作配置资产，见 [ADR-001](docs/adr-001-langgraph.md) |
+| 编排 | **LangGraph**（`StateGraph` + `AsyncSqliteSaver` Checkpointer + `interrupt` / `Command(resume)`） | 场景一确定性 `Scene1Graph`；场景二按角色 Profile 编译的 `InterviewGraph`、每场独立 `thread_id`；YAML 只作配置资产，见 [ADR-001](docs/adr-001-langgraph.md) |
 | 业务真源 | SQLite（可切 MySQL） | 文档/岗位/候选人/证据/匹配报告/题单/面试/报告/决策/step_runs |
 | 对象存储 | MinIO | 原文件、解析 Markdown、图片 VLM 回填产物；sha256 幂等 |
 | 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync` 写库后失效；**L2 Redis 接入未验收**） |
@@ -466,7 +466,7 @@ AI_ meeting/
 | --- | --- | --- |
 | `app/api/` | M1 起新增（当前 `app/main.py` 仅转发 CLI 入口 `python -m app.main --help`） | 无 FastAPI 路由可放时不建空目录 |
 | `app/agent/` | 等效于 `app/engine/interview_graph.py` + `app/engine/interview_state.py` + `app/skills/` | 场景二 12 节点图、人设白名单与「判断节点不读人设」已由 `validate_persona` / `PERSONA_STYLES` / `compose_reply` 承担 |
-| `app/db/` | 等效于 `app/core/db.py`（17 张业务表 DDL / 约束 / 迁移入口） | SQLite 访问层单文件承载，避免二次真源 |
+| `app/db/` | 等效于 `app/core/db.py`（18 张业务表 DDL / 约束 / 迁移入口：17 张冻结表 + `screening_runs`） | SQLite 访问层单文件承载，避免二次真源 |
 | `config/skills/` | 等效于 `app/skills/manifests/<skill-name>/manifest.yaml`（7 份，manifest 驱动注册） | manifest 与注册代码同源加载 |
 | `config/personas/` | 等效于 `config/interview.yaml` 的 `personas_whitelist` + `app/engine/interview_graph.py` 的 `PERSONA_STYLES` | M0 只做白名单/风格模板；完整 persona.md 包留 M1 |
 | `prompts/` | M1 才落地（M0 不建空目录；当前 prompt 版本号已随 manifest `prompt_version` 与 `SkillMeta` 输出） | 不制造只有 `.gitkeep` 的空壳 |
@@ -474,11 +474,11 @@ AI_ meeting/
 
 ## 评测与验收状态
 
-**M0 候选已通过本地测试（`pytest -o addopts="" -q` 254 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII）；M1–M5 与真实环境验收项仍为「未验收」。** 评测维度与证据对照：
+**M0 候选已通过本地测试（`pytest -o addopts="" -q` 299 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII；`coverage` 行 88.37% / 分支 73.93%，覆盖范围 `app/core`、`app/domain`、`app/services`、`app/engine`）；M1–M5 与真实环境验收项仍为「未验收」。** 评测维度与证据对照：
 
 | 评估维度 | 本项目的对应机制 | 可验收证据（待产出） | 当前状态 |
 | --- | --- | --- | --- |
-| ① AI 工程化能力（编排 / Harness / Prompt / 幻觉与格式） | **LangGraph 两张 StateGraph + `SqliteSaver` Checkpointer + `interrupt` 人工门 + 按角色 Profile/thread 隔离** + Skill Registry + 统一返回协议 + JSON Schema / 修复 + 证据逐字回验 + 注入防护 + 人设隔离 | 源码、`step_runs`、单元测试、`docs/PROMPT_DESIGN.md`、`docs/EVAL_REPORT.md` | 未验收 |
+| ① AI 工程化能力（编排 / Harness / Prompt / 幻觉与格式） | **LangGraph 两张 StateGraph + `AsyncSqliteSaver` Checkpointer + `interrupt` 人工门 + 按角色 Profile/thread 隔离** + Skill Registry + 统一返回协议 + JSON Schema / 修复 + 证据逐字回验 + 注入防护 + 人设隔离 | 源码、`step_runs`、单元测试、`docs/PROMPT_DESIGN.md`、`docs/EVAL_REPORT.md` | 未验收 |
 | ② 系统完整性（闭环 / 输入输出 / 异常处理） | 两条 E2E 主链路；飞书幂等 + 异步 + 回执；解析错误状态；validator 兜底；Mock 降级；刷新恢复；审计 | E2E 测试、异常用例、Demo 视频、截图 | 未验收 |
 | ③ 创新与深度（反思 / 飞轮） | 蓝军复核、证据修复、定向补题、矛盾检测、HR 反馈检索校准、题质量分、Prompt 版本对比 | 评测报告对比、校准看板截图、测试用例 | 未验收 |
 | ④ 代码与文档质量 | 分层目录 + 类型注解 + Pydantic 契约 + 配置外置 + README / 架构图 / Prompt 设计 / 难点 / 一键脚本 | 仓库结构、README 复现演练、`.env.example` | 未验收 |
@@ -504,7 +504,7 @@ AI_ meeting/
 
 | 阶段 · 时间 | 交付物 | 验收信号（目标） | 状态 |
 | --- | --- | --- | --- |
-| M0 规划与地基 · 12-19 上午 | 接口对账清单（`docs/reviews/m0-interface-reconciliation-001.md`）；仓库地基（`pyproject.toml` / `uv.lock` / `.python-version` / `.env.example` / `Makefile`）；金标数据 3 JD × 36 份合成简历（`tests/fixtures/golden/`，`validate_golden --strict` 校验）；Pydantic 领域契约 + 两条 LangGraph 图结构 + AsyncSqliteSaver 跨进程恢复测试；Skill manifest 驱动注册（7 个）；SQLite 17 表 DDL 与约束；配置三级缓存 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync`；Mock 演示 CLI（`python -m app.cli demo`） | 计划与 fixtures 落盘；`pytest -o addopts="" -q` 254 passed；demo / config-sync / validate_golden 可跑；**Milvus + MinIO Spike 未做（M0 不接，未验收）** | **M0 候选（待 evaluator 评审）** |
+| M0 规划与地基 · 12-19 上午 | 接口对账清单（`docs/reviews/m0-interface-reconciliation-001.md`）；仓库地基（`pyproject.toml` / `uv.lock` / `.python-version` / `.env.example` / `Makefile`）；金标数据 3 JD × 36 份合成简历（`tests/fixtures/golden/`，`validate_golden --strict` 校验）；Pydantic 领域契约 + 两条 LangGraph 图结构 + AsyncSqliteSaver 跨进程恢复测试；Skill manifest 驱动注册（7 个）；SQLite 18 表 DDL 与约束（17 张冻结表 + `screening_runs`）；配置三级缓存 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync`；Mock 演示 CLI（`python -m app.cli demo`） | 计划与 fixtures 落盘；`pytest -o addopts="" -q` 299 passed；demo / config-sync / validate_golden 可跑；**Milvus + MinIO Spike 未做（M0 不接，未验收）** | **M0 候选（待 evaluator 评审）** |
 | M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `SqliteSaver`）；解析器；LLM / Mock Provider；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；SQLite / MinIO / Milvus；FastAPI 接口 | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过 | 未开始 |
 | M2 场景二后端闭环 · 12-20 上午 | 人设 E 方案（3 角色包、装配器、白名单、锁角快照、独立会话）；LangGraph 场景二 `InterviewGraph`（按角色 Profile 编译、每场独立 `thread_id`、`interrupt` 等回答、Checkpoint 恢复）；有界追问预算；逐题评估；终评报告；SSE | 脚本/接口完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划 / 超额追问的测试通过 | 未开始 |
 | M3 前端 Demo · 12-20 下午–晚 | Vue3 工作台：岗位管理、上传、候选人排行、匹配报告、题库、面试间、评估报告、反馈按钮 | 浏览器实测完整走通两场景；截图 / 录屏素材 | 未开始 |
