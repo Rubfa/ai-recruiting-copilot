@@ -80,7 +80,7 @@ def test_persona_bundle_includes_five_prompts_with_real_hash_and_not_in_config_i
         assert isinstance(item.version, str) and item.version == tpl.version
         assert item.sha256 == tpl.sha256
         assert len(item.sha256) == 64
-    # bundle_hash 覆盖全部 7 个子项（含 Prompt 的版本+sha256）
+    # bundle_hash 覆盖全部 8 个子项（core:interview + persona:<id> + settings:global + 5 个面试 Prompt；含 Prompt 的版本+sha256）
     assert bundle.bundle_hash == compute_bundle_hash({k: v.sha256 for k, v in bundle.items.items()})
     # 任一 Prompt 子项哈希变化都会改变整体 bundle hash
     mutated = {k: (v.sha256 if k != "prompt:interview_report" else "0" * 64) for k, v in bundle.items.items()}

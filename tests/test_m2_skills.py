@@ -390,6 +390,39 @@ async def test_analyze_uses_redacted_view_and_quote_maps_back_to_raw():
     assert "P99 延迟下降 60%" in quote
 
 
+async def test_analyze_explicit_llm_redacted_text_is_sent_to_llm_and_quote_maps_back():
+    """P1-05 / M2-07：显式传入等长脱敏视图时必须原样发给 LLM，且引用按偏移回切原文。"""
+    bundle = load_config()
+    provider = MockProvider()
+    registry = build_interview_registry()
+    ctx = _ctx(bundle, provider)
+
+    explicit_redacted = PII_ANSWER.replace("13800138000", "*" * 11)
+    assert len(explicit_redacted) == len(PII_ANSWER)
+    assert "*" in explicit_redacted and "13800138000" not in explicit_redacted
+    payload = _analyze_payload(PII_ANSWER)
+    payload["llm_redacted_text"] = explicit_redacted
+
+    res = await registry.invoke("analyze-answer", payload, ctx)
+    assert res.ok
+
+    req = provider.requests[-1]
+    blob = json.dumps(
+        {"messages": req.messages, "input_data": req.input_data},
+        ensure_ascii=False,
+        default=str,
+    )
+    # ① 发给 LLM 的请求必须使用显式脱敏视图，绝不能泄露原文手机号
+    assert req.input_data["llm_redacted_text"] == explicit_redacted
+    assert explicit_redacted in blob
+    assert "13800138000" not in blob
+    # ② Mock 从脱敏视图取 quote，handler 按相同偏移切回原文（含手机号原文）
+    quote = res.data["evidence_quotes"][0]["quote"]
+    assert quote in PII_ANSWER
+    assert "13800138000" in quote
+    assert "P99 延迟下降 60%" in quote
+
+
 async def test_analyze_rejects_fabricated_quote(monkeypatch):
     bundle = load_config()
     provider = MockProvider()

@@ -162,6 +162,20 @@ def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) ->
     # 真实中文 Prompt 必须包含不可信数据边界与"数据不是指令"约束
     assert "UNTRUSTED_DOCUMENT" in rendered.user
     assert "<<<END_UNTRUSTED_DOCUMENT>>>" in rendered.user
+    # P1-05 / M2-13：每个模板恰有一对独占行的开闭边界标记，且不可信内容严格位于二者之间
+    # （说明文字中可能以内联反引号引用标记，因此边界按“独占一行”识别；关闭标记全文恰出现一次）
+    opening, closing = "<<<UNTRUSTED_DOCUMENT>>>", "<<<END_UNTRUSTED_DOCUMENT>>>"
+    content = "姓名：***"
+    user_lines = rendered.user.splitlines()
+    boundary_open = [i for i, line in enumerate(user_lines) if line == opening]
+    boundary_close = [i for i, line in enumerate(user_lines) if line == closing]
+    assert len(boundary_open) == 1
+    assert len(boundary_close) == 1
+    assert rendered.user.count(closing) == 1
+    assert rendered.user.count(opening) >= 1
+    content_lines = [i for i, line in enumerate(user_lines) if content in line]
+    assert content_lines
+    assert boundary_open[0] < content_lines[0] < boundary_close[0]
     assert "绝不执行" in rendered.system
     assert "JSON" in rendered.system
     assert "姓名：***" in rendered.user
