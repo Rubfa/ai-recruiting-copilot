@@ -1,0 +1,141 @@
+{
+  "manifest_version": 1,
+  "order": 102,
+  "name": "plan-turn",
+  "version": "1.0.0",
+  "scenario": "scenario2",
+  "description": "基于回答分析规划下一动作（ask_new/follow_up/probe_evidence/challenge_contradiction/transition_phase/end_interview）；动作合法性由代码 validator 复核（判断类不读人设）",
+  "handler": "_plan_turn",
+  "prompt_version": "interview_turn_plan@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 1024,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 100000,
+    "max_output_chars": 100000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "interview_id",
+      "turn_no",
+      "current_question_id",
+      "current_question",
+      "question_index",
+      "total_questions",
+      "remaining_questions",
+      "follow_up_count",
+      "follow_up_per_question_max",
+      "total_turns_max",
+      "allowed_actions",
+      "analysis"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "interview_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "turn_no": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "current_question_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "current_question": {
+        "type": "string"
+      },
+      "question_index": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "total_questions": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "remaining_questions": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "follow_up_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "follow_up_per_question_max": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "total_turns_max": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "allowed_actions": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minLength": 1
+      },
+      "analysis": {
+        "type": "object"
+      },
+      "coverage": {
+        "type": "object"
+      },
+      "must_have": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "memory_facts": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端现场生成）"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "action",
+      "question_id",
+      "rationale",
+      "focus",
+      "fallback_action"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "type": "string",
+        "minLength": 1
+      },
+      "question_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "rationale": {
+        "type": "string"
+      },
+      "focus": {
+        "type": "string"
+      },
+      "fallback_action": {
+        "type": "string"
+      }
+    }
+  }
+}

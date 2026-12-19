@@ -1,0 +1,124 @@
+{
+  "manifest_version": 1,
+  "order": 103,
+  "name": "compose-reply",
+  "version": "1.0.0",
+  "scenario": "scenario2",
+  "description": "按锁定人设风格把已校验计划表达成面试官回复（唯一注入人设风格块的 Skill；不改变动作/题号/评分）",
+  "handler": "_compose_reply",
+  "prompt_version": "interview_compose_reply@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 2048,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 100000,
+    "max_output_chars": 100000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "interview_id",
+      "turn_no",
+      "persona_id",
+      "persona_label",
+      "persona_version",
+      "persona_prompt",
+      "action",
+      "validated_plan"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "interview_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "turn_no": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "persona_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "persona_label": {
+        "type": "string",
+        "minLength": 1
+      },
+      "persona_version": {
+        "type": "string",
+        "minLength": 1
+      },
+      "persona_prompt": {
+        "type": "string",
+        "minLength": 1
+      },
+      "action": {
+        "type": "string",
+        "minLength": 1
+      },
+      "question_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "question": {
+        "type": "string"
+      },
+      "focus": {
+        "type": "string"
+      },
+      "reply_style": {
+        "type": "string"
+      },
+      "validated_plan": {
+        "type": "object"
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端现场生成）"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "reply",
+      "tone",
+      "action",
+      "question_id",
+      "persona_id",
+      "persona_version"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "reply": {
+        "type": "string",
+        "minLength": 1
+      },
+      "tone": {
+        "type": "string"
+      },
+      "action": {
+        "type": "string",
+        "minLength": 1
+      },
+      "question_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "persona_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "persona_version": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

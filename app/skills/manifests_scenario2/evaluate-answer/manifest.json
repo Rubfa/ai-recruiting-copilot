@@ -1,0 +1,164 @@
+{
+  "manifest_version": 1,
+  "order": 104,
+  "name": "evaluate-answer",
+  "version": "1.0.0",
+  "scenario": "scenario2",
+  "description": "对本轮回答逐维度打分、给出引用与未充分考察项；quote 逐字回验失败自动降级为未充分考察（判断类不读人设）",
+  "handler": "_evaluate_answer",
+  "prompt_version": "interview_answer_evaluate@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 4096,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 100000,
+    "max_output_chars": 100000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "interview_id",
+      "turn_no",
+      "question_id",
+      "question",
+      "answer",
+      "dimensions"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "interview_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "turn_no": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "question_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "question": {
+        "type": "string",
+        "minLength": 1
+      },
+      "answer": {
+        "type": "string",
+        "minLength": 1
+      },
+      "dimensions": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "minLength": 1
+      },
+      "question_rubric": {
+        "type": "object"
+      },
+      "rubric_anchors": {
+        "type": "object"
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端现场生成）"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "dimension_scores",
+      "communication",
+      "unexamined_dimension_ids",
+      "notes"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "dimension_scores": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "dimension_id",
+            "score",
+            "level",
+            "quote",
+            "rationale"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "dimension_id": {
+              "type": "string"
+            },
+            "score": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "excellent",
+                "pass",
+                "fail",
+                "unexamined"
+              ]
+            },
+            "quote": {
+              "type": "string"
+            },
+            "rationale": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "communication": {
+        "type": "object",
+        "required": [
+          "score",
+          "level",
+          "quote",
+          "rationale"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "excellent",
+              "pass",
+              "fail",
+              "unexamined"
+            ]
+          },
+          "quote": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          }
+        }
+      },
+      "unexamined_dimension_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "notes": {
+        "type": "string"
+      }
+    }
+  }
+}

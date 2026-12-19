@@ -18,6 +18,11 @@ from app.skills.manifest import (
     validate_payload,
 )
 from app.skills.scenario1 import register_scenario1_skills
+from app.skills.scenario2 import (
+    build_interview_registry,
+    register_scenario2_skills,
+    scenario2_manifest_dir,
+)
 
 __all__ = [
     "ManifestError",
@@ -27,12 +32,15 @@ __all__ = [
     "SkillOutcome",
     "SkillRegistry",
     "SkillSpec",
+    "build_interview_registry",
     "build_registry",
     "default_manifest_dir",
     "load_manifest_file",
     "load_manifests_dir",
     "parse_manifest",
     "register_scenario1_skills",
+    "register_scenario2_skills",
+    "scenario2_manifest_dir",
     "validate_payload",
 ]
 

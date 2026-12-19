@@ -1,0 +1,171 @@
+{
+  "manifest_version": 1,
+  "order": 101,
+  "name": "analyze-answer",
+  "version": "1.0.0",
+  "scenario": "scenario2",
+  "description": "分析候选人本轮回答：摘要要点、量化指标、矛盾点与记忆事实；所有 quote 由代码逐字回验（判断类不读人设）",
+  "handler": "_analyze_answer",
+  "prompt_version": "interview_answer_analyze@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 2048,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 100000,
+    "max_output_chars": 100000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "interview_id",
+      "turn_no",
+      "question_id",
+      "question",
+      "answer"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "interview_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "turn_no": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "question_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "question": {
+        "type": "string",
+        "minLength": 1
+      },
+      "answer": {
+        "type": "string",
+        "minLength": 1
+      },
+      "dimensions": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "recent_history": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "rolling_summary": {
+        "type": "string"
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端现场生成）"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "answer_summary",
+      "claims",
+      "evidence_quotes",
+      "metrics",
+      "contradictions",
+      "memory_facts",
+      "needs_follow_up",
+      "follow_up_reason"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "answer_summary": {
+        "type": "string"
+      },
+      "claims": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "evidence_quotes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "quote"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "quote": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "metrics": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "contradictions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "with_turn_no",
+            "summary",
+            "quote"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "with_turn_no": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "summary": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "memory_facts": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "fact",
+            "turn_no",
+            "quote"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "fact": {
+              "type": "string"
+            },
+            "turn_no": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "quote": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "needs_follow_up": {
+        "type": "boolean"
+      },
+      "follow_up_reason": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -537,6 +537,256 @@ def _build_questions(inp: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- #
+# 场景二：模拟面试（输入感知 Mock；判断类不读人设，compose 才用角色风格）
+# --------------------------------------------------------------------------- #
+INTERVIEW_METRIC_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|ms|秒|分钟|小时|天|人|次|个|项|QPS|qps|TPS|tps)",
+    re.IGNORECASE,
+)
+INTERVIEW_VAGUE_WORDS: tuple[str, ...] = (
+    "不太清楚", "不清楚", "不知道", "忘了", "没做过", "差不多", "还行", "一般吧", "随便",
+)
+
+# 3 个白名单角色的风格模板（与 interview_graph.PERSONA_STYLES 同口径，此处独立定义避免循环依赖）
+MOCK_INTERVIEW_STYLES: dict[str, dict[str, str]] = {
+    "strict_tech_director": {
+        "label": "严格技术总监",
+        "opening": "我是本场面试官。请用具体事实和数据回答，不要泛泛而谈。第一题：{question}",
+        "ask_new": "下一题，直接讲重点：{question}",
+        "follow_up": "这个回答太笼统。就刚才的问题再具体说说：{question}",
+        "probe_evidence": "你提到了数字，请说明口径、你的个人贡献和验证方式：{question}",
+        "challenge_contradiction": "你的回答存在前后不一致，请解释取舍依据：{question}",
+        "transition_phase": "这部分先到这里，进入下一环节：{question}",
+        "end_interview": "面试结束。感谢你的时间，后续结论由 HR 通知。",
+    },
+    "friendly_hr": {
+        "label": "亲和 HR",
+        "opening": "你好，我是今天的面试官，放轻松，我们像聊天一样开始。第一个问题：{question}",
+        "ask_new": "谢谢你刚才的分享，我们来看下一个问题：{question}",
+        "follow_up": "谢谢，能再多讲一点点吗？我想更了解：{question}",
+        "probe_evidence": "你刚才提到了一些成果，方便举个小例子说明吗？{question}",
+        "challenge_contradiction": "我注意到这里和前面说的不太一样，能帮我理一理吗？{question}",
+        "transition_phase": "好的，我们轻松进入下一部分：{question}",
+        "end_interview": "今天的问题就到这里啦，谢谢你真诚的分享，请等待后续通知。",
+    },
+    "structured_hiring_manager": {
+        "label": "结构化招聘经理",
+        "opening": "你好，本场面试按结构化提纲进行，每道题我都会记录要点。第一题：{question}",
+        "ask_new": "下一题（请按情境-任务-行动-结果组织回答）：{question}",
+        "follow_up": "请按 STAR 结构补充刚才问题的行动与结果：{question}",
+        "probe_evidence": "请补充可量化的结果和验证方式：{question}",
+        "challenge_contradiction": "请对照之前陈述，解释矛盾点与决策依据：{question}",
+        "transition_phase": "切换到下一考察维度：{question}",
+        "end_interview": "结构化面试环节结束，感谢配合，评估结论将由 HR 统一反馈。",
+    },
+}
+
+
+def _interview_sentences(text: str) -> list[str]:
+    """把回答切成原文中真实存在的句子片段（保证 quote 可逐字回验）。"""
+    parts = [p.strip() for p in re.split(r"[。！？!?\n；;]+", text) if p and p.strip()]
+    return [p for p in parts if p]
+
+
+def _interview_pick_quote(text: str, sentences: list[str], *, prefer_metric: bool) -> str:
+    """从原文句子中挑一条引用：优先含量化指标，其次首句。"""
+    if prefer_metric:
+        for s in sentences:
+            if INTERVIEW_METRIC_RE.search(s):
+                return s
+    return sentences[0] if sentences else ""
+
+
+def _interview_is_vague(text: str) -> bool:
+    if len(text) < 15:
+        return True
+    return any(w in text for w in INTERVIEW_VAGUE_WORDS)
+
+
+def _interview_analyze(inp: dict[str, Any]) -> dict[str, Any]:
+    text = _doc_text(inp).strip()
+    sentences = _interview_sentences(text)
+    has_metric = bool(INTERVIEW_METRIC_RE.search(text))
+    vague = _interview_is_vague(text)
+    needs = (not text) or vague or not has_metric
+    quote = _interview_pick_quote(text, sentences, prefer_metric=has_metric)
+    summary = (quote or text)[:60] if text else "无有效回答"
+    claims = [s[:50] for s in sentences[:3]]
+    metrics = [m.group(0).strip() for m in INTERVIEW_METRIC_RE.finditer(text)]
+    evidence_quotes = [{"quote": quote}] if quote else []
+    memory_facts = (
+        [{"fact": f"候选人陈述：{summary}", "turn_no": int(inp.get("turn_no") or 1), "quote": quote}]
+        if quote
+        else []
+    )
+    if not text:
+        follow_reason = "回答为空，需要请候选人作答"
+    elif vague:
+        follow_reason = "回答过于笼统，缺少具体事实与个人贡献"
+    elif not has_metric:
+        follow_reason = "回答缺少可量化结果，需要追问证据"
+    else:
+        follow_reason = "回答包含具体事实与量化结果，可继续下一题"
+    return {
+        "answer_summary": summary,
+        "claims": claims,
+        "evidence_quotes": evidence_quotes,
+        "metrics": metrics,
+        "contradictions": [],
+        "memory_facts": memory_facts,
+        "needs_follow_up": needs,
+        "follow_up_reason": follow_reason,
+    }
+
+
+def _interview_plan(inp: dict[str, Any]) -> dict[str, Any]:
+    allowed = [str(a) for a in (inp.get("allowed_actions") or []) if isinstance(a, str) and a.strip()]
+    analysis = inp.get("analysis") if isinstance(inp.get("analysis"), dict) else {}
+    needs = bool(analysis.get("needs_follow_up"))
+    metrics = analysis.get("metrics") if isinstance(analysis.get("metrics"), list) else []
+    fu_count = int(inp.get("follow_up_count") or 0)
+    fu_max = int(inp.get("follow_up_per_question_max") or 0)
+    turn_no = int(inp.get("turn_no") or 0)
+    total_max = int(inp.get("total_turns_max") or 12)
+    current_qid = str(inp.get("current_question_id") or "")
+    remaining = [q for q in (inp.get("remaining_questions") or []) if isinstance(q, dict)]
+
+    def _pick(preferred: tuple[str, ...]) -> str:
+        for cand in preferred:
+            if cand in allowed:
+                return cand
+        return allowed[0] if allowed else preferred[0]
+
+    fallback_action = _pick(("ask_new", "transition_phase", "end_interview"))
+    if turn_no + 1 >= total_max or (not remaining and not current_qid):
+        return {
+            "action": "end_interview",
+            "target_question_id": "",
+            "focus": "结束面试并进入评估",
+            "reason": "已达到轮次上限或没有剩余问题",
+            "fallback_action": fallback_action,
+        }
+    if needs and fu_count < fu_max:
+        action = _pick(
+            ("probe_evidence", "follow_up", "challenge_contradiction")
+            if metrics
+            else ("follow_up", "probe_evidence", "challenge_contradiction")
+        )
+        return {
+            "action": action,
+            "target_question_id": current_qid,
+            "focus": "围绕当前回答补充事实、个人贡献与可验证数据",
+            "reason": str(analysis.get("follow_up_reason") or "回答需要追问证据"),
+            "fallback_action": fallback_action,
+        }
+    next_q = remaining[0] if remaining else {}
+    target = str(next_q.get("id") or next_q.get("question_id") or "")
+    action = _pick(("ask_new", "transition_phase", "end_interview"))
+    return {
+        "action": action,
+        "target_question_id": target,
+        "focus": str(next_q.get("question") or "继续下一道面试题")[:60],
+        "reason": "当前问题已获得较完整回答，进入下一题" if current_qid else "开始第一道题",
+        "fallback_action": fallback_action,
+    }
+
+
+def _interview_compose(inp: dict[str, Any]) -> dict[str, Any]:
+    persona_id = str(inp.get("persona_id") or "")
+    style = MOCK_INTERVIEW_STYLES.get(persona_id) or MOCK_INTERVIEW_STYLES["structured_hiring_manager"]
+    action = str(inp.get("action") or "end_interview")
+    question = str(inp.get("question") or "")
+    turn_no = int(inp.get("turn_no") or 0)
+    if action == "end_interview":
+        reply = style["end_interview"]
+    elif action in ("ask_new", "transition_phase"):
+        template = style["opening"] if turn_no == 0 else style[action]
+        reply = template.format(question=question)
+    elif action in ("follow_up", "probe_evidence", "challenge_contradiction"):
+        template = style.get(action) or style["follow_up"]
+        reply = template.format(question=question)
+    else:
+        reply = style["ask_new"].format(question=question)
+    return {"reply": reply, "tone": style["label"]}
+
+
+def _interview_evaluate(inp: dict[str, Any]) -> dict[str, Any]:
+    text = _doc_text(inp).strip()
+    sentences = _interview_sentences(text)
+    has_metric = bool(INTERVIEW_METRIC_RE.search(text))
+    vague = _interview_is_vague(text)
+    dims = [d for d in (inp.get("dimensions") or []) if isinstance(d, dict) and str(d.get("id") or "").strip()]
+    quote = _interview_pick_quote(text, sentences, prefer_metric=has_metric)
+
+    if not text or len(text) < 4:
+        base: float | None = None
+    elif vague:
+        base = 3.0
+    elif has_metric and len(text) >= 30:
+        base = 8.0
+    elif has_metric:
+        base = 7.0
+    elif len(text) >= 30:
+        base = 6.0
+    else:
+        base = 5.0
+
+    def _level(score: float | None) -> str:
+        if score is None:
+            return "unexamined"
+        if score >= 7:
+            return "excellent"
+        if score >= 4:
+            return "pass"
+        return "fail"
+
+    offsets = (0.0, -0.5, 0.5, -0.3, 0.3)
+    dim_scores: list[dict[str, Any]] = []
+    unexamined: list[str] = []
+    for idx, dim in enumerate(dims):
+        did = str(dim["id"])
+        if base is None:
+            unexamined.append(did)
+            dim_scores.append(
+                {
+                    "dimension_id": did,
+                    "score": None,
+                    "level": "unexamined",
+                    "quote": "",
+                    "rationale": "回答内容不足，未充分考察该维度",
+                }
+            )
+            continue
+        score = max(0.0, min(10.0, round(base + offsets[idx % len(offsets)], 1)))
+        dim_scores.append(
+            {
+                "dimension_id": did,
+                "score": score,
+                "level": _level(score),
+                "quote": quote,
+                "rationale": ("回答包含可验证的量化结果与个人贡献" if has_metric else "回答包含一定事实描述，但量化证据不足"),
+            }
+        )
+    if base is None:
+        communication = {"score": None, "level": "unexamined", "quote": "", "rationale": "无有效回答，无法评估表达"}
+        notes = "候选人未给出有效回答"
+    else:
+        communication = {
+            "score": base,
+            "level": _level(base),
+            "quote": quote,
+            "rationale": "表达基本清晰" if not vague else "表达较笼统，需要追问细节",
+        }
+        notes = f"共评估 {len(dim_scores)} 个维度；回答长度 {len(text)} 字；量化指标 {1 if has_metric else 0} 处"
+    return {
+        "dimension_scores": dim_scores,
+        "communication": communication,
+        "unexamined_dimension_ids": unexamined,
+        "notes": notes,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 分发
 # --------------------------------------------------------------------------- #
 def respond(purpose: str, inp: dict[str, Any]) -> dict[str, Any]:
@@ -552,4 +802,12 @@ def respond(purpose: str, inp: dict[str, Any]) -> dict[str, Any]:
         return _blue_team_review(inp)
     if purpose in ("draft_questions", "supplement_questions"):
         return {"questions": _build_questions(inp)}
+    if purpose == "interview_analyze_answer":
+        return _interview_analyze(inp)
+    if purpose == "interview_plan_turn":
+        return _interview_plan(inp)
+    if purpose == "interview_compose_reply":
+        return _interview_compose(inp)
+    if purpose == "interview_answer_evaluate":
+        return _interview_evaluate(inp)
     raise ValueError(f"MockProvider 不支持的 purpose: {purpose!r}")
