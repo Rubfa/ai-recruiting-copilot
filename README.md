@@ -212,7 +212,7 @@ flowchart TB
     end
 
     subgraph RUNTIME["⑤ 配置与角色运行时"]
-        CFG["RuntimeConfigCache 三级缓存<br/>L1 进程 LRU 3min+jitter → L2 Redis 30d+jitter（默认路线；不可用显式 NullCache 降级）<br/>→ L3 SQLite config_items / config_snapshots 唯一权威"]
+        CFG["RuntimeConfigCache 三级缓存<br/>L1 进程 LRU 3min+jitter → L2 Redis 30d+jitter（配置 REDIS_URL 才启用；不可用显式 NullCache 降级）<br/>→ L3 SQLite config_items / config_snapshots 唯一权威"]
         SNAP["每次运行冻结 ConfigSnapshot<br/>rubric · prompt · 阈值 · 预算 · persona bundle · prompt_hash"]
         PER["角色白名单 3 角色（E 方案）<br/>strict_tech_director · friendly_hr · structured_hiring_manager<br/>core + persona.md + methodology.md 确定性装配；换角新 thread"]
     end
@@ -270,7 +270,7 @@ flowchart TB
 - **场景一 `Scene1Graph`**：`ingest_parse → extract_profile → hard_filter → match_draft → evidence_verify`（可回退 `repair_evidence` ≤1）`→ aggregate_score → blue_team_reflect`（可复评 ≤1）`→ hr_gate`（HR `interrupt`，通过/待定/驳回/淘汰）`→ question_gen → question_validate`（可回退 `question_supplement` ≤2）`→ lock_question_set → persist_and_notify → END`；`thread_id = screen:{application_id}:v{run_version}`（驳回产生新版本新 thread；默认 `rerun_from=match_draft`，可选 `extract_profile` 或重新上传）。详见 [Scene1Graph 流程图](docs/langgraph-architecture.html#scene1)。
 - **场景二 `InterviewGraph`**：每个角色 Profile 编译/缓存一份图，一场面试一个 `thread_id = interview:{interview_id}`；`init_interview → await_answer(interrupt) → analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer → should_end?`（否 → 回 `await_answer`，是 → `aggregate_dimensions → final_report → hr_decide(interrupt) → END`）。详见 [InterviewGraph 流程图](docs/langgraph-architecture.html#scene2)。
 - **角色不是同场多 Agent 对话**：沿用 PUA 的风味机制——同一 Agent Runtime 按角色 Profile 确定性装配核心契约 `interview_core.md` + `persona.md` + `methodology.md` 并锁定 `persona_id / version / prompt_hash`；白名单 3 角色，换角或重开一律新 `thread_id`，历史/记忆/Checkpoint 不继承。**人设只注入 `compose_reply`**，`analyze_answer / plan_turn / validate_turn_plan / evaluate_answer` 均不读人设——人格只改怎么说，不改怎么判：3 个角色的动作序列 / 追问次数 / 评分尺度完全一致，仅开场、追问措辞、澄清、收尾等表达模板不同。多角色对比 = 同一份锁版题单 + 同一候选人 × 3 个独立 thread。
-- **配置走三级缓存**：L1 进程内 LRU（3min + 0–20% jitter）→ L2 Redis（30 天 + jitter，默认路线、仅配置；不可用时显式 NullCache 降级并保留失效测试）→ L3 SQLite `config_items`（唯一权威）；YAML 只作 seed 源，变更走 `make config-sync`，运行开始冻结 `ConfigSnapshot`。完整设计见 [配置三级缓存架构](docs/config-cache-architecture.html)。
+- **配置走三级缓存**：L1 进程内 LRU（3min + 0–20% jitter）→ L2 Redis（30 天 + jitter，仅配置；**配置 `REDIS_URL` 才启用**，优先级高于 `config/settings.yaml` 的 `cache.l2.enabled`；未配置或不可用时显式 NullCache 降级并保留失效测试）→ L3 SQLite `config_items`（唯一权威）；YAML 只作 seed 源：**仅 `settings.yaml`、`rubrics/match_11d.yaml`、`questions.yaml`、`interview.yaml` 4 份走 `make config-sync`**，`seed_questions.yaml` 与 `prompts/*.jinja2` 由代码加载并做版本/hash 追溯，不进 `ConfigSnapshot`；运行开始冻结 `ConfigSnapshot`。完整设计见 [配置三级缓存架构](docs/config-cache-architecture.html)。
 - **Mock 契约（P1-4，升 P0）**：MockProvider **只替代 LLM 调用**；PDF→Markdown 解析、`evidence_verify`、聚合、validator 永远是真实代码（否则“quote 可回验”是自导自演）。Mock 必须**输入感知**——解析 / 抽取 / 评分 / 出题从当次输入（`parsed_text` / `JobSpec` / `MatchReport`）确定性生成输出；允许确定性模板，但模板里的字段与 `quote` 必须取自当次 `parsed_text`（直接切片原文最稳），禁止与输入无关的静态 fixture；`quote` 必须是输入原文真实子串以保证 `evidence_verify` 通过。契约测试**必含负例**：故意把 `quote` 改成原文里不存在的字符串，`evidence_verify` 必须判未命中并走 `repair_evidence`/降级路径（防“回验函数永远 true”的假实现）。Mock 结果在 `step_runs` 与评测报告显式标 `mode=mock`，不得包装成模型效果。
 
 **存储分工与 RAG 边界**：解析 / 结构化抽取 / 匹配评分不读 RAG；RAG 只服务出题参考、知识库与飞轮回查；`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建向量索引。
@@ -282,14 +282,14 @@ flowchart TB
 | 编排 | **LangGraph**（`StateGraph` + `AsyncSqliteSaver` Checkpointer + `interrupt` / `Command(resume)`） | 场景一确定性 `Scene1Graph`；场景二按角色 Profile 编译的 `InterviewGraph`、每场独立 `thread_id`；YAML 只作配置资产，见 [ADR-001](docs/adr-001-langgraph.md) |
 | 业务真源 | SQLite（可切 MySQL） | 文档/岗位/候选人/证据/匹配报告/题单/面试/报告/决策/step_runs |
 | 对象存储 | MinIO | 原文件、解析 Markdown、图片 VLM 回填产物；sha256 幂等 |
-| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `config-sync` 写库后失效；M1 已接入真实 L2 Redis 客户端，保留 `NullCache(l2=disabled)` 显式降级与失效测试；**L2 Redis 仍待验收**） |
+| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置；配置 REDIS_URL 才启用，优先级高于 settings.yaml cache.l2.enabled；未配置或不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `config-sync` 写库后失效；M1 已接入真实 L2 Redis 客户端，保留 `NullCache(l2=disabled)` 显式降级与失效测试；**L2 Redis 仍待验收**） |
 | 向量库 | Milvus 2.x（BGE-M3 + BGE-Reranker-Large） | 复用前序校园 RAG 链路：稠密+稀疏双索引、`hybrid_search`、RRF k=60、重排、断崖 TopK；不可用时回退 Chroma 本地适配器 |
 | 模型 | OpenAI 兼容 LLM + Mock 兜底 | 无 Key 可跑；Embedding / Rerank 本地模型可配置路径 |
 | 渠道 | 飞书 Bot（`lark-oapi` 长连接 / 事件回调） | Web 上传为必达兜底；未配置飞书时自动关闭且不影响主流程 |
 | 角色运行时（E 方案） | 角色白名单 3 角色：`strict_tech_director` / `friendly_hr` / `structured_hiring_manager` | 每个角色一份 Profile（`interview_core.md` + `persona.md` + `methodology.md`）；编译一份 InterviewGraph，每场独立 `thread_id`；锁 `persona_id/version/prompt_hash`；人设只进 `compose_reply` |
 | 审计与回放 | `step_runs` + `ConfigSnapshot` | 节点级 input_hash / output_json / error / latency / trace_id / prompt_version；业务真源 SQLite，Checkpointer 只存图恢复状态 |
 
-**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；**解析 / 结构化抽取 / 匹配评分不走 RAG**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库 / 评分锚点检索与飞轮回查。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（默认路线，不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
+**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；**解析 / 结构化抽取 / 匹配评分不走 RAG**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库 / 评分锚点检索与飞轮回查。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（配置 REDIS_URL 才启用，未配置/不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
 
 ## 评分体系：11 维 × 100 分
 
@@ -386,11 +386,11 @@ cp .env.example .env      # 默认 LLM_MODE=mock，无需 API Key
 make install              # 安装后端与前端依赖
 make up                   # 启动 Milvus + MinIO + Redis（Docker；Redis 仅配置 L2 可缺省；Milvus 失败回退本地适配器）
 make seed                 # 写入示例 JD、简历、种子题库与演示数据；并把 config/*.yaml 作为 seed 写入 config_items
-make config-sync          # 配置变更唯一入口：修改 rubric / prompt / persona 等 YAML 后执行（先写 SQLite 再失效 L1/L2）
+make config-sync          # 配置同步入口：仅 4 份配置 YAML（settings / match_11d / questions / interview）走此处（先写 SQLite 再失效 L1/L2）；seed_questions.yaml 与 prompts/*.jinja2 由代码加载，版本/hash 写入 step_runs 与报告，不走 config-sync
 make dev                  # 启动 API（:8000）与 Web（:5173），浏览器打开 http://localhost:5173
 ```
 
-首次启动顺序：`install → up → seed（已含 YAML → config_items 的初始 seed）→ dev`；之后修改任何配置才执行 `make config-sync`，不写库的配置变更不会生效。常用命令（目标）：`make down` / `make config-sync` / `make test` / `make eval`。
+首次启动顺序：`install → up → seed（已含 YAML → config_items 的初始 seed）→ dev`；之后修改上述 4 份配置 YAML 后才执行 `make config-sync`，不写库的配置变更不会生效；`seed_questions.yaml` 与 `prompts/` 的变更由代码版本/hash 追溯，不进 `config_items`。常用命令（目标）：`make down` / `make config-sync` / `make test` / `make eval`。
 
 ### 环境变量
 

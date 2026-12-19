@@ -33,6 +33,9 @@ from app.core.runtime_cache import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_SRC = REPO_ROOT / "config"
 
+# M1 契约验收门禁：本文件 9 条用例随 `pytest -m m1_contract` 一起执行
+pytestmark = pytest.mark.m1_contract
+
 
 class _FakeRedisClient:
     """最小同步 Redis 替身：只实现本模块用到的命令，并可注入故障。"""
