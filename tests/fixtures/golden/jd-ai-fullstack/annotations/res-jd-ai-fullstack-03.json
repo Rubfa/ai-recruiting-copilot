@@ -1,0 +1,28 @@
+{
+  "resume_id": "res-jd-ai-fullstack-03",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "柏景然",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发 AI 应用前端页面",
+    "使用 Python 与 FastAPI 开发后端接口并接入 LLM 应用",
+    "负责对话流式输出的前端渲染与错误处理",
+    "使用 SQL 维护业务数据表",
+    "发表论文 1 篇（合成示例：前端交互性能评估）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

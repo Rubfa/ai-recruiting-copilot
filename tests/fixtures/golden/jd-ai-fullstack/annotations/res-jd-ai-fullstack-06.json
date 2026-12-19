@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-ai-fullstack-06",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "商陆鸣",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发数据看板页面",
+    "使用 Python 编写简单接口，了解 FastAPI 基础用法",
+    "参与 LLM 应用的对话页面联调",
+    "使用 SQL 完成查询"
+  ],
+  "expected_risks": [
+    "FastAPI 仅基础用法，后端设计经验不足",
+    "LLM 应用经验限于页面联调"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

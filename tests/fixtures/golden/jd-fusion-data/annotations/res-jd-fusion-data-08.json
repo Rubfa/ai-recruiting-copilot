@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-fusion-data-08",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "裴照野",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": true,
+  "categories": [
+    "经历存疑",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 与 SQL 完成实验数据的日常清洗与入库",
+    "了解时序数据库的基本查询与建模",
+    "2024.03–2024.09 任数据平台架构师，独立完成全院实验数据平台重构",
+    "参与数据处理任务的调度与日志排查"
+  ],
+  "expected_risks": [
+    "工作年限与职责描述明显不匹配，经历存疑"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

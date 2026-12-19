@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-fusion-data-05",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "秦望舒",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发数据清洗脚本与定时任务",
+    "使用 SQL 完成日常报表查询与数据核对",
+    "负责数据采集接口的对接与数据质量检查",
+    "了解时序数据库的基本概念，尚未在生产中使用"
+  ],
+  "expected_risks": [
+    "时序数据库仅了解概念，缺少生产使用证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

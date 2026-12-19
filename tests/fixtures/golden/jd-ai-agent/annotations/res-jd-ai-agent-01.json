@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-ai-agent-01",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "林知远",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "熟练使用 Python 开发高并发后端服务，负责问答服务接口与异步任务调度",
+    "主导基于 LangGraph 的多智能体任务编排平台，支持工具调用与人工中断恢复",
+    "搭建 RAG 检索增强问答链路，使用 Milvus 存储向量并建立离线评测集",
+    "负责 Prompt 工程与版本化实验管理，迭代 30 余版提示模板",
+    "授权发明专利 1 项（合成示例：多智能体工具调度方法）",
+    "使用 LangGraph 拆分检索、规划、校验三类节点",
+    "基于 FastAPI 提供流式对话接口并接入 Docker 部署"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-ai-agent-04",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "许嘉禾",
+  "expected_tier": "强",
+  "degree_level": "doctorate",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "负责基于 LangGraph 的任务型 Agent 工作流设计与上线",
+    "设计 RAG 检索与重排方案，使用 Milvus 管理千万级向量索引",
+    "使用 Python 开发 Agent 工具调用框架，接入 FastAPI 与 Docker 部署",
+    "负责 Prompt 工程与评测基准建设，推动提示版本可回滚",
+    "发表论文 3 篇（合成示例：多步骤任务规划与工具选择）",
+    "授权发明专利 2 项（合成示例：多步骤任务规划与工具选择）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

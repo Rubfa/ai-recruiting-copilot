@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-fusion-data-02",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "方以宁",
+  "expected_tier": "强",
+  "degree_level": "master",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 HDF5 与 MDSplus 管理核聚变实验数据归档",
+    "使用 Python 与 SQL 完成数据质量校验与批量清洗",
+    "负责时序数据库 TDengine 的集群运维与查询优化",
+    "搭建实验数据可视化看板，服务 5 个科研小组",
+    "发表论文 2 篇（合成示例：实验数据清洗方法）",
+    "授权发明专利 1 项（合成示例：时序数据压缩存储）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

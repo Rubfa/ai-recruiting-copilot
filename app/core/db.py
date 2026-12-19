@@ -1,0 +1,698 @@
+"""SQLite 业务库（独立于 LangGraph checkpointer 库）。
+
+约定（R-09 / P0-G1-4 / P0-G2）：
+- 业务库 data/recruit.sqlite 与 checkpointer 库 data/checkpoints.sqlite 分库；
+- 两库均开启 WAL + busy_timeout；业务库连接开启 PRAGMA foreign_keys=ON；
+- 所有写操作幂等：HR 决策按 decision_id 幂等、outbox 按 event_id 幂等、题单锁版后不可覆盖；
+- 通知类副作用走 outbox（先落库后投递），kill→resume 不重复通知；
+- 配置表 config_items（唯一权威，is_current=1 部分唯一索引）/ config_snapshots（只追加审计）；
+- 保留原有 5 表（screening_runs / match_reports / hr_decisions / question_sets / outbox）
+  的 API 兼容，同时落地冻结数据模型其余业务表。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import aiosqlite
+
+from app.domain.enums import QuestionSetStatus
+from app.domain.models import HRDecisionRecord, utc_now_iso
+
+BUSINESS_TABLES: tuple[str, ...] = (
+    "documents",
+    "jobs",
+    "candidates",
+    "evidence_spans",
+    "match_reports",
+    "hr_decisions",
+    "question_sets",
+    "questions",
+    "interviews",
+    "interview_messages",
+    "interview_reports",
+    "decision_feedback",
+    "step_runs",
+    "config_items",
+    "config_snapshots",
+    "outbox",
+    "question_stats",
+)
+
+# 兼容旧 API：table_counts() 仍统计原有 5 表
+LEGACY_TABLES: tuple[str, ...] = (
+    "screening_runs",
+    "match_reports",
+    "hr_decisions",
+    "question_sets",
+    "outbox",
+)
+
+BUSINESS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS screening_runs (
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    job_id TEXT NOT NULL DEFAULT '',
+    resume_doc_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'pending','awaiting_hr','rejected_hard_gate','needs_manual_education',
+        'rejected_by_hr','unqualified','completed','error'
+    )),
+    rerun_count INTEGER NOT NULL DEFAULT 0 CHECK (rerun_count >= 0),
+    question_round INTEGER NOT NULL DEFAULT 0 CHECK (question_round >= 0),
+    current_question_set_id TEXT NOT NULL DEFAULT '',
+    total REAL,
+    decision_suggestion TEXT NOT NULL DEFAULT '',
+    final_payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(final_payload_json)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (application_id, run_version)
+);
+CREATE TABLE IF NOT EXISTS match_reports (
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    rerun_count INTEGER NOT NULL CHECK (rerun_count >= 0),
+    report_json TEXT NOT NULL CHECK (json_valid(report_json)),
+    total REAL,
+    score_status TEXT NOT NULL CHECK (score_status IN ('scored','insufficient_evidence')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (application_id, run_version, rerun_count)
+);
+CREATE TABLE IF NOT EXISTS hr_decisions (
+    decision_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    rerun_count INTEGER NOT NULL CHECK (rerun_count >= 0),
+    decision TEXT NOT NULL CHECK (decision IN ('通过','待定','驳回','淘汰')),
+    reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    rerun_from TEXT CHECK (rerun_from IS NULL OR rerun_from IN ('match_draft','extract_profile')),
+    operator TEXT NOT NULL DEFAULT 'hr',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS question_sets (
+    id TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    status TEXT NOT NULL CHECK (status IN ('draft','locked','unqualified')),
+    hash TEXT NOT NULL,
+    question_set_json TEXT NOT NULL CHECK (json_valid(question_set_json)),
+    created_at TEXT NOT NULL,
+    locked_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (id, application_id, run_version)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    event_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    created_at TEXT NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0,1))
+);
+
+-- ---------------------------------------------------------------------------
+-- 冻结数据模型业务表（P0-G1-4）
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    seniority TEXT NOT NULL DEFAULT 'mid',
+    domain TEXT NOT NULL DEFAULT '',
+    job_family TEXT NOT NULL DEFAULT '',
+    must_have_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(must_have_json)),
+    nice_to_have_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(nice_to_have_json)),
+    responsibilities_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(responsibilities_json)),
+    soft_skills_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(soft_skills_json)),
+    disqualifiers_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(disqualifiers_json)),
+    years_required REAL NOT NULL DEFAULT 3 CHECK (years_required >= 0),
+    min_degree TEXT NOT NULL DEFAULT 'bachelor' CHECK (min_degree IN (
+        'high_school','associate','bachelor','master','doctorate'
+    )),
+    spec_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(spec_json)),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('draft','active','archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS candidates (
+    candidate_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    contact_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(contact_json)),
+    degree_level TEXT NOT NULL DEFAULT 'unknown' CHECK (degree_level IN (
+        'unknown','high_school','associate','bachelor','master','doctorate'
+    )),
+    years_of_experience REAL CHECK (years_of_experience IS NULL OR years_of_experience >= 0),
+    profile_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(profile_json)),
+    pii_redacted INTEGER NOT NULL DEFAULT 1 CHECK (pii_redacted IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS documents (
+    doc_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('jd','resume')),
+    source_channel TEXT NOT NULL DEFAULT 'upload' CHECK (source_channel IN (
+        'upload','feishu','api','seed','manual'
+    )),
+    source_id TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    minio_key TEXT NOT NULL DEFAULT '',
+    parser TEXT NOT NULL DEFAULT '',
+    parse_status TEXT NOT NULL DEFAULT 'received' CHECK (parse_status IN (
+        'received','parsed','needs_ocr','needs_password','failed'
+    )),
+    page_count INTEGER NOT NULL DEFAULT 0 CHECK (page_count >= 0),
+    injection_hits_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(injection_hits_json)),
+    markdown_ref TEXT NOT NULL DEFAULT '',
+    job_id TEXT REFERENCES jobs(job_id) ON DELETE SET NULL,
+    candidate_id TEXT REFERENCES candidates(candidate_id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evidence_spans (
+    evidence_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+    field TEXT NOT NULL,
+    quote TEXT NOT NULL CHECK (length(trim(quote)) > 0),
+    char_start INTEGER NOT NULL CHECK (char_start >= 0),
+    char_end INTEGER NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    created_at TEXT NOT NULL,
+    CHECK (char_end > char_start),
+    UNIQUE (doc_id, field, char_start, char_end)
+);
+CREATE TABLE IF NOT EXISTS questions (
+    question_id TEXT NOT NULL,
+    question_set_id TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    job_id TEXT NOT NULL REFERENCES jobs(job_id),
+    question TEXT NOT NULL CHECK (length(trim(question)) > 0),
+    category TEXT NOT NULL CHECK (category IN (
+        '技术深挖','项目经历','场景设计','行为面','动机与稳定性'
+    )),
+    difficulty TEXT NOT NULL CHECK (difficulty IN ('基础','进阶','挑战')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','retired')),
+    question_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(question_json)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (question_set_id, application_id, run_version, question_id),
+    FOREIGN KEY (question_set_id, application_id, run_version)
+        REFERENCES question_sets(id, application_id, run_version) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS interviews (
+    interview_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL DEFAULT 1 CHECK (run_version >= 1),
+    parent_run_id TEXT NOT NULL DEFAULT '',
+    question_set_id TEXT NOT NULL DEFAULT '',
+    persona_id TEXT NOT NULL CHECK (persona_id IN (
+        'strict_tech_director','friendly_hr','structured_hiring_manager'
+    )),
+    persona_version TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    persona_locked INTEGER NOT NULL DEFAULT 1 CHECK (persona_locked IN (0,1)),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'pending','in_progress','awaiting_hr','completed','aborted'
+    )),
+    phase TEXT NOT NULL DEFAULT '开场' CHECK (phase IN (
+        '开场','简历核实','技术深挖','场景/行为','反问/收尾'
+    )),
+    state_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(state_json)),
+    turn_count INTEGER NOT NULL DEFAULT 0 CHECK (turn_count >= 0),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+CREATE TABLE IF NOT EXISTS interview_messages (
+    id TEXT PRIMARY KEY,
+    interview_id TEXT NOT NULL REFERENCES interviews(interview_id) ON DELETE CASCADE,
+    turn_no INTEGER NOT NULL CHECK (turn_no >= 1),
+    role TEXT NOT NULL CHECK (role IN ('interviewer','candidate','system','hr')),
+    content TEXT NOT NULL,
+    analysis_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(analysis_json)),
+    plan_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(plan_json)),
+    created_at TEXT NOT NULL,
+    UNIQUE (interview_id, turn_no, role)
+);
+CREATE TABLE IF NOT EXISTS interview_reports (
+    interview_id TEXT PRIMARY KEY REFERENCES interviews(interview_id) ON DELETE CASCADE,
+    final_report_json TEXT NOT NULL CHECK (json_valid(final_report_json)),
+    recommendation TEXT NOT NULL CHECK (recommendation IN ('强烈推荐','推荐','待定','不推荐')),
+    average_score REAL NOT NULL CHECK (average_score >= 0 AND average_score <= 10),
+    hr_decision TEXT CHECK (hr_decision IS NULL OR hr_decision IN ('通过','待定','淘汰')),
+    hr_reason TEXT CHECK (hr_reason IS NULL OR length(trim(hr_reason)) > 0),
+    hr_operator TEXT NOT NULL DEFAULT 'hr',
+    hr_decided_at TEXT,
+    persona_snapshot_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(persona_snapshot_json)),
+    config_snapshot_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(config_snapshot_json)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (
+        hr_decision IS NULL OR hr_decision <> '淘汰'
+        OR (hr_reason IS NOT NULL AND length(trim(hr_reason)) > 0)
+    )
+);
+CREATE TABLE IF NOT EXISTS decision_feedback (
+    feedback_id TEXT PRIMARY KEY,
+    decision_id TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL DEFAULT 1 CHECK (run_version >= 1),
+    decision TEXT NOT NULL CHECK (decision IN ('通过','待定','驳回','淘汰')),
+    reason_code TEXT NOT NULL DEFAULT '',
+    reason_text TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT 'hr',
+    prompt_version TEXT NOT NULL DEFAULT '',
+    config_snapshot_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS step_runs (
+    step_run_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL DEFAULT '',
+    run_version INTEGER NOT NULL DEFAULT 1 CHECK (run_version >= 1),
+    interview_id TEXT NOT NULL DEFAULT '',
+    thread_id TEXT NOT NULL DEFAULT '',
+    node TEXT NOT NULL CHECK (length(trim(node)) > 0),
+    skill TEXT NOT NULL DEFAULT '',
+    input_hash TEXT NOT NULL DEFAULT '',
+    output_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(output_json)),
+    error TEXT NOT NULL DEFAULT '',
+    latency_ms REAL NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+    tokens INTEGER NOT NULL DEFAULT 0 CHECK (tokens >= 0),
+    cost REAL NOT NULL DEFAULT 0 CHECK (cost >= 0),
+    trace_id TEXT NOT NULL,
+    prompt_version TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'mock' CHECK (mode IN ('mock','real')),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS config_items (
+    kind TEXT NOT NULL CHECK (kind IN (
+        'rubric','questions','interview','settings','core','persona','prompt','skill'
+    )),
+    logical_key TEXT NOT NULL CHECK (
+        length(trim(logical_key)) > 0
+        AND instr(logical_key, '..') = 0
+        AND instr(logical_key, '/') = 0
+        AND instr(logical_key, char(92)) = 0
+    ),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version >= 1),
+    is_current INTEGER NOT NULL DEFAULT 0 CHECK (is_current IN (0,1)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (kind, logical_key, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_config_items_current
+    ON config_items(kind, logical_key) WHERE is_current = 1;
+CREATE TABLE IF NOT EXISTS config_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('match','interview','eval')),
+    ref_id TEXT NOT NULL,
+    versions_json TEXT NOT NULL CHECK (json_valid(versions_json)),
+    bundle_hash TEXT NOT NULL CHECK (length(bundle_hash) = 64),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS question_stats (
+    question_id TEXT PRIMARY KEY,
+    used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+    hr_adopted_count INTEGER NOT NULL DEFAULT 0 CHECK (hr_adopted_count >= 0),
+    hr_modified_count INTEGER NOT NULL DEFAULT 0 CHECK (hr_modified_count >= 0),
+    hr_rejected_count INTEGER NOT NULL DEFAULT 0 CHECK (hr_rejected_count >= 0),
+    avg_score REAL CHECK (avg_score IS NULL OR (avg_score >= 0 AND avg_score <= 10)),
+    discrimination_proxy REAL CHECK (
+        discrimination_proxy IS NULL OR (discrimination_proxy >= 0 AND discrimination_proxy <= 1)
+    ),
+    quality_score REAL CHECK (
+        quality_score IS NULL OR (quality_score >= 0 AND quality_score <= 1)
+    ),
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_documents_kind ON documents(kind);
+CREATE INDEX IF NOT EXISTS idx_evidence_spans_doc ON evidence_spans(doc_id);
+CREATE INDEX IF NOT EXISTS idx_questions_set ON questions(question_set_id, application_id, run_version);
+CREATE INDEX IF NOT EXISTS idx_interview_messages_interview ON interview_messages(interview_id, turn_no);
+CREATE INDEX IF NOT EXISTS idx_step_runs_thread ON step_runs(thread_id);
+CREATE INDEX IF NOT EXISTS idx_config_snapshots_ref ON config_snapshots(scope, ref_id);
+CREATE INDEX IF NOT EXISTS idx_decision_feedback_decision ON decision_feedback(decision_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_config_snapshots_no_update
+BEFORE UPDATE ON config_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'config_snapshots is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_config_snapshots_no_delete
+BEFORE DELETE ON config_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'config_snapshots is append-only');
+END;
+"""
+
+_FINAL_QS_STATUSES = {QuestionSetStatus.LOCKED.value, QuestionSetStatus.UNQUALIFIED.value}
+
+
+class QuestionSetImmutableError(RuntimeError):
+    """题单已锁版/已判 unqualified，禁止覆盖或回退。"""
+
+
+@dataclass
+class OutboxEvent:
+    event_id: str
+    application_id: str
+    run_version: int
+    event_type: str
+    payload: dict[str, Any]
+    created_at: str
+    delivered: bool = False
+
+
+async def connect_sqlite(db_path: str | Path, busy_timeout_ms: int = 5000) -> aiosqlite.Connection:
+    """打开 SQLite 连接并启用 WAL + busy_timeout + foreign_keys=ON。"""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(str(path))
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+    await conn.execute("PRAGMA foreign_keys=ON")
+    await conn.commit()
+    return conn
+
+
+def connect_sqlite_sync(
+    db_path: str | Path,
+    busy_timeout_ms: int = 5000,
+    *,
+    foreign_keys: bool = True,
+) -> sqlite3.Connection:
+    """同步连接（供配置缓存 / 脚本使用）：WAL + busy_timeout + foreign_keys=ON。"""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=max(int(busy_timeout_ms), 0) / 1000.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+    conn.execute(f"PRAGMA foreign_keys={'ON' if foreign_keys else 'OFF'}")
+    conn.commit()
+    return conn
+
+
+def init_business_schema_sync(db_path: str | Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
+    """同步初始化业务库 schema（幂等：全部 IF NOT EXISTS，不破坏已有数据）。"""
+    conn = connect_sqlite_sync(db_path, busy_timeout_ms)
+    conn.executescript(BUSINESS_SCHEMA)
+    conn.commit()
+    return conn
+
+
+class BusinessStore:
+    """业务库访问层（aiosqlite，async）。"""
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self._conn = conn
+        self._conn.row_factory = aiosqlite.Row
+
+    @classmethod
+    async def open(cls, db_path: str | Path, *, busy_timeout_ms: int = 5000) -> "BusinessStore":
+        conn = await connect_sqlite(db_path, busy_timeout_ms)
+        await conn.executescript(BUSINESS_SCHEMA)
+        await conn.commit()
+        return cls(conn)
+
+    async def close(self) -> None:
+        await self._conn.close()
+
+    # ------------------------------------------------------------------ #
+    # screening_runs
+    # ------------------------------------------------------------------ #
+    async def upsert_run(
+        self,
+        application_id: str,
+        run_version: int,
+        *,
+        status: str,
+        job_id: str | None = None,
+        resume_doc_id: str | None = None,
+        rerun_count: int | None = None,
+        question_round: int | None = None,
+        current_question_set_id: str | None = None,
+        total: float | None = None,
+        decision_suggestion: str | None = None,
+        final_payload: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        row = await self.get_run(application_id, run_version)
+        if row is None:
+            await self._conn.execute(
+                """INSERT INTO screening_runs
+                (application_id, run_version, job_id, resume_doc_id, status, rerun_count, question_round,
+                 current_question_set_id, total, decision_suggestion, final_payload_json, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    application_id, run_version, job_id or "", resume_doc_id or "", status,
+                    int(rerun_count or 0), int(question_round or 0), current_question_set_id or "",
+                    total, decision_suggestion or "",
+                    json.dumps(final_payload or {}, ensure_ascii=False, sort_keys=True), now, now,
+                ),
+            )
+            await self._conn.commit()
+            return
+        merged = {
+            "status": status,
+            "job_id": job_id if job_id is not None else row["job_id"],
+            "resume_doc_id": resume_doc_id if resume_doc_id is not None else row["resume_doc_id"],
+            "rerun_count": int(rerun_count) if rerun_count is not None else int(row["rerun_count"]),
+            "question_round": int(question_round) if question_round is not None else int(row["question_round"]),
+            "current_question_set_id": current_question_set_id
+            if current_question_set_id is not None
+            else row["current_question_set_id"],
+            "total": total if total is not None else row["total"],
+            "decision_suggestion": decision_suggestion
+            if decision_suggestion is not None
+            else row["decision_suggestion"],
+            "final_payload_json": json.dumps(final_payload, ensure_ascii=False, sort_keys=True)
+            if final_payload is not None
+            else row["final_payload_json"],
+        }
+        await self._conn.execute(
+            """UPDATE screening_runs SET status=?, job_id=?, resume_doc_id=?, rerun_count=?,
+               question_round=?, current_question_set_id=?, total=?, decision_suggestion=?,
+               final_payload_json=?, updated_at=? WHERE application_id=? AND run_version=?""",
+            (
+                merged["status"], merged["job_id"], merged["resume_doc_id"], merged["rerun_count"],
+                merged["question_round"], merged["current_question_set_id"], merged["total"],
+                merged["decision_suggestion"], merged["final_payload_json"], now,
+                application_id, run_version,
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_run(self, application_id: str, run_version: int) -> dict[str, Any] | None:
+        cur = await self._conn.execute(
+            "SELECT * FROM screening_runs WHERE application_id=? AND run_version=?",
+            (application_id, run_version),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_runs(self) -> list[dict[str, Any]]:
+        cur = await self._conn.execute("SELECT * FROM screening_runs ORDER BY application_id, run_version")
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------ #
+    # match_reports
+    # ------------------------------------------------------------------ #
+    async def save_match_report(
+        self,
+        application_id: str,
+        run_version: int,
+        rerun_count: int,
+        report: dict[str, Any],
+        *,
+        total: float | None,
+        score_status: str,
+    ) -> None:
+        await self._conn.execute(
+            """INSERT INTO match_reports
+            (application_id, run_version, rerun_count, report_json, total, score_status, created_at)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(application_id, run_version, rerun_count) DO UPDATE SET
+              report_json=excluded.report_json, total=excluded.total, score_status=excluded.score_status""",
+            (
+                application_id, run_version, rerun_count,
+                json.dumps(report, ensure_ascii=False, sort_keys=True), total, score_status, utc_now_iso(),
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_match_report(
+        self, application_id: str, run_version: int, rerun_count: int | None = None
+    ) -> dict[str, Any] | None:
+        if rerun_count is None:
+            cur = await self._conn.execute(
+                "SELECT * FROM match_reports WHERE application_id=? AND run_version=? ORDER BY rerun_count DESC LIMIT 1",
+                (application_id, run_version),
+            )
+        else:
+            cur = await self._conn.execute(
+                "SELECT * FROM match_reports WHERE application_id=? AND run_version=? AND rerun_count=?",
+                (application_id, run_version, rerun_count),
+            )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["report"] = json.loads(d.pop("report_json"))
+        return d
+
+    # ------------------------------------------------------------------ #
+    # HR 决策（按 decision_id 幂等）
+    # ------------------------------------------------------------------ #
+    async def insert_hr_decision(self, record: HRDecisionRecord) -> bool:
+        """INSERT OR IGNORE；返回是否新插入。重复 decision_id 不覆盖已有记录（幂等）。"""
+        cur = await self._conn.execute(
+            """INSERT OR IGNORE INTO hr_decisions
+            (decision_id, application_id, run_version, rerun_count, decision, reason, rerun_from, operator, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                record.decision_id, record.application_id, record.run_version, record.rerun_count,
+                record.decision.value, record.reason,
+                record.rerun_from.value if record.rerun_from is not None else None,
+                record.operator, record.created_at,
+            ),
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    async def list_hr_decisions(self, application_id: str, run_version: int) -> list[dict[str, Any]]:
+        cur = await self._conn.execute(
+            "SELECT * FROM hr_decisions WHERE application_id=? AND run_version=? ORDER BY rowid",
+            (application_id, run_version),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------ #
+    # 题单（草稿可覆盖；locked / unqualified 后不可覆盖/回退）
+    # ------------------------------------------------------------------ #
+    async def save_question_set(
+        self,
+        application_id: str,
+        run_version: int,
+        question_set: dict[str, Any],
+    ) -> None:
+        qs_id = str(question_set["id"])
+        version = int(question_set.get("version", 1))
+        status = str(question_set.get("status", "draft"))
+        qs_hash = str(question_set.get("hash", ""))
+        now = utc_now_iso()
+        cur = await self._conn.execute(
+            "SELECT status, hash FROM question_sets WHERE id=? AND application_id=? AND run_version=?",
+            (qs_id, application_id, run_version),
+        )
+        existing = await cur.fetchone()
+        body = json.dumps(question_set, ensure_ascii=False, sort_keys=True)
+        if existing is None:
+            await self._conn.execute(
+                """INSERT INTO question_sets
+                (id, application_id, run_version, version, status, hash, question_set_json, created_at, locked_at)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    qs_id, application_id, run_version, version, status, qs_hash, body, now,
+                    now if status in _FINAL_QS_STATUSES and status == QuestionSetStatus.LOCKED.value else "",
+                ),
+            )
+            await self._conn.commit()
+            return
+        if existing["status"] in _FINAL_QS_STATUSES:
+            if existing["status"] == status and existing["hash"] == qs_hash:
+                return  # 同内容重放：幂等
+            raise QuestionSetImmutableError(
+                f"题单 {qs_id} 已处于 {existing['status']}，禁止覆盖/回退为 {status}"
+            )
+        await self._conn.execute(
+            """UPDATE question_sets SET version=?, status=?, hash=?, question_set_json=?,
+               locked_at=CASE WHEN ?='locked' THEN ? ELSE locked_at END
+               WHERE id=? AND application_id=? AND run_version=?""",
+            (
+                version, status, qs_hash, body,
+                status, now if status == QuestionSetStatus.LOCKED.value else "",
+                qs_id, application_id, run_version,
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_question_set(
+        self, qs_id: str, application_id: str, run_version: int
+    ) -> dict[str, Any] | None:
+        cur = await self._conn.execute(
+            "SELECT * FROM question_sets WHERE id=? AND application_id=? AND run_version=?",
+            (qs_id, application_id, run_version),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["question_set"] = json.loads(d.pop("question_set_json"))
+        return d
+
+    # ------------------------------------------------------------------ #
+    # outbox（按 event_id 幂等）
+    # ------------------------------------------------------------------ #
+    async def insert_outbox(
+        self,
+        *,
+        event_id: str,
+        application_id: str,
+        run_version: int,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """INSERT OR IGNORE；返回是否新插入（重复事件不产生第二条通知）。"""
+        cur = await self._conn.execute(
+            """INSERT OR IGNORE INTO outbox
+            (event_id, application_id, run_version, event_type, payload_json, created_at, delivered)
+            VALUES (?,?,?,?,?,?,0)""",
+            (
+                event_id, application_id, run_version, event_type,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True), utc_now_iso(),
+            ),
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    async def list_outbox(self, *, only_pending: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM outbox"
+        if only_pending:
+            sql += " WHERE delivered=0"
+        sql += " ORDER BY rowid"
+        cur = await self._conn.execute(sql)
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            d["payload"] = json.loads(d.pop("payload_json"))
+            out.append(d)
+        return out
+
+    async def dispatch_outbox(self, notifier: Callable[[dict[str, Any]], None]) -> list[str]:
+        """投递未发送事件并标记 delivered=1；返回本次投递的 event_id 列表（重复调用不会重复投递）。"""
+        pending = await self.list_outbox(only_pending=True)
+        sent: list[str] = []
+        for ev in pending:
+            notifier(ev)
+            await self._conn.execute("UPDATE outbox SET delivered=1 WHERE event_id=?", (ev["event_id"],))
+            await self._conn.commit()
+            sent.append(ev["event_id"])
+        return sent
+
+    async def table_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for table in LEGACY_TABLES:
+            cur = await self._conn.execute(f"SELECT COUNT(*) AS c FROM {table}")  # noqa: S608 - 固定表名
+            row = await cur.fetchone()
+            counts[table] = int(row["c"]) if row is not None else 0
+        return counts

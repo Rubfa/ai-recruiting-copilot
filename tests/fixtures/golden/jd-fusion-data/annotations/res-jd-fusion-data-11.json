@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-fusion-data-11",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "季明川",
+  "expected_tier": "弱",
+  "degree_level": "unknown",
+  "expected_hard_gate": "needs_manual",
+  "missing_fields": [
+    "education"
+  ],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "缺学历",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 与 SQL 完成数据清洗与报表开发",
+    "了解时序数据库的基本概念"
+  ],
+  "expected_risks": [
+    "简历未提供教育背景，需人工核验学历"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

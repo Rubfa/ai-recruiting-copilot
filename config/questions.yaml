@@ -1,0 +1,39 @@
+# 试题生成与校验默认配置（Q2 / Q4 / Q5 未拍板前用方案建议 v0.1 默认值——待拍板默认值）
+version: "0.1.0"
+status: "proposed"             # 待拍板默认值
+
+# Q2：HR 人工门数量（1 道默认；不启用第二道题单发布确认，validator 通过后代码直接锁版）
+hr_gate_count: 1               # 待拍板默认值
+
+# 题量与难度分布（待拍板默认值）
+min_questions: 10
+difficulty_quota:
+  基础: 4
+  进阶: 4
+  挑战: 2
+require_all_difficulties: true
+
+# 每个 must_have / 高危 gap 至少 1 题
+coverage:
+  must_have_min_per_item: 1
+  high_risk_gap_min_per_item: 1
+
+# 定向补题轮次与最终状态
+supplement_rounds_max: 2       # 2 轮仍不过 -> question_sets.status=unqualified
+
+# 去重阈值（题干规范化后 Jaccard）
+dedupe:
+  jaccard_threshold: 0.85
+  reference_similarity_threshold: 0.85
+
+# follow_ups 数量范围
+follow_ups_min: 2
+follow_ups_max: 3
+
+# 题单版本与锁版
+versioning:
+  initial: 1
+  immutable_after_lock: true
+
+# 可选成果维（与 rubric core=false 对应）
+optional_dimensions: [d08, d09]

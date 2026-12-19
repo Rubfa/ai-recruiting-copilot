@@ -1,0 +1,28 @@
+{
+  "resume_id": "res-jd-fusion-data-12",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "池晚晴",
+  "expected_tier": "弱",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 编写简单的数据处理脚本",
+    "了解 SQL 基本查询",
+    "未接触时序数据库与实验数据平台项目"
+  ],
+  "expected_risks": [
+    "缺少时序数据库与核聚变实验数据处理证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

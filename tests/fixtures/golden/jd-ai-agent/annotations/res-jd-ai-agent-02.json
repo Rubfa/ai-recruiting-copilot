@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-ai-agent-02",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "周予安",
+  "expected_tier": "强",
+  "degree_level": "master",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 LangGraph 实现可中断、可恢复的复杂工作流，支撑多轮工具调用",
+    "负责基于 Milvus 的向量检索与 RAG 系统优化，召回率提升 18%",
+    "推进 Prompt 工程规范化，建立提示模板评审与回归机制",
+    "使用 Python 开发检索服务与评测脚本，接入 FastAPI 网关",
+    "发表论文 2 篇（合成示例：多智能体任务规划方法）",
+    "授权发明专利 1 项（合成示例：检索增强生成中的证据筛选方法）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

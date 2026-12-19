@@ -1,0 +1,28 @@
+{
+  "resume_id": "res-jd-fusion-data-03",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "贺云舒",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "负责时序数据库 TDengine 的建模与查询优化",
+    "使用 Python 开发数据清洗与特征计算脚本",
+    "编写复杂 SQL 完成实验数据的关联分析与校验",
+    "搭建实验数据可视化看板，支持多维度筛选",
+    "发表论文 1 篇（合成示例：科研数据平台设计）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

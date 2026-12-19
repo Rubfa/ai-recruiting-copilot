@@ -1,0 +1,54 @@
+# 运行配置（非密钥；密钥只来自 .env）
+# Q1–Q5 未拍板项在本文件与 rubrics/questions/interview 中集中标「待拍板默认值」。
+version: "0.1.0"
+status: "proposed"
+
+llm:
+  mode: "mock"                 # mock | real；默认 mock，无 Key 可跑；real 无 Key 显式报错
+  timeout_seconds: 60
+  max_retries: 2
+  json_repair_max: 2           # M1 接入：schema 违规修复 <=2 次
+
+storage:
+  business_db: "data/recruit.sqlite"        # env DATABASE_URL 可覆盖
+  checkpoints_db: "data/checkpoints.sqlite" # env CHECKPOINT_DB_PATH 可覆盖（分库）
+  local_objects: "data/objects"
+  sqlite_busy_timeout_ms: 5000
+  wal: true
+
+cache:
+  l1_max_items: 2048           # M1 补 LRU 容量测试；M0 只留常量
+  l2:
+    backend: "null"            # 无 REDIS_URL 时显式 NullCache，日志 l2=disabled
+    enabled: false
+  l3:
+    backend: "sqlite"          # config_items 唯一权威（M1 接线）
+
+mock:
+  mode_label: "mock"           # 所有 Mock 结果显式标 mode=mock
+  allow_real_fallback: false   # real 模式无 Key 不得静默回退 Mock
+
+skills:
+  scenario1:
+    - ingest-parse
+    - extract-profile
+    - match-score
+    - question-gen
+  shared:
+    - kb-search
+  scenario2:
+    - analyze-answer
+    - plan-turn
+    - compose-reply
+    - evaluate-answer
+
+rag:
+  cliff:
+    abs_gap: 0.5               # 断崖触发：相邻分数绝对差 >= 0.5
+    rel_gap: 0.25              # 或相对差 >= 25%
+    min_top_k: 3               # 下限 3
+    max_top_k: 10              # 上限 10；无断崖取上限
+  rrf_k: 60
+  weights:
+    dense: 0.5
+    sparse: 0.5

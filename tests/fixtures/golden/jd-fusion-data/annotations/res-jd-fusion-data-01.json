@@ -1,0 +1,28 @@
+{
+  "resume_id": "res-jd-fusion-data-01",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "韩疏桐",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "熟练使用 Python 编写实验数据处理流水线",
+    "精通 SQL 与复杂查询优化，负责数据集市建模",
+    "负责基于时序数据库 InfluxDB 的实验监控数据存储与查询",
+    "设计批流一体的数据处理流程，日处理千万级测点",
+    "授权发明专利 1 项（合成示例：时序数据降采样方法）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

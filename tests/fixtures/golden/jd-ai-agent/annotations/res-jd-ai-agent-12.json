@@ -1,0 +1,34 @@
+{
+  "resume_id": "res-jd-ai-agent-12",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "唐亦舟",
+  "expected_tier": "弱",
+  "degree_level": "unknown",
+  "expected_hard_gate": "needs_manual",
+  "missing_fields": [
+    "education",
+    "work_experience",
+    "projects",
+    "skills",
+    "contact"
+  ],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "缺学历",
+    "无论文",
+    "无专利",
+    "空字段/只有姓名"
+  ],
+  "expected_evidence_quotes": [
+    "唐亦舟"
+  ],
+  "expected_risks": [
+    "简历仅含姓名，信息不足，需人工联系补充"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

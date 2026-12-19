@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-ai-fullstack-04",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "简宁川",
+  "expected_tier": "强",
+  "degree_level": "doctorate",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "有专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发科研数据可视化应用",
+    "使用 Python 与 FastAPI 构建 LLM 应用服务",
+    "负责 LLM 应用的工具调用与结果校验设计",
+    "使用 Docker 与 PostgreSQL 完成部署与存储优化",
+    "使用 Vue 开发过内部管理后台",
+    "授权发明专利 2 项（合成示例：结构化输出校验方法）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

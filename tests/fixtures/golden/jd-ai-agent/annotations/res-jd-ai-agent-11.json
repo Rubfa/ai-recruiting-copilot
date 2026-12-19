@@ -1,0 +1,31 @@
+{
+  "resume_id": "res-jd-ai-agent-11",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "宋听澜",
+  "expected_tier": "弱",
+  "degree_level": "unknown",
+  "expected_hard_gate": "needs_manual",
+  "missing_fields": [
+    "education"
+  ],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "缺学历",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发数据清洗脚本",
+    "负责 Prompt 模板维护与接口联调",
+    "了解 LangGraph 与 RAG 基本概念"
+  ],
+  "expected_risks": [
+    "简历未提供教育背景，需人工核验学历"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

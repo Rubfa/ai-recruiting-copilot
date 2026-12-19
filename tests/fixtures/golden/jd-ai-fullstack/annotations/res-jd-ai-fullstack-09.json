@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-ai-fullstack-09",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "游子谦",
+  "expected_tier": "弱",
+  "degree_level": "associate",
+  "expected_hard_gate": "rejected",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "本科以下",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发页面",
+    "了解 Python 基本语法"
+  ],
+  "expected_risks": [
+    "学历为大专，低于本科硬门槛",
+    "缺少 Python/FastAPI 与 LLM 应用项目证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

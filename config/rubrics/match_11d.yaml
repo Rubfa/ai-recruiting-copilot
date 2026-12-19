@@ -1,0 +1,146 @@
+# 11 维匹配评分 rubric（单一事实源：权重 / 锚点 / 阈值 / 学历加分 / 反思阈值）
+# 口径来源：MODULE_DESIGN Mod-04。Q3 未拍板前用方案建议 v0.1 默认值——标「待拍板默认值」。
+version: "0.1.0"
+status: "proposed"           # 待拍板默认值（Q3）；黄金集校准前不得称已校准
+calibration: "待黄金集校准"
+
+scale:
+  min: 0
+  max: 10
+
+# 权重合计必须 = 100（loader 强制校验）
+dimensions:
+  - id: d01
+    name: 核心技能匹配
+    group: A
+    weight: 18
+    core: true                # 核心能力维：无证据 -> insufficient_evidence，不按 0 分计
+    evidence_requirement: "JD must_have 技能在项目/工作中有无实际使用证据，非关键词命中"
+    anchors:
+      "5": "must_have 全部有可指认的真实使用证据，能说清场景与取舍"
+      "3": "must_have 大部分有证据，个别仅停留在了解/课程层面"
+      "1": "仅关键词罗列，无可验证的使用场景"
+  - id: d02
+    name: 技能深度
+    group: A
+    weight: 12
+    core: true
+    evidence_requirement: "解决难度、独立使用、架构/性能/复杂场景经验"
+    anchors:
+      "5": "独立负责过复杂/高性能/高可用场景，有取舍与根因分析"
+      "3": "能独立完成常规任务，复杂问题需指导"
+      "1": "只会按文档/教程操作，深度不足"
+  - id: d03
+    name: 项目相关度
+    group: B
+    weight: 14
+    core: true
+    evidence_requirement: "项目场景与岗位职责、业务问题的相似度"
+    anchors:
+      "5": "核心项目与岗位职责高度同构，可直接迁移"
+      "3": "部分项目相关，需一定适应期"
+      "1": "项目场景与岗位职责基本无关"
+  - id: d04
+    name: 项目成果与量化影响
+    group: B
+    weight: 12
+    core: true
+    evidence_requirement: "上线、指标、规模、收益、可验证结果；只写职责没结果扣分"
+    anchors:
+      "5": "有上线事实 + 可验证量化指标/规模/收益"
+      "3": "有成果描述但量化有限或口径较弱"
+      "1": "只写职责，无结果与量化"
+  - id: d05
+    name: 年限与职级匹配
+    group: B
+    weight: 9
+    core: true
+    evidence_requirement: "工作/实习年限、职级与 JD 要求匹配度"
+    anchors:
+      "5": "年限与职级均满足且有对应职责证据"
+      "3": "年限接近或略低，职责基本匹配"
+      "1": "年限或职级明显不匹配"
+  - id: d06
+    name: 职责范围与协作复杂度
+    group: B
+    weight: 8
+    core: true
+    evidence_requirement: "独立负责 / 跨团队 / 带人 / 上下游协同"
+    anchors:
+      "5": "端到端独立负责或跨团队主导，协作复杂度高"
+      "3": "模块级独立负责，有跨角色协作"
+      "1": "仅执行分配任务，协作范围窄"
+  - id: d07
+    name: 领域/行业背景
+    group: C
+    weight: 8
+    core: true
+    evidence_requirement: "同行业、同业务域经验"
+    anchors:
+      "5": "同行业同业务域多年经验"
+      "3": "邻近行业或部分业务域经验"
+      "1": "无相关行业/领域经验"
+  - id: d08
+    name: 论文/专利/开源与公开成果
+    group: C
+    weight: 5
+    core: false               # 可选成果维：无证据时强制 0 分、quote 为空
+    evidence_requirement: "一作/通讯、会议或期刊级别、专利（授权/受理）、开源贡献、可点开的链接"
+    anchors:
+      "5": "高水平一作论文/授权专利/有影响力的开源贡献"
+      "3": "有公开成果但级别或角色一般"
+      "1": "仅挂名或低相关公开成果"
+  - id: d09
+    name: 专业资质/技术认证
+    group: C
+    weight: 3
+    core: false
+    evidence_requirement: "与岗位相关的有效证书（云、安全、项目管理等）"
+    anchors:
+      "5": "多项岗位强相关有效认证"
+      "3": "有一项相关认证"
+      "1": "认证与岗位弱相关或已过期"
+  - id: d10
+    name: 教育专业相关度
+    group: C
+    weight: 3
+    core: true
+    evidence_requirement: "专业是否对口（只看专业，不看学历层次、院校）"
+    anchors:
+      "5": "专业高度对口"
+      "3": "专业部分相关"
+      "1": "专业不相关"
+  - id: d11
+    name: 成长轨迹与学习敏锐度
+    group: D
+    weight: 8
+    core: true
+    evidence_requirement: "晋升节奏、跨领域迁移、新技术采用与产出"
+    anchors:
+      "5": "清晰的晋升/能力跃迁与跨领域迁移证据"
+      "3": "稳步成长，有主动学习产出"
+      "1": "无明显成长或学习证据"
+    scoring_scale: "d11 权重 8，0–10 分"
+
+# 学历加分（100 分制，不混入 11 维；待拍板默认值）
+education_bonus:
+  master: 2
+  doctorate: 5
+
+# 分级建议阈值（Q3 待拍板默认值；待黄金集校准）
+thresholds:
+  strong_recommend: 75       # >= 75 强烈推进
+  recommend: 60              # 60–74 建议面试
+  hold: 45                   # 45–59 待定；< 45 不推进
+
+# 蓝军复核（反思）触发与上限
+reflection:
+  mean_gap_trigger: 1.5      # 10 分制均分差 > 1.5
+  dim_gap_trigger: 2         # 任一维 0–10 分差 >= 2
+  max_visits: 1              # 最多复评 1 次
+  unresolved_marker: "unresolved_disagreement"
+
+# 证据回验
+evidence:
+  repair_attempts: 1         # 未命中 -> 修复重试 1 次
+  optional_missing_score: 0  # 可选成果维仍失败 -> 0 分、空引用

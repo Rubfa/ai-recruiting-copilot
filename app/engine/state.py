@@ -1,0 +1,70 @@
+"""场景一筛选图的 State 定义（TypedDict，全部字段 JSON 可序列化，便于 AsyncSqliteSaver 持久化）。"""
+from __future__ import annotations
+
+from typing import Any, TypedDict
+
+
+class ScreeningState(TypedDict, total=False):
+    # ---- 输入（运行开始冻结） ----
+    application_id: str
+    run_version: int
+    job: dict[str, Any]            # JobSpec.model_dump(mode="json")
+    resume_doc_id: str
+    resume_text: str               # 直接文本输入（与 resume_path 二选一）
+    resume_path: str               # 文件路径输入（txt/md/docx/pdf）
+    config_snapshot: dict[str, Any]
+
+    # ---- ingest_parse ----
+    parsed: dict[str, Any] | None
+    parsed_text: str
+    injection_hits: list[str]
+
+    # ---- extract_profile ----
+    profile: dict[str, Any] | None
+    unverified_fields: list[str]
+
+    # ---- hard_filter ----
+    hard_gate: dict[str, Any] | None
+    bonus: dict[str, Any] | None
+
+    # ---- match / evidence ----
+    dimensions: list[dict[str, Any]] | None
+    repair_attempts: int
+    repair_misses: list[dict[str, Any]]
+    evidence_flags: list[str]
+    evidence_ids: list[str]
+    match_prompt_version: str
+    match_model: str
+
+    # ---- blue team / reflection ----
+    blue_review: dict[str, float | None] | None
+    blue_note: str
+    blue_failed: bool
+    reeval_done: bool
+    reflection: dict[str, Any] | None
+    reflection_unresolved: bool
+    route_after_reflection: str
+
+    # ---- aggregate ----
+    match_report: dict[str, Any] | None
+    report_saved: bool
+    required_gaps: list[str]
+    gap_texts: dict[str, str]
+
+    # ---- HR 人工门 ----
+    rerun_count: int
+    route_after_hr: str
+    hr_decision: dict[str, Any] | None
+    hr_decision_inserted: bool
+    terminal_payload: dict[str, Any]
+
+    # ---- 题单 ----
+    question_round: int
+    question_set: dict[str, Any] | None
+    validation_errors: list[str]
+    previous_errors: list[str]
+    route_after_validate: str
+
+    # ---- 运行状态 ----
+    status: str
+    error: str | None

@@ -1,0 +1,31 @@
+{
+  "resume_id": "res-jd-fusion-data-07",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "温以凡",
+  "expected_tier": "中",
+  "degree_level": "master",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发数据质量校验与清洗任务",
+    "负责时序数据库 TDengine 的表设计与查询开发",
+    "使用 SQL 完成数据汇总与指标计算",
+    "了解 HDF5 文件格式与数据归档流程",
+    "发表论文 1 篇（合成示例：时序数据异常检测）"
+  ],
+  "expected_risks": [
+    "工作年限不足 3 年",
+    "数据处理链路仅参与局部环节"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

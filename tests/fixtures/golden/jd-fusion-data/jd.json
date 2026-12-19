@@ -1,0 +1,29 @@
+{
+  "job_id": "jd-fusion-data",
+  "title": "核聚变数据平台工程师",
+  "seniority": "mid",
+  "domain": "核聚变科研数据",
+  "job_family": "研发",
+  "must_have": [
+    "Python",
+    "SQL",
+    "时序数据库",
+    "数据处理"
+  ],
+  "nice_to_have": [
+    "HDF5",
+    "MDSplus",
+    "数据可视化"
+  ],
+  "responsibilities": [
+    "建设核聚变实验数据的采集、清洗与入库流水线",
+    "维护时序数据库与实验数据查询服务",
+    "支撑科研团队的数据分析与可视化需求"
+  ],
+  "disqualifiers": [
+    "无法说明数据规模与处理链路"
+  ],
+  "years_required": 3.0,
+  "min_degree": "bachelor",
+  "notes": "金标 JD 2/3：核聚变科研数据平台方向"
+}

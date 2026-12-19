@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-ai-fullstack-08",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "卓亦然",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发 AI 应用前端模块",
+    "使用 Python 与 FastAPI 开发业务接口",
+    "参与 LLM 应用的多轮对话流程实现",
+    "使用 PostgreSQL 与 Docker 完成本地开发"
+  ],
+  "expected_risks": [
+    "LLM 应用以流程实现为主，缺少效果评测经验"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

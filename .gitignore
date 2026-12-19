@@ -17,3 +17,9 @@ dist/
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# pytest tmp dirs
+pytest-of-*/
+
+# packaging
+*.egg-info/

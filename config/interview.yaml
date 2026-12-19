@@ -1,0 +1,38 @@
+# 场景二面试规则（Q4 未拍板前用方案建议 v0.1 默认值——待拍板默认值）
+version: "0.1.0"
+status: "proposed"             # 待拍板默认值
+
+# 白名单动作（TurnPlan.action 只能取以下值；直接对应 MODULE_DESIGN Mod-06）
+actions:
+  - ask_new
+  - follow_up
+  - probe_evidence
+  - challenge_contradiction
+  - transition_phase
+  - end_interview
+
+# 追问与轮次预算（Q4 待拍板默认值）
+follow_up_per_question_max: 2  # 单题追问上限；可由配置在 1–2 内收紧，代码硬上限 2
+total_turns_max: 12            # 总轮次默认 12
+follow_up_actions: [follow_up, probe_evidence, challenge_contradiction]  # 计入单题追问预算的动作
+
+# 记忆窗口
+memory:
+  recent_turns_window: 6       # 最近 N 轮保留原文
+  rolling_summary_enabled: true
+
+# 人设（Q7 已拍板 E 方案 / 选项 A）：只改表达，不改动作与评分
+persona_scope: "compose_reply_only"
+personas_whitelist:
+  - strict_tech_director
+  - friendly_hr
+  - structured_hiring_manager
+
+# 面试状态机阶段
+phases: [开场, 简历核实, 技术深挖, 场景/行为, 反问/收尾]
+
+# 终场 HR 决策选项（reason 必填非空；待定保持挂起）
+hr_decide_options: [通过, 待定, 淘汰]
+
+# 未考察维度显式标记，不臆造分数
+uncovered_dimension_label: "未充分考察"

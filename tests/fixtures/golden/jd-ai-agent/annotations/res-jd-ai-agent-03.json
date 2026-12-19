@@ -1,0 +1,27 @@
+{
+  "resume_id": "res-jd-ai-agent-03",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "陈书瑶",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "独立完成 RAG 知识库问答系统从 0 到 1 落地，覆盖 12 万篇文档",
+    "熟悉 Prompt 工程与少样本示例设计，负责意图识别与问答模板维护",
+    "使用 Python 与 LangGraph 搭建检索问答工作流，支持条件分支与重试",
+    "发表论文 1 篇（合成示例：面向企业知识库的检索策略对比）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

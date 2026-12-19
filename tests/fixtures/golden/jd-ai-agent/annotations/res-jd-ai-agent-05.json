@@ -1,0 +1,31 @@
+{
+  "resume_id": "res-jd-ai-agent-05",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "苏明哲",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "熟悉 Python 与 FastAPI 开发，负责内部工单系统接口",
+    "使用 LangGraph 搭建过任务型对话原型，理解状态机与节点编排",
+    "负责 Prompt 模板维护与效果对比，整理常见问题话术",
+    "了解 RAG 检索流程，尚未独立负责线上评测",
+    "使用 Docker 完成本地环境容器化"
+  ],
+  "expected_risks": [
+    "RAG 仅了解流程，缺少线上评测经验",
+    "LangGraph 仅原型经验，深度不足"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

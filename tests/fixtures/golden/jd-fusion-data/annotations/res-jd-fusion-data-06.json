@@ -1,0 +1,29 @@
+{
+  "resume_id": "res-jd-fusion-data-06",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "谢临川",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "负责时序数据库 InfluxDB 的数据写入与查询接口",
+    "使用 Python 编写数据处理与校验脚本",
+    "参与实验数据清洗流程设计与异常排查",
+    "使用 SQL 完成基础统计查询"
+  ],
+  "expected_risks": [
+    "SQL 仅基础查询，复杂分析经验不足"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

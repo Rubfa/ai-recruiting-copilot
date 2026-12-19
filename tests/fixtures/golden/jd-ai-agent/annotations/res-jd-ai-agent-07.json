@@ -1,0 +1,31 @@
+{
+  "resume_id": "res-jd-ai-agent-07",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "沈星阑",
+  "expected_tier": "中",
+  "degree_level": "master",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发文档解析与问答服务",
+    "使用 LangGraph 编排检索与回答节点，完成内部试用",
+    "负责 Prompt 工程与评测样本整理",
+    "了解 RAG 召回优化方法",
+    "发表论文 1 篇（合成示例：小样本问答评测）"
+  ],
+  "expected_risks": [
+    "工作年限不足 3 年",
+    "RAG 缺少生产环境证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

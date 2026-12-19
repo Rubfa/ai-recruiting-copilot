@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-ai-agent-08",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "陆景行",
+  "expected_tier": "中",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发数据接口与任务调度服务",
+    "基于 LangGraph 实现多轮问答的状态流转",
+    "负责 RAG 检索链路接入，维护知识库索引",
+    "参与 Prompt 工程模板调整与问题排查",
+    "熟悉 SQL 与 Docker 日常使用"
+  ],
+  "expected_risks": [
+    "Prompt 工程经验以模板调整为主，缺少系统化评测"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

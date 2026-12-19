@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-ai-fullstack-12",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "司南星",
+  "expected_tier": "弱",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": true,
+  "categories": [
+    "经历存疑",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发管理后台页面",
+    "了解 Python 与 FastAPI 基础语法",
+    "2024.01–2024.08 任全栈架构师，独立完成公司 AI 应用全部重构"
+  ],
+  "expected_risks": [
+    "工作经历描述与年限、职责明显不匹配，经历存疑",
+    "缺少 Python/FastAPI 与 LLM 应用项目证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

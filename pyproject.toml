@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-recruiting-copilot"
+version = "0.1.0"
+description = "AI 招聘助手 MVP：场景一智能简历解析与试题生成 + 场景二 AI 模拟面试官"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.14",
+    "PyYAML>=6.0",
+    "Jinja2>=3.1",
+    "beautifulsoup4>=4.15",
+    "httpx>=0.29",
+    "fastapi>=0.168",
+    "uvicorn>=0.58",
+    "python-multipart>=0.0.37",
+    "pymupdf>=2.3",
+    "python-docx>=1.2",
+    "langgraph>=1.3.5",
+    "langgraph-checkpoint-sqlite>=3.2.0",
+    "aiosqlite>=0.22.1",
+]
+
+[project.optional-dependencies]
+# M3 起才启用；M0 不依赖
+vector = ["pymilvus>=2.6", "minio>=7.2", "FlagEmbedding>=1.3"]
+
+[dependency-groups]
+dev = ["pytest>=9.2"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[project.scripts]
+recruit = "app.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+markers = [
+    "golden: 金标集相关测试",
+    "mock: MockProvider 契约测试（R-08）",
+    "m0_contract: M0-A P0 契约/验收用例（累积回归门禁：pytest -m m0_contract）",
+    "unit: 单元测试（≤120s，不依赖外部服务）",
+    "integration: 集成测试（真实 SQLite / LangGraph checkpointer / 子进程）",
+    "e2e: 端到端演示/CLI 运行",
+    "external: 依赖真实外部服务（M0 不启用）",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]

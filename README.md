@@ -6,7 +6,7 @@
 
 **LangGraph 双图编排**（`Scene1Graph` + 按角色 Profile 编译的 `InterviewGraph`，`SqliteSaver` Checkpointer + `interrupt` 人工门）　｜　**1 Agent Runtime · 多 Skill · RAG · 配置三级缓存**　｜　LLM 只做判断与生成，分数、门槛、预算、校验、回验由代码算
 
-[![Status](https://img.shields.io/badge/status-design%20v0.1%20%C2%B7%20code%20pending-orange)](#当前状态)
+[![Status](https://img.shields.io/badge/status-M0%20candidate%20%C2%B7%20M1%E2%80%93M5%20pending-orange)](#当前状态)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -23,14 +23,15 @@
 ## 当前状态
 
 > [!IMPORTANT]
-> **2026-12-19：方案已定稿，代码尚未开工。**
-> 当前仓库只有 `docs/` 方案文档以及本 README；`app/`、`web/`、`scripts/`、`tests/` 等目录是在 **M0** 才创建的落地目标。
-> 本 README 中所有**运行命令、接口、测试、评测数字、截图与视频**均为后续里程碑的交付目标，代码落地并产出实测证据前一律按「**未验收**」对待，不构成已完成声明。
+> **2026-12-19：M0 工程地基为候选实现（待 evaluator 按 `docs/reviews/m0-acceptance-eval-plan-001.md` 复核）；M1–M5 未开始。**
+> 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点；场景二 12 节点）、SkillRegistry + manifest 驱动注册（7 个 Skill）、MockProvider、SQLite 业务库 17 张表 DDL 与约束、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
+> 未实现 / 未验收：FastAPI 服务与前端、真实 LLM / Milvus / MinIO / Redis 接入、M1–M5 功能、`make eval` 真实评测数字、Demo 视频与截图。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
 
 | 项 | 状态 |
 | --- | --- |
 | 方案（双场景 / 11 维 × 100 分 / 学历 B / 证据闸门 / 人设 E / 面试鸭 A / 飞书 Bot） | 已定稿（Q1–Q5 细节默认值待最终确认） |
-| 代码、测试、评测数据、Demo 视频、飞书真实接入 | **未开始 · 未验收** |
+| M0 地基（契约 / 双图 / Skill manifest / Mock 演示 / 金标 / DB schema / 配置缓存 L1+L3） | **M0 候选 · 待评审**（已跑通命令见[快速开始](#快速开始计划命令m0-落地后以实测为准)） |
+| M1–M5（API / 前端 / 真实 LLM / 评测 / Demo 视频 / 飞书接入） | **未开始 · 未验收** |
 | 里程碑 | M0 → M5（2026-12-19 → 12-21，12-22 缓冲），见 [里程碑](#里程碑) |
 
 ---
@@ -278,7 +279,7 @@ flowchart TB
 | 编排 | **LangGraph**（`StateGraph` + `SqliteSaver` Checkpointer + `interrupt` / `Command(resume)`） | 场景一确定性 `Scene1Graph`；场景二按角色 Profile 编译的 `InterviewGraph`、每场独立 `thread_id`；YAML 只作配置资产，见 [ADR-001](docs/adr-001-langgraph.md) |
 | 业务真源 | SQLite（可切 MySQL） | 文档/岗位/候选人/证据/匹配报告/题单/面试/报告/决策/step_runs |
 | 对象存储 | MinIO | 原文件、解析 Markdown、图片 VLM 回填产物；sha256 幂等 |
-| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 实施，未验收） |
+| 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置，默认路线；不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync` 写库后失效；**L2 Redis 接入未验收**） |
 | 向量库 | Milvus 2.x（BGE-M3 + BGE-Reranker-Large） | 复用前序校园 RAG 链路：稠密+稀疏双索引、`hybrid_search`、RRF k=60、重排、断崖 TopK；不可用时回退 Chroma 本地适配器 |
 | 模型 | OpenAI 兼容 LLM + Mock 兜底 | 无 Key 可跑；Embedding / Rerank 本地模型可配置路径 |
 | 渠道 | 飞书 Bot（`lark-oapi` 长连接 / 事件回调） | Web 上传为必达兜底；未配置飞书时自动关闭且不影响主流程 |
@@ -313,7 +314,7 @@ total           = min(100, base_100 + education_bonus)
 ```
 
 - **学历政策（B 方案，已拍板；门槛改为 `JobSpec.min_degree` 驱动）**：代码判 `degree_rank ≥ JD.min_degree` 通过；低于 JD.min_degree 由代码直接淘汰；缺学历信息/无法判定 → 转人工核实，不自动淘汰；HR 可改判并留审计；院校 / 第一学历 / 全日制与非全日制不设门槛、不加分；年龄 / 性别不设门槛。3 个金标 JD 均要求本科及以上，单测另含 `JD.min_degree=associate` 用例验证门槛跟随 JD。
-- **脱敏与回验两层文本**：姓名 / 电话 / 照片 / 性别 / 年龄不进入评分视野；`llm_redacted_text` 只作送 LLM 的脱敏视图，`parsed_text` 为原文回验基准——`quote` 规范化空白后在 `parsed_text` 上做子串回验，`char_start/char_end/sha256` 均指向原文；HR 展示与改判后仍按原文坐标复核。
+- **脱敏与回验两层文本**：姓名 / 电话 / 照片 / 性别 / 年龄不进入评分视野；`llm_redacted_text` 只作送 LLM 的脱敏视图，`parsed_text` 为原文回验基准——`quote` 规范化空白后在 `parsed_text` 上做子串回验，`char_start/char_end/sha256` 均指向原文；HR 展示与改判后仍按原文坐标复核。`EvidenceSpan` 不可变，字符区间为**半开区间 `[start, end)`**（`parsed_text[char_start:char_end] == quote`）。
 - **无证据怎么处理（已对齐）**：
 
 | 维度类型 | 没有证据时 | 原因 |
@@ -350,7 +351,8 @@ total           = min(100, base_100 + education_bonus)
 ## 快速开始（计划命令，M0 落地后以实测为准）
 
 > [!NOTE]
-> 以下命令与目录是 **M0 要落地的目标接口**；当前仓库尚无 `Makefile` / `docker-compose.yml` / 代码，命令暂不可执行。落地后本节将用一次全新环境的实测输出回填。
+> **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
+> **尚未落地**：`make install` / `make up` / `make seed` / `make dev` / `make eval`、`docker-compose.yml`、FastAPI 服务与 `web/` 前端；`make up` 所需的 Milvus / MinIO / Redis 未接入（M0 用本地文件占位与 `NullCache(l2=disabled)`）。完整命令与目标状态见[里程碑](#里程碑)。
 
 ### 环境要求
 
@@ -456,9 +458,23 @@ AI_ meeting/
 └── README.md
 ```
 
+### M0 目录等效映射（对 P0-G0-3 的说明）
+
+上表为目标全量布局；M0 阶段按「**不建空壳**」原则落地如下等效结构，M1 起再按目标目录补齐：
+
+| 目标目录 | M0 实际落地 / 等效映射 | 说明 |
+| --- | --- | --- |
+| `app/api/` | M1 起新增（当前 `app/main.py` 仅转发 CLI 入口 `python -m app.main --help`） | 无 FastAPI 路由可放时不建空目录 |
+| `app/agent/` | 等效于 `app/engine/interview_graph.py` + `app/engine/interview_state.py` + `app/skills/` | 场景二 12 节点图、人设白名单与「判断节点不读人设」已由 `validate_persona` / `PERSONA_STYLES` / `compose_reply` 承担 |
+| `app/db/` | 等效于 `app/core/db.py`（17 张业务表 DDL / 约束 / 迁移入口） | SQLite 访问层单文件承载，避免二次真源 |
+| `config/skills/` | 等效于 `app/skills/manifests/<skill-name>/manifest.yaml`（7 份，manifest 驱动注册） | manifest 与注册代码同源加载 |
+| `config/personas/` | 等效于 `config/interview.yaml` 的 `personas_whitelist` + `app/engine/interview_graph.py` 的 `PERSONA_STYLES` | M0 只做白名单/风格模板；完整 persona.md 包留 M1 |
+| `prompts/` | M1 才落地（M0 不建空目录；当前 prompt 版本号已随 manifest `prompt_version` 与 `SkillMeta` 输出） | 不制造只有 `.gitkeep` 的空壳 |
+| `app/services/` 下的业务子模块 | 当前 `app/services/` 仅确定性纯函数（`matching` / `retrieval` / `validators` / `ingest`），I/O 编排在 `app/engine/` | 依赖方向保持 `engine → services → domain` |
+
 ## 评测与验收状态
 
-**所有验收项当前均为「未验收」**（代码未开工）。评测维度与证据对照：
+**M0 候选已通过本地测试（`pytest -o addopts="" -q` 254 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII）；M1–M5 与真实环境验收项仍为「未验收」。** 评测维度与证据对照：
 
 | 评估维度 | 本项目的对应机制 | 可验收证据（待产出） | 当前状态 |
 | --- | --- | --- | --- |
@@ -488,7 +504,7 @@ AI_ meeting/
 
 | 阶段 · 时间 | 交付物 | 验收信号（目标） | 状态 |
 | --- | --- | --- | --- |
-| M0 规划与地基 · 12-19 上午 | 接口对账清单；仓库初始化（待授权）；金标数据（3 JD × 10–15 简历 + 2–3 份 held-out）；数据模型与 LangGraph 图状态/配置契约（含 langgraph 依赖）；`.env.example`；Milvus + MinIO 复用 Spike（≤60 分钟） | 计划与 fixtures 落盘；环境可用；Spike 通过，或明确回退 Chroma | 未开始 |
+| M0 规划与地基 · 12-19 上午 | 接口对账清单（`docs/reviews/m0-interface-reconciliation-001.md`）；仓库地基（`pyproject.toml` / `uv.lock` / `.python-version` / `.env.example` / `Makefile`）；金标数据 3 JD × 36 份合成简历（`tests/fixtures/golden/`，`validate_golden --strict` 校验）；Pydantic 领域契约 + 两条 LangGraph 图结构 + AsyncSqliteSaver 跨进程恢复测试；Skill manifest 驱动注册（7 个）；SQLite 17 表 DDL 与约束；配置三级缓存 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync`；Mock 演示 CLI（`python -m app.cli demo`） | 计划与 fixtures 落盘；`pytest -o addopts="" -q` 254 passed；demo / config-sync / validate_golden 可跑；**Milvus + MinIO Spike 未做（M0 不接，未验收）** | **M0 候选（待 evaluator 评审）** |
 | M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `SqliteSaver`）；解析器；LLM / Mock Provider；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；SQLite / MinIO / Milvus；FastAPI 接口 | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过 | 未开始 |
 | M2 场景二后端闭环 · 12-20 上午 | 人设 E 方案（3 角色包、装配器、白名单、锁角快照、独立会话）；LangGraph 场景二 `InterviewGraph`（按角色 Profile 编译、每场独立 `thread_id`、`interrupt` 等回答、Checkpoint 恢复）；有界追问预算；逐题评估；终评报告；SSE | 脚本/接口完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划 / 超额追问的测试通过 | 未开始 |
 | M3 前端 Demo · 12-20 下午–晚 | Vue3 工作台：岗位管理、上传、候选人排行、匹配报告、题库、面试间、评估报告、反馈按钮 | 浏览器实测完整走通两场景；截图 / 录屏素材 | 未开始 |

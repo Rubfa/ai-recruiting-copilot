@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-fusion-data-09",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "阮清欢",
+  "expected_tier": "弱",
+  "degree_level": "associate",
+  "expected_hard_gate": "rejected",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "本科以下",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 编写简单的数据整理脚本",
+    "使用 SQL 完成日常数据查询",
+    "了解时序数据库概念"
+  ],
+  "expected_risks": [
+    "学历为大专，低于本科硬门槛",
+    "缺少时序数据库与数据处理项目证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

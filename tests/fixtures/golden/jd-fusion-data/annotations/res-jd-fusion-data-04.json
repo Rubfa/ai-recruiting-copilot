@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-fusion-data-04",
+  "jd_id": "jd-fusion-data",
+  "candidate_name": "程砚书",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "有专利",
+    "超长文本"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 开发实验数据采集与清洗程序",
+    "负责时序数据库 InfluxDB 的表结构设计与数据写入",
+    "使用 SQL 完成实验数据的汇总统计与质量核对",
+    "参与数据处理链路的批次调度与异常重试设计",
+    "熟悉 HDF5 与 MDSplus 数据格式，用于实验数据归档",
+    "授权发明专利 1 项（合成示例：实验数据回放方法）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

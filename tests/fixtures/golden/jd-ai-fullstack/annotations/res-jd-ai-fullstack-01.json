@@ -1,0 +1,28 @@
+{
+  "resume_id": "res-jd-ai-fullstack-01",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "卫子衿",
+  "expected_tier": "强",
+  "degree_level": "bachelor",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 开发 AI 问答工作台",
+    "使用 Python 与 FastAPI 设计后端接口并接入 LLM 应用能力",
+    "负责流式输出与对话状态管理，使用 PostgreSQL 存储会话",
+    "使用 Docker 完成服务打包与本地联调",
+    "使用 Vue 维护过内部运营页面"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

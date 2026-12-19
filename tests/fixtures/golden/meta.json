@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "source": "synthetic",
+  "description": "G6 金标集：3 个 JD × 12 份合成简历（全部虚构，仅用于确定性评测与回归）",
+  "jd_ids": [
+    "jd-ai-agent",
+    "jd-fusion-data",
+    "jd-ai-fullstack"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "resume_id": "res-jd-ai-fullstack-02",
+  "jd_id": "jd-ai-fullstack",
+  "candidate_name": "蒋听白",
+  "expected_tier": "强",
+  "degree_level": "master",
+  "expected_hard_gate": "passed",
+  "missing_fields": [],
+  "paper_flag": true,
+  "patent_flag": true,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "有论文",
+    "有专利",
+    "CJK/emoji/混合换行"
+  ],
+  "expected_evidence_quotes": [
+    "使用 TypeScript 与 React 搭建 AI 应用前端框架",
+    "使用 Python 与 FastAPI 开发 LLM 应用网关与工具调用接口",
+    "负责 LLM 应用的多轮对话与流式渲染体验优化",
+    "使用 Docker 与 PostgreSQL 完成部署与数据建模",
+    "使用 Vue 重构过内部组件库",
+    "推动团队效能提升，首屏时间下降 40% 🚀",
+    "发表论文 2 篇（合成示例：流式交互体验研究）",
+    "授权发明专利 1 项（合成示例：流式响应增量渲染方法）"
+  ],
+  "expected_risks": [],
+  "source": "synthetic",
+  "notes": ""
+}

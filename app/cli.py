@@ -1,0 +1,396 @@
+"""最小可运行入口：`recruit demo`（Mock LLM，无需任何 Key）与 `recruit validate-golden`。
+
+M0 切片演示命令：
+    python -m app.cli demo                 # 或安装后 recruit demo
+    python -m app.cli demo --json
+    python -m app.cli validate-golden --strict
+
+demo 流程：加载金标 JD 与简历 → ScreeningEngine.start（ingest→extract→hard_gate→match→
+evidence_verify→reflection→HR 挂起）→ 打印挂起摘要 → 以给定 HR 决策 resume →
+validate→question_gen→锁版 → dispatch outbox 通知 → 输出最终摘要。
+LLM 只负责判断与生成（MockProvider 模拟），分数/门槛/校验/预算全部由确定性代码计算。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_JD = "tests/fixtures/golden/jd-ai-agent/jd.json"
+DEFAULT_RESUME = "tests/fixtures/golden/jd-ai-agent/resumes/res-jd-ai-agent-01.md"
+DECISIONS = ("通过", "待定", "驳回", "淘汰")
+TERMINAL_STATUSES = (
+    "completed",
+    "rejected_hard_gate",
+    "needs_manual_education",
+    "rejected_by_hr",
+    "unqualified",
+)
+
+
+def _ensure_utf8_stdio() -> None:
+    """控制台编码安全：尊重宿主编码（UTF-8 / CP936/GBK 等），仅把编码错误降级为替换，避免 Traceback。
+
+    不强行改写 encoding：在 CP936 控制台（或 PYTHONIOENCODING=gbk）下输出仍可按 GBK 正确解码；
+    在 UTF-8 控制台（或 PYTHONUTF8=1）下保持 UTF-8。无法编码的字符以 ? 代替而不崩。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def _resolve(path_str: str) -> Path:
+    p = Path(path_str)
+    if p.exists():
+        return p
+    alt = REPO_ROOT / path_str
+    if alt.exists():
+        return alt
+    return p
+
+
+def _load_demo_inputs(args: argparse.Namespace) -> tuple[dict[str, Any], str, str]:
+    jd_path = _resolve(args.jd)
+    resume_path = _resolve(args.resume)
+    if not jd_path.is_file():
+        raise FileNotFoundError(f"JD 文件不存在：{jd_path}")
+    if not resume_path.is_file():
+        raise FileNotFoundError(f"简历文件不存在：{resume_path}")
+    jd = json.loads(jd_path.read_text(encoding="utf-8"))
+    resume_text = resume_path.read_text(encoding="utf-8")
+    return jd, resume_text, resume_path.stem
+
+
+def _gate_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    bonus = payload.get("education_bonus")
+    return {
+        "gate": payload.get("gate"),
+        "job_id": payload.get("job_id"),
+        "total": payload.get("total"),
+        "base_100": payload.get("base_100"),
+        "score_status": payload.get("score_status"),
+        "decision_suggestion": payload.get("decision_suggestion"),
+        "hard_gate": payload.get("hard_gate"),
+        "education_bonus": bonus.get("points") if isinstance(bonus, dict) else bonus,
+        "flags": payload.get("flags", []),
+        "options": payload.get("options", []),
+        "rerun_from_options": payload.get("rerun_from_options", []),
+        "dimensions": [
+            {
+                "id": d.get("id") or d.get("dimension_id"),
+                "score": d.get("score"),
+                "status": d.get("status"),
+            }
+            for d in payload.get("dimensions", [])
+            if isinstance(d, dict)
+        ],
+    }
+
+
+class _Notifier:
+    """演示用通知接收器：只收集 outbox 事件，不真的发送任何外部通知。"""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def __call__(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+
+
+async def _run_demo(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    from app.core.settings import load_settings
+    from app.engine import ScreeningEngine
+    from app.providers.llm import MockProvider
+    from app.skills import build_registry
+
+    jd, resume_text, resume_stem = _load_demo_inputs(args)
+    if args.data_dir:
+        data_dir = Path(args.data_dir)
+        if not data_dir.is_absolute():
+            data_dir = Path.cwd() / data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        # 未指定数据目录时每次演示使用独立临时目录，保证同一条命令可重复执行（不撞 thread_id）。
+        import tempfile
+
+        base = REPO_ROOT / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        data_dir = Path(tempfile.mkdtemp(prefix="demo-", dir=str(base)))
+    business_db = data_dir / "recruit.sqlite"
+    checkpoint_db = data_dir / "checkpoints.sqlite"
+
+    settings = load_settings()
+    app_id = args.application_id
+    decision = {"decision": args.decision, "reason": args.reason}
+    if args.rerun_from:
+        decision["rerun_from"] = args.rerun_from
+
+    gate_payloads: list[dict[str, Any]] = []
+    notifier = _Notifier()
+    provider = MockProvider()
+    registry = build_registry()
+
+    async with ScreeningEngine(
+        settings,
+        provider=provider,
+        registry=registry,
+        business_db_path=business_db,
+        checkpoint_db_path=checkpoint_db,
+    ) as eng:
+        result = await eng.start(
+            app_id,
+            jd,
+            resume_text=resume_text,
+            resume_doc_id=f"resume:{resume_stem}",
+        )
+        resume_applied = False
+        if result.interrupted and result.interrupt_payload is not None:
+            gate_payloads.append(result.interrupt_payload)
+            result = await eng.resume(app_id, decision)
+            resume_applied = True
+            if result.interrupted and result.interrupt_payload is not None:
+                # 待定 会再次挂起达到预算，需 HR 再次决策；演示只提交一次决策，不自动替 HR 循环拍板。
+                gate_payloads.append(result.interrupt_payload)
+
+        sent = await eng.dispatch_notifications(notifier)
+        state = result.state
+        match_report = state.get("match_report") or {}
+        question_set = state.get("question_set") or {}
+        questions = question_set.get("questions", []) or []
+        # 去重保序：列出本次实际调用过的 skill（registry.call_log 含重试/失败调用）
+        registry_calls = list(dict.fromkeys(getattr(registry, "call_log", [])))
+        config_snapshot = state.get("config_snapshot") or {}
+        snapshot_hash = str(
+            config_snapshot.get("bundle_hash") or eng.bundle.snapshot.bundle_hash
+        )
+        first_gate = gate_payloads[0].get("gate") if gate_payloads else None
+        summary: dict[str, Any] = {
+            "thread_id": result.thread_id,
+            "application_id": app_id,
+            "status": result.status,
+            "completed": bool(not result.interrupted and result.status in TERMINAL_STATUSES),
+            # 可断言标记（P0-G5-5）：human 与 JSON 两条路径都输出
+            "mode": provider.mode.value,
+            "snapshot_hash": snapshot_hash,
+            "registry_calls": registry_calls,
+            "graph": "scene1:ScreeningGraph",
+            "checkpoint": {
+                "thread_id": result.thread_id,
+                "business_db": str(business_db),
+                "checkpoint_db": str(checkpoint_db),
+            },
+            "interrupt": {
+                "occurred": bool(gate_payloads),
+                "gate": first_gate,
+                "count": len(gate_payloads),
+            },
+            "resume": {
+                "applied": resume_applied,
+                "decision": decision.get("decision"),
+                "reason": decision.get("reason"),
+                "rerun_from": decision.get("rerun_from"),
+            },
+            "resume_doc_id": f"resume:{resume_stem}",
+            "job": {"job_id": jd.get("job_id"), "title": jd.get("title")},
+            "gate_payloads": [_gate_summary(p) for p in gate_payloads],
+            "decision": decision,
+            "match_report": {
+                "total": match_report.get("total"),
+                "base_100": match_report.get("base_100"),
+                "score_status": match_report.get("score_status"),
+                "decision_suggestion": match_report.get("decision_suggestion"),
+                "hard_gate": {
+                    "passed": (match_report.get("hard_gate") or {}).get("passed"),
+                    "status": (match_report.get("hard_gate") or {}).get("status"),
+                    "reason": (match_report.get("hard_gate") or {}).get("reason"),
+                }
+                if match_report.get("hard_gate")
+                else None,
+                "education_bonus": (match_report.get("education_bonus") or {}).get("bonus")
+                if match_report.get("education_bonus")
+                else None,
+                "flags": match_report.get("flags", []),
+                "dimensions": [
+                    {"dimension_id": d.get("dimension_id"), "score": d.get("score"), "status": d.get("status")}
+                    for d in match_report.get("dimensions", [])
+                ],
+            },
+            "question_set": {
+                "id": question_set.get("id"),
+                "status": question_set.get("status"),
+                "hash": question_set.get("hash"),
+                "count": len(questions),
+                "questions": [
+                    {
+                        "id": q.get("id"),
+                        "category": q.get("category"),
+                        "difficulty": q.get("difficulty"),
+                        "question": q.get("question"),
+                    }
+                    for q in questions
+                ],
+            },
+            "notifications": sent,
+            "outbox_events": notifier.events,
+            "db": {
+                "business": str(business_db),
+                "checkpoint": str(checkpoint_db),
+            },
+            "error": state.get("error"),
+            "validation_errors": state.get("validation_errors", []),
+        }
+
+    ok = bool(summary["completed"])
+    return (0 if ok else 3), summary
+
+
+def _print_demo_human(summary: dict[str, Any]) -> None:
+    out = sys.stdout
+    out.write("=== AI 招聘助手 MVP · M0 演示（Mock LLM，无 Key）===\n")
+    # 可断言标记（P0-G5-5）：key=value 行，JSON 路径有同名顶层键
+    cp = summary.get("checkpoint") or {}
+    itr = summary.get("interrupt") or {}
+    rs = summary.get("resume") or {}
+    out.write(f"mode={summary.get('mode')}\n")
+    out.write(f"snapshot_hash={summary.get('snapshot_hash')}\n")
+    out.write(f"registry_calls={', '.join(summary.get('registry_calls') or []) or '无'}\n")
+    out.write(f"graph={summary.get('graph')}\n")
+    out.write(
+        f"checkpoint=thread_id={cp.get('thread_id')} business_db={cp.get('business_db')} "
+        f"checkpoint_db={cp.get('checkpoint_db')}\n"
+    )
+    out.write(
+        f"interrupt=occurred={itr.get('occurred')} gate={itr.get('gate')} count={itr.get('count')}\n"
+    )
+    out.write(
+        f"resume=applied={rs.get('applied')} decision={rs.get('decision')} reason={rs.get('reason')}\n"
+    )
+    job = summary["job"]
+    out.write(f"岗位：{job.get('job_id')} · {job.get('title')}\n")
+    out.write(f"简历：{summary['resume_doc_id']}   线程：{summary['thread_id']}\n")
+    for idx, gate in enumerate(summary["gate_payloads"], 1):
+        out.write(f"\n--- 第 {idx} 次 HR 挂起（gate={gate.get('gate')}）---\n")
+        out.write(
+            f"硬门槛：{gate.get('hard_gate')}  总分={gate.get('total')}"
+            f"（base_100={gate.get('base_100')}，score_status={gate.get('score_status')}，"
+            f"学历加分={gate.get('education_bonus')}）\n"
+        )
+        out.write(f"建议：{gate.get('decision_suggestion')}    flags={gate.get('flags')}\n")
+        dims = gate.get("dimensions", [])
+        if dims:
+            preview = "，".join(f"{d['id']}={d['score']}" for d in dims[:6])
+            out.write(f"维度前 6 项：{preview}\n")
+        out.write(f"可选决策：{gate.get('options')}    可重跑起点：{gate.get('rerun_from_options')}\n")
+    dec = summary["decision"]
+    out.write(f"\nHR 决策：{dec.get('decision')}（理由：{dec.get('reason')}）\n")
+
+    mr = summary["match_report"]
+    if mr.get("total") is not None:
+        hg = mr.get("hard_gate") or {}
+        hg_status = hg.get("status") if isinstance(hg, dict) else hg
+        out.write("\n--- 最终 MatchReport（确定性计算）---\n")
+        out.write(
+            f"total={mr.get('total')} base_100={mr.get('base_100')} score_status={mr.get('score_status')} "
+            f"suggestion={mr.get('decision_suggestion')} hard_gate={hg_status} flags={mr.get('flags')}\n"
+        )
+    qs = summary["question_set"]
+    if qs.get("id"):
+        out.write("\n--- QuestionSet（校验后锁版）---\n")
+        out.write(f"id={qs.get('id')} status={qs.get('status')} count={qs.get('count')} hash={str(qs.get('hash'))[:12]}…\n")
+        for i, q in enumerate(qs.get("questions", []), 1):
+            text = str(q.get("question", ""))
+            out.write(f"  Q{i}. [{q.get('category')}/{q.get('difficulty')}] {text[:70]}{'…' if len(text) > 70 else ''}\n")
+    out.write("\n--- 通知 outbox ---\n")
+    out.write(f"已投递：{summary['notifications'] or '无'}   事件数：{len(summary['outbox_events'])}\n")
+    out.write(f"\n状态：{summary['status']}   完成：{summary['completed']}\n")
+    if summary.get("error"):
+        out.write(f"错误：{summary['error']}\n")
+    out.write(f"业务库：{summary['db']['business']}\n检查点库：{summary['db']['checkpoint']}\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="recruit",
+        description="AI 招聘助手 MVP 最小入口（M0：场景一筛选 + 试题生成，Mock LLM 可离线演示）",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    demo = sub.add_parser("demo", help="运行场景一最小演示（Mock LLM，无需 API Key）")
+    demo.add_argument(
+        "--use-golden-sample",
+        action="store_true",
+        help="使用金标样例（jd-ai-agent 强档简历）作为演示输入；M0 默认即金标样例，此参数保留为 Makefile/文档接口",
+    )
+    demo.add_argument("--jd", default=DEFAULT_JD, help="JD JSON 文件路径（默认金标 jd-ai-agent）")
+    demo.add_argument("--resume", default=DEFAULT_RESUME, help="简历 .md 文件路径（默认金标 res-jd-ai-agent-01）")
+    demo.add_argument("--application-id", default="demo-app-001", help="application_id（同一数据目录下勿重复使用未完成线程）")
+    demo.add_argument("--decision", default="通过", choices=DECISIONS, help="HR 挂起时提交的决策（默认 通过）")
+    demo.add_argument("--reason", default="Demo: 证据充分，进入面试", help="HR 决策理由（必填语义）")
+    demo.add_argument("--rerun-from", default=None, choices=("match_draft", "extract_profile"), help="可选：从某阶段重跑")
+    demo.add_argument("--data-dir", default=None, help="SQLite 数据目录（省略时在 data/ 下新建临时演示目录，可重复运行）")
+    demo.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
+
+    cs = sub.add_parser("config-sync", help="配置同步唯一写入口（先写库 → 后失效 L1/bundle）")
+    cs.add_argument("--root", default=None, help="配置目录（默认 CONFIG_DIR 或仓库 config/）")
+    cs.add_argument("--db", default=None, help="业务 SQLite 路径（默认设置 DATABASE_URL 对应路径）")
+    cs.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+
+    vg = sub.add_parser("validate-golden", help="校验金标样本集（3 JD × 10–15 份）")
+    vg.add_argument("--strict", action="store_true", help="严格模式：3 JD、每 JD 强/中/弱、全局 11 类覆盖")
+    vg.add_argument("--root", default=str(REPO_ROOT / "tests" / "fixtures" / "golden"), help="金标根目录")
+    vg.add_argument("--json", action="store_true", help="输出 JSON")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _ensure_utf8_stdio()
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "config-sync":
+        from scripts.config_sync import main as config_sync_main
+
+        cargv: list[str] = []
+        if args.root:
+            cargv += ["--root", args.root]
+        if args.db:
+            cargv += ["--db", args.db]
+        if args.json:
+            cargv.append("--json")
+        return int(config_sync_main(cargv))
+
+    if args.command == "validate-golden":
+        from scripts.validate_golden import main as validate_main
+
+        vargv = ["--root", args.root]
+        if args.strict:
+            vargv.append("--strict")
+        if args.json:
+            vargv.append("--json")
+        return int(validate_main(vargv))
+
+    if args.command == "demo":
+        try:
+            code, summary = asyncio.run(_run_demo(args))
+        except Exception as exc:  # noqa: BLE001 - CLI 顶层错误转为退出码与非零证据
+            if args.json:
+                print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+            else:
+                print(f"DEMO FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"ok": code == 0, **summary}, ensure_ascii=False, indent=2))
+        else:
+            _print_demo_human(summary)
+        return code
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

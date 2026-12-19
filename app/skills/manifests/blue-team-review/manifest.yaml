@@ -1,0 +1,40 @@
+# Skill manifest · blue-team-review
+manifest_version: 1
+order: 5
+name: blue-team-review
+version: 1.0.0
+scenario: scenario1
+description: 蓝军独立复评 11 维分数（只用于 reflection_trigger，不参与聚合）
+handler: _blue_team_review
+prompt_version: blue-team-review@v0.1
+deterministic: false
+timeout: 10
+max_tokens: 1024
+required_providers: []
+side_effects: []
+limits:
+  max_input_chars: 200000
+  max_output_chars: 50000
+input_schema:
+  type: object
+  required: [job, parsed_text, profile]
+  properties:
+    job:
+      type: object
+    parsed_text:
+      type: string
+    profile:
+      type: object
+    initial:
+      type: object
+      description: "初评分数映射（维度 id → 分值或 null）"
+output_schema:
+  type: object
+  required: [scores, note]
+  additionalProperties: false
+  properties:
+    scores:
+      type: object
+      description: 11 个 rubric 维度 id → 0-10 或 null
+    note:
+      type: string

@@ -1,0 +1,30 @@
+{
+  "resume_id": "res-jd-ai-agent-09",
+  "jd_id": "jd-ai-agent",
+  "candidate_name": "白若溪",
+  "expected_tier": "弱",
+  "degree_level": "associate",
+  "expected_hard_gate": "rejected",
+  "missing_fields": [],
+  "paper_flag": false,
+  "patent_flag": false,
+  "injection_flag": false,
+  "injection_expected": null,
+  "experience_suspicious": false,
+  "categories": [
+    "本科以下",
+    "无论文",
+    "无专利"
+  ],
+  "expected_evidence_quotes": [
+    "使用 Python 编写内部自动化脚本与简单接口",
+    "使用 Prompt 工程整理客服话术模板",
+    "了解 LangGraph 与 RAG 的基本概念"
+  ],
+  "expected_risks": [
+    "学历为大专，低于本科硬门槛",
+    "缺少 LangGraph 与 RAG 项目证据"
+  ],
+  "source": "synthetic",
+  "notes": ""
+}

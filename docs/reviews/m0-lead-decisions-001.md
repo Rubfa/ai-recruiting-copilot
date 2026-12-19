@@ -116,6 +116,20 @@ evaluator 对照 m0-acceptance-eval-plan-001.md 后提出 4 项差异，Lead 全
   5. M0 不启动/不接入 Milvus、MinIO、pymilvus、真实 LLM；走 SQLite + 本地存储占位 + NullCache(l2=disabled) + ConfigSnapshot；Docker/Milvus Spike 留到 M1/M3。
   6. coder 不碰 docs/*.html、docs/PROJECT_PLAN.md、docs/reviews/**（自己的对账清单除外）。
 
+## 第五轮验收范围收敛裁决（A-05/A-06，2026-12-19 18:50）
+
+evaluator 对 `m0-acceptance-eval-plan-001.md` 自审（实测 P0 行 130 条）后提出收敛为可执行的 M0-A“地基版”。Lead 裁决如下；与上文冲突处以本节为准：
+
+| 编号 | 裁决 | 冻结口径 |
+| --- | --- | --- |
+| A-05 | D-M0-01 “loader” 定义（GD-01） | 运行时配置 loader（`app.core.config`）只校验**当前生效配置**的 schema、必填字段、权重合计=100、阈值递减、追问硬上限≤2、`persona_scope=compose_reply_only` 与内部引用完整性；不以“3 JD×10–15、9/16 边界”阻塞小样本开发自测。金标语料规模与质量由独立离线校验脚本 `scripts/validate_golden.py --strict` 承担，且为 M0 签收 G6 的硬门槛：3 个 JD 各 10–15 份（9 份或 16 份必须被拒）、类别覆盖 100%、坏标注拒绝、PII 按 D-M0-01 执行；单元测试小 fixture 不得冒充 G6，G6 签收必须对完整金标集跑 `--strict` 通过。 |
+| A-06 | D-M0-10 覆盖率门槛修订 | 硬门槛限定为**已实现核心模块**（`app/core`、`app/domain`、`app/services`、`app/engine`）：行覆盖率 ≥80%、分支覆盖率 ≥70%。整体覆盖率转为报告项（不设硬阈值），必须列出全部未纳入的占位/薄适配模块及原因；已实现逻辑不得以“占位”名义排除。单元测试集运行 ≤120s；integration/e2e 单独计时并报告实际耗时；禁止重复断言/凑数测试刷覆盖率。变异分母 = 已实现代码对应的已执行变异体（N/A 须给 file:line 理由）；P0 变异体 100% 杀死、总 ≥70%；D-M0-10 其余条款（evaluator 在临时副本独立执行变异、P0 100% 通过、pytest 双跑零失败、无网络依赖、演示 exit 0、计时项记录机器信息）全部保留。 |
+
+- **M0-A 范围收敛**：P0 收敛为“地基”：G0+G1、G3（保留 A-03 Mock 输入感知 + quote 逐字回验 + 负例、A-04 图契约全部签证项）、G5（三件套 + A-03）、G6（全量要求，含 A-05 严格校验脚本）、G9；G2/G4 只保留核心冒烟（L1/L3 命中回填、失效与 bundle、只读冻结快照、脱敏、关键状态不进缓存、NullCache 显式 `l2=disabled`）；M0-B/C 转 M1/M2 累积门禁。M0-A 目标 30–40 条可执行 P0 断言；P0 用例打固定 marker `m0_contract`，M1–M5 每里程碑重跑累积回归。
+- **Kimi 意见处理**：采纳 120s 仅约束 unit、变异分母、MOCK-06/MUT-20 移 M1、E2E 断网顺序（冷启动联网装依赖并记录来源 → 断网后跑测试与演示）、`m0_contract` 回归标记、独立探针优先、临时副本变异、一票否决、未验收/不通过分离、Windows 路径/CP936/CRLF 保留；A-01~A-04 同步与“阈值固定”等冲突按本节 + R-01~R-10 统一关闭。
+- **授权**：evaluator 可修订 `docs/reviews/m0-acceptance-eval-plan-001.md` 至 v1.1（仅 `docs/reviews/**`）：文件头加“裁决对齐版本：m0-lead-decisions-001 + A-01~A-06”；文档引用统一改为 `文件名 §章节 + 短引文锚点`（评审报告保留 file:line 证据）；逐条关闭 Kimi 意见；不得改 D-M0-01 实质规模、不得降 G6、不得删 A-03/A-04；完成后回报改动摘要 + 验证证据 + 未追认项。
+- **范围澄清（18:54，答复 evaluator v1.1 未追认项）**：① R-05“L2 Redis 与 Milvus 恢复为默认路线”指项目架构的**后置默认路线**，不等于 M0-A 验收范围；M0-A 仍按第四轮约定不接真实 L2 Redis、Milvus、MinIO、真实 LLM；真实 L2 Redis 集成与 Milvus/MinIO Spike 列入 M1/M2/M3 累积门禁（M1 首门禁补回 L2 最小集成测试，Spike 按 M2/M3 排期），不得从项目范围撤销。② R-06 held-out 2–3 份归 M1（评审/校准阶段）与 M4 累积门禁；R-07 文档一致性脚本常态化归 M1/M5 累积门禁；均不撤销。③ A-06 覆盖 D-M0-10 原“整体覆盖率 ≥70%”，以 A-06 为准。④ R-02 的并发唯一约束/乐观锁完整实现与 R-03 的业务按钮语义归 M1，M0 只冻结 payload/state 契约，不占 M0-A P0 断言。
+
 ## 未验收声明
 
-本文件仅作 Lead 裁决与契约冻结记录，不构成任何运行验收；截至本追加时仓库尚无 app 代码，M0 代码、pytest、演示命令与所有运行项仍为“未验收”。
+本文件仅作 Lead 裁决与契约冻结记录，不构成任何运行验收；截至本追加时仓库已有 M0 切片 1 代码（core/domain/services/config），Lead 独立复跑 `tests/test_services.py` 得 52 passed（候选通过，非 M0 签收）；Skill registry/MockProvider、LangGraph interrupt/resume + AsyncSqliteSaver、fixtures/golden、演示命令与所有运行项仍为“未验收”。

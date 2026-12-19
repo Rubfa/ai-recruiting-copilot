@@ -1,0 +1,30 @@
+{
+  "job_id": "jd-ai-fullstack",
+  "title": "AI 应用全栈工程师",
+  "seniority": "mid",
+  "domain": "人工智能应用",
+  "job_family": "研发",
+  "must_have": [
+    "TypeScript",
+    "React",
+    "Python",
+    "FastAPI",
+    "LLM应用"
+  ],
+  "nice_to_have": [
+    "Vue",
+    "Docker",
+    "PostgreSQL"
+  ],
+  "responsibilities": [
+    "负责 AI 应用的前端交互与后端接口开发",
+    "集成 LLM 能力并设计流式交互体验",
+    "参与部署、监控与性能优化"
+  ],
+  "disqualifiers": [
+    "只做页面切图、无后端或 LLM 集成经验"
+  ],
+  "years_required": 3.0,
+  "min_degree": "bachelor",
+  "notes": "金标 JD 3/3：AI 应用全栈方向"
+}

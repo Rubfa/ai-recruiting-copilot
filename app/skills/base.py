@@ -1,0 +1,251 @@
+"""Skill 契约（Mod-07/08 共用的统一调用协议）。
+
+Skill 是带版本的最小能力单元；统一返回 SkillResult{ok, data, error, evidence_refs, meta}。
+- 所有 LLM 调用通过 SkillContext.provider 注入（mock/real 可替换，不写死）；
+- 解析 / evidence 回验 / 聚合 / validator 由确定性代码完成，不由 Skill 自证；
+- 未知 skill、非法入参、处理器异常一律返回 ok=False + error，不向上抛裸异常。
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from app.core.config import ConfigBundle
+from app.domain.models import SkillError, SkillMeta, SkillResult
+from app.providers.llm import LLMProvider, LLMProviderError
+from app.skills.manifest import validate_payload
+
+
+class SkillExecutionError(Exception):
+    """Skill 内部可预期失败（入参非法 / LLM 输出结构非法等）。"""
+
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+
+
+@dataclass
+class SkillContext:
+    provider: LLMProvider
+    bundle: ConfigBundle
+    trace_id: str = ""
+
+
+@dataclass
+class SkillOutcome:
+    data: Any = None
+    evidence_refs: list[str] = field(default_factory=list)
+    tokens: int = 0
+    model: str = ""
+    prompt_version: str = ""
+
+
+SkillHandler = Callable[[dict[str, Any], SkillContext], Awaitable[SkillOutcome]]
+
+
+@dataclass(frozen=True)
+class SkillSpec:
+    name: str
+    version: str
+    description: str
+    handler: SkillHandler
+    prompt_version: str = ""
+    deterministic: bool = False
+    scenario: str = ""
+    input_schema: dict[str, Any] = field(default_factory=dict)
+    output_schema: dict[str, Any] = field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# LLM 调用辅助：统一 prompt 构造、JSON 解析与错误映射
+# --------------------------------------------------------------------------- #
+def build_user_prompt(instruction: str, payload: dict[str, Any], *, fence: str = "INPUT_JSON") -> str:
+    body = json.dumps(payload, ensure_ascii=False, indent=2)
+    return f"{instruction}\n\n<<<{fence}>>>\n{body}\n<<<END_{fence}>>>"
+
+
+async def call_llm_json(
+    ctx: SkillContext,
+    *,
+    purpose: str,
+    system_prompt: str,
+    user_prompt: str,
+    input_data: dict[str, Any],
+) -> tuple[dict[str, Any], int, str]:
+    """调用注入的 LLMProvider 并解析为 JSON 对象（失败映射为 SkillExecutionError）。"""
+    request = {
+        "purpose": purpose,
+        "input_data": input_data,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    try:
+        from app.providers.llm import LLMRequest
+
+        resp = await ctx.provider.complete(LLMRequest(**request))
+    except LLMProviderError as exc:
+        raise SkillExecutionError(
+            exc.code, exc.message, retryable=exc.retryable
+        ) from exc
+    try:
+        parsed = json.loads(resp.content)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise SkillExecutionError(
+            "LLM_BAD_JSON", f"LLM 输出不是合法 JSON: {str(exc)[:160]}", retryable=True
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "LLM 输出 JSON 顶层必须是对象", retryable=True)
+    return parsed, int(resp.tokens), str(resp.model)
+
+
+class SkillRegistry:
+    """Skill 注册表与统一执行入口。"""
+
+    def __init__(self) -> None:
+        self._skills: dict[str, SkillSpec] = {}
+        # 调用流水（按调用顺序记录 skill 名，含重试/失败调用），供演示与审计断言实际调用了哪些 skill
+        self.call_log: list[str] = []
+
+    def register(self, spec: SkillSpec) -> None:
+        if not spec.name:
+            raise ValueError("SkillSpec.name 不能为空")
+        if spec.name in self._skills:
+            raise ValueError(f"skill 重复注册: {spec.name}")
+        self._skills[spec.name] = spec
+
+    def get(self, name: str) -> SkillSpec:
+        try:
+            return self._skills[name]
+        except KeyError as exc:
+            raise KeyError(f"未知 skill: {name}") from exc
+
+    def list(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": s.name,
+                "version": s.version,
+                "description": s.description,
+                "prompt_version": s.prompt_version,
+                "deterministic": s.deterministic,
+                "scenario": s.scenario,
+                "input_schema": s.input_schema,
+                "output_schema": s.output_schema,
+            }
+            for s in self._skills.values()
+        ]
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._skills
+
+    async def invoke(
+        self,
+        name: str,
+        payload: dict[str, Any],
+        ctx: SkillContext,
+        *,
+        skill_version: str | None = None,
+    ) -> SkillResult:
+        """统一执行：返回 SkillResult，绝不抛异常。
+
+        skill_version 用于在题单/报告中锁定被调用的版本（默认取注册表当前版本）。
+        """
+        started = time.perf_counter()
+        self.call_log.append(name)
+
+        def _meta(spec: SkillSpec | None, *, model: str = "", tokens: int = 0, pv: str = "") -> SkillMeta:
+            return SkillMeta(
+                skill=name,
+                skill_version=skill_version or (spec.version if spec else ""),
+                prompt_version=pv or (spec.prompt_version if spec else ""),
+                model=model or f"{ctx.provider.mode.value}:{ctx.provider.model}",
+                mode=ctx.provider.mode.value,
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                tokens=tokens,
+            )
+
+        spec = self._skills.get(name)
+        if spec is None:
+            return SkillResult(
+                ok=False,
+                error=SkillError(code="SKILL_NOT_FOUND", message=f"未注册的 skill: {name}", retryable=False),
+                meta=_meta(None),
+                trace_id=ctx.trace_id,
+            )
+        if not isinstance(payload, dict):
+            return SkillResult(
+                ok=False,
+                error=SkillError(code="INVALID_INPUT", message="skill payload 必须是 dict", retryable=False),
+                meta=_meta(spec),
+                trace_id=ctx.trace_id,
+            )
+        if spec.input_schema:
+            input_errors = validate_payload(spec.input_schema, payload)
+            if input_errors:
+                return SkillResult(
+                    ok=False,
+                    error=SkillError(
+                        code="INVALID_INPUT",
+                        message="skill 入参不符合 manifest schema: " + "; ".join(input_errors[:4]),
+                        retryable=False,
+                    ),
+                    meta=_meta(spec),
+                    trace_id=ctx.trace_id,
+                )
+        try:
+            outcome = await spec.handler(payload, ctx)
+        except SkillExecutionError as exc:
+            return SkillResult(
+                ok=False,
+                error=SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
+                meta=_meta(spec),
+                trace_id=ctx.trace_id,
+            )
+        except LLMProviderError as exc:
+            return SkillResult(
+                ok=False,
+                error=SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
+                meta=_meta(spec),
+                trace_id=ctx.trace_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 统一返回协议：内部错误也必须结构化
+            return SkillResult(
+                ok=False,
+                error=SkillError(
+                    code="SKILL_INTERNAL_ERROR",
+                    message=f"{type(exc).__name__}: {str(exc)[:240]}",
+                    retryable=False,
+                ),
+                meta=_meta(spec),
+                trace_id=ctx.trace_id,
+            )
+        if spec.output_schema:
+            output_errors = validate_payload(spec.output_schema, outcome.data)
+            if output_errors:
+                return SkillResult(
+                    ok=False,
+                    error=SkillError(
+                        code="SKILL_OUTPUT_SCHEMA_ERROR",
+                        message="skill 出参不符合 manifest schema: " + "; ".join(output_errors[:4]),
+                        retryable=False,
+                    ),
+                    meta=_meta(spec),
+                    trace_id=ctx.trace_id,
+                )
+        return SkillResult(
+            ok=True,
+            data=outcome.data,
+            evidence_refs=list(outcome.evidence_refs),
+            meta=_meta(
+                spec,
+                model=outcome.model,
+                tokens=outcome.tokens,
+                pv=outcome.prompt_version,
+            ),
+            trace_id=ctx.trace_id,
+        )
