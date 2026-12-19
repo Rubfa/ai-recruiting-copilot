@@ -2,11 +2,12 @@
  * 业务 API 封装：所有后端交互集中在这里，页面不直接拼 fetch。
  * 路由与契约见 README「M3 前端」章节与 app/api/app.py。
  */
-import { filenameFromDisposition, request, saveBlob } from './client'
+import { request, saveBlob } from './client'
 import type {
   CreateInterviewPayload,
   CreateJobPayload,
   CreateScreeningPayload,
+  DecisionListData,
   DecisionPayload,
   DecisionSubmitData,
   HealthData,
@@ -19,6 +20,7 @@ import type {
   JobRecord,
   PersonaListData,
   QuestionSetData,
+  QuestionSetExportData,
   ResumeUploadData,
   ScreeningListData,
   ScreeningReportData,
@@ -62,8 +64,10 @@ export function uploadResume(file: File, jobId?: string): Promise<ResumeUploadDa
   return request<ResumeUploadData>(`${API_BASE}/resumes`, { formData: form })
 }
 
-export function listScreenings(jobId?: string): Promise<ScreeningListData> {
-  return request<ScreeningListData>(`${API_BASE}/screenings`, { query: { job_id: jobId } })
+export function listScreenings(applicationId?: string): Promise<ScreeningListData> {
+  return request<ScreeningListData>(`${API_BASE}/screenings`, {
+    query: { application_id: applicationId },
+  })
 }
 
 export function createScreening(payload: CreateScreeningPayload): Promise<ScreeningView> {
@@ -90,25 +94,36 @@ export function submitDecision(payload: DecisionPayload): Promise<DecisionSubmit
   return request<DecisionSubmitData>(`${API_BASE}/decisions`, { json: payload })
 }
 
+export function listDecisions(applicationId: string, runVersion?: number): Promise<DecisionListData> {
+  return request<DecisionListData>(`${API_BASE}/decisions`, {
+    query: { application_id: applicationId, run_version: runVersion },
+  })
+}
+
 export function getQuestionSet(applicationId: string, runVersion?: number): Promise<QuestionSetData> {
   return request<QuestionSetData>(`${API_BASE}/question-sets/${encodeURIComponent(applicationId)}`, {
     query: { run_version: runVersion },
   })
 }
 
-/** 导出题单（JSON/MD）并触发下载；返回文件名以便测试断言。 */
+/**
+ * 导出题单（JSON/MD）并触发下载；返回文件名以便测试断言。
+ * 后端导出接口返回统一信封，data.content 为文本内容，由前端构造 Blob 下载。
+ */
 export async function exportQuestionSet(
   applicationId: string,
   format: 'json' | 'md',
   runVersion?: number,
 ): Promise<string> {
-  const response = await request<Response>(
+  const data = await request<QuestionSetExportData>(
     `${API_BASE}/question-sets/${encodeURIComponent(applicationId)}/export`,
-    { query: { format, run_version: runVersion }, raw: true },
+    { query: { format, run_version: runVersion } },
   )
   const fallback = `question-set-${applicationId}.${format}`
-  const filename = filenameFromDisposition(response.headers.get('Content-Disposition'), fallback)
-  const blob = await response.blob()
+  const filename = data.filename || fallback
+  const blob = new Blob([data.content || ''], {
+    type: data.content_type || (format === 'json' ? 'application/json' : 'text/markdown'),
+  })
   saveBlob(blob, filename)
   return filename
 }

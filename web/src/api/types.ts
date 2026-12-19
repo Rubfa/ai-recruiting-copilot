@@ -55,8 +55,27 @@ export interface JobListData {
   total: number
 }
 
+export interface ResumeDocumentInfo {
+  doc_id: string
+  kind?: string
+  filename?: string
+  sha256?: string
+  parse_status?: string
+  page_count?: number
+  injection_hits?: string[]
+  markdown_ref?: string
+  job_id?: string
+  created_at?: string
+  [key: string]: unknown
+}
+
 export interface ResumeUploadData {
-  document?: Record<string, unknown>
+  document?: ResumeDocumentInfo
+  parse_status?: string
+  page_error?: string | null
+  injection_hits?: string[]
+  object_store?: { backend?: string; fallback?: boolean; fallback_reason?: string; [key: string]: unknown }
+  idempotent?: boolean
   doc_id?: string
   parsed?: Record<string, unknown>
   [key: string]: unknown
@@ -195,6 +214,8 @@ export interface QuestionItem {
   dimension_id?: string
   target_dimension?: string
   dimension?: string
+  source_question_id?: string | null
+  source_question_url?: string | null
   [key: string]: unknown
 }
 
@@ -227,22 +248,54 @@ export interface QuestionSet {
   [key: string]: unknown
 }
 
+export interface QuestionSetRow {
+  id: string
+  application_id?: string
+  run_version?: number
+  version: number
+  status: string
+  hash: string
+  created_at?: string
+  locked_at?: string
+  question_set: QuestionSet | null
+  [key: string]: unknown
+}
+
 export interface QuestionSetData {
   application_id?: string
   run_version?: number
-  question_set: QuestionSet | null
+  question_set?: QuestionSet | null
+  question_sets?: QuestionSetRow[]
   [key: string]: unknown
+}
+
+export interface QuestionSetExportData {
+  application_id: string
+  run_version: number
+  question_set_id: string
+  format: string
+  filename: string
+  content_type: string
+  content: string
 }
 
 export interface DecisionRecord {
   decision_id?: string
   application_id?: string
   run_version?: number
+  rerun_count?: number
+  parent_run_id?: string
   decision?: string
   reason?: string
-  rerun_from?: string
+  rerun_from?: string | null
   operator?: string
   created_at?: string
+}
+
+export interface DecisionListData {
+  application_id?: string
+  decisions: DecisionRecord[]
+  total?: number
 }
 
 export interface PersonaInfo {
@@ -417,8 +470,10 @@ export interface DecisionPayload {
   application_id: string
   run_version?: number
   decision: string
-  reason?: string
+  reason: string
+  rerun_from?: string
   operator?: string
+  decision_id?: string
 }
 
 export interface CreateInterviewPayload {
