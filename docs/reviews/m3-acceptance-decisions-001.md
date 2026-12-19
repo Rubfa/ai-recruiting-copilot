@@ -17,6 +17,11 @@
 | D-M3-05 | `seed_demo.py` 数据隔离与新增参数 | 保持通过 `load_settings()` 读取 `DATABASE_URL`、`CHECKPOINT_DB_PATH`、`LOCAL_OBJECT_DIR`、`CONFIG_DIR` 的环境变量隔离口径，候选与验收的 E2E/探针必须使用独立临时目录、禁止写仓库默认 `data/`；允许 additive `--data-dir`（若实现须同时作用于业务库/checkpoint/对象目录，并保持旧环境变量调用兼容）；跑完清理临时物，最终工作树干净。 | 已确认 |
 | D-M3-06 | 题单页/反馈按钮/校准看板的产品语义 | 确认：M3 题单页 = 每场筛选产出的已锁版 `QuestionSet`（覆盖矩阵、题卡、类别/难度筛选、校验状态、锁版只读、导出 JSON/Markdown），**不做独立题库 CRUD**；反馈按钮复用既有 `POST /api/decisions`（场景一 HR 四决策）与 `POST /api/interviews/{id}/hr-decision`（场景二 HR 三态 + 理由），写入既有 `decision_feedback`，**不新增重复反馈表**；校准看板留 M4，M3 导航不出现死链或假入口。 | 已确认 |
 
+## D-M3-02 实测补充（2026-12-20）
+
+- coder 核验：本机 `ms-playwright/.links` 指向 playwright-core 1.63.0（其 `browsers.json` 的 chromium revision=1243）；`@playwright/test` 1.66.1 期望 `chromium_headless_shell-1260`（本机不存在）。据此 `web/package.json` 已精确锁定 `@playwright/test` 为 **`1.63.0`**（无 `^`/`~`），并实测启动缓存 Chromium 成功：`browser.version=153.0.8010.12`，`executablePath` 位于 `ms-playwright/chromium-1243/chrome-win64/chrome.exe`；未下载浏览器、未运行 `playwright install`。
+- 裁决确认：M3 验收的锁定版本为 **`@playwright/test` 1.63.0**（对应缓存 `chromium-1243`）；evaluator 环境门按此版本断言，仍禁止下载浏览器与 jsdom 替代。
+
 ## 补充约束（与 D-M3 同步生效，不改变 38 条 P0 口径）
 
 1. **构建与托管边界**：不引入 Tailwind/ECharts；`web/` 依赖只装本地并提交 `package-lock.json`；不得改 `app/` 既有业务语义，新增后端接口仅 `GET /api/personas` 与 `GET /api/screenings` 的 additive 字段/过滤。
