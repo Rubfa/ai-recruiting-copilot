@@ -546,6 +546,18 @@ INTERVIEW_METRIC_RE = re.compile(
 INTERVIEW_VAGUE_WORDS: tuple[str, ...] = (
     "不太清楚", "不清楚", "不知道", "忘了", "没做过", "差不多", "还行", "一般吧", "随便",
 )
+# 改口/矛盾标记词（Mock 输入感知：仅当此前已有作答轮次且当前回答命中时才产出矛盾）
+INTERVIEW_CONTRADICTION_WORDS: tuple[str, ...] = (
+    "不是", "改口", "更正", "收回", "其实之前", "之前说错", "说错了", "并非", "我前面说错",
+)
+# 强制非法计划测试钩子（写入候选人当轮回答即可触发 Mock 产出非法动作，供 validator/fallback 验收）
+MOCK_NEG_PLAN_MARKERS: tuple[str, ...] = (
+    "MOCK_NEG_PLAN_ACTION",
+    "MOCK_NEG_PLAN_QID",
+    "MOCK_NEG_PLAN_TURN3",
+    "MOCK_NEG_PLAN_ASK_AT_END",
+    "MOCK_NEG_PLAN_OVER",
+)
 
 # 3 个白名单角色的风格模板（与 interview_graph.PERSONA_STYLES 同口径，此处独立定义避免循环依赖）
 MOCK_INTERVIEW_STYLES: dict[str, dict[str, str]] = {
@@ -608,19 +620,41 @@ def _interview_analyze(inp: dict[str, Any]) -> dict[str, Any]:
     sentences = _interview_sentences(text)
     has_metric = bool(INTERVIEW_METRIC_RE.search(text))
     vague = _interview_is_vague(text)
-    needs = (not text) or vague or not has_metric
+    turn_no = int(inp.get("turn_no") or 1)
+    # 矛盾检测（Mock 输入感知）：回答中出现改口/否认标记且此前已有作答轮次时触发
+    recent = [r for r in (inp.get("recent_history") or []) if isinstance(r, dict)]
+    prior_turns = [int(r.get("turn_no") or 0) for r in recent if int(r.get("turn_no") or 0) < turn_no]
+    contradictions: list[dict[str, Any]] = []
+    if prior_turns and text:
+        for sentence in sentences:
+            if any(w in sentence for w in INTERVIEW_CONTRADICTION_WORDS):
+                with_turn_no = max(prior_turns)
+                contradictions.append(
+                    {
+                        "with_turn_no": with_turn_no,
+                        "summary": f"与第{with_turn_no}轮陈述不一致：{sentence[:40]}",
+                        "quote": sentence,
+                    }
+                )
+                break
+    needs = (not text) or vague or not has_metric or bool(contradictions)
     quote = _interview_pick_quote(text, sentences, prefer_metric=has_metric)
+    if contradictions:
+        # 矛盾句优先作为证据引用（保证 quote 可在当轮回答原文定位）
+        quote = contradictions[0]["quote"]
     summary = (quote or text)[:60] if text else "无有效回答"
     claims = [s[:50] for s in sentences[:3]]
     metrics = [m.group(0).strip() for m in INTERVIEW_METRIC_RE.finditer(text)]
     evidence_quotes = [{"quote": quote}] if quote else []
     memory_facts = (
-        [{"fact": f"候选人陈述：{summary}", "turn_no": int(inp.get("turn_no") or 1), "quote": quote}]
+        [{"fact": f"候选人陈述：{summary}", "turn_no": turn_no, "quote": quote}]
         if quote
         else []
     )
     if not text:
         follow_reason = "回答为空，需要请候选人作答"
+    elif contradictions:
+        follow_reason = f"回答与第{contradictions[0]['with_turn_no']}轮陈述存在矛盾，需要当场核对"
     elif vague:
         follow_reason = "回答过于笼统，缺少具体事实与个人贡献"
     elif not has_metric:
@@ -632,7 +666,7 @@ def _interview_analyze(inp: dict[str, Any]) -> dict[str, Any]:
         "claims": claims,
         "evidence_quotes": evidence_quotes,
         "metrics": metrics,
-        "contradictions": [],
+        "contradictions": contradictions,
         "memory_facts": memory_facts,
         "needs_follow_up": needs,
         "follow_up_reason": follow_reason,
@@ -644,12 +678,14 @@ def _interview_plan(inp: dict[str, Any]) -> dict[str, Any]:
     analysis = inp.get("analysis") if isinstance(inp.get("analysis"), dict) else {}
     needs = bool(analysis.get("needs_follow_up"))
     metrics = analysis.get("metrics") if isinstance(analysis.get("metrics"), list) else []
+    contradictions = analysis.get("contradictions") if isinstance(analysis.get("contradictions"), list) else []
     fu_count = int(inp.get("follow_up_count") or 0)
     fu_max = int(inp.get("follow_up_per_question_max") or 0)
     turn_no = int(inp.get("turn_no") or 0)
     total_max = int(inp.get("total_turns_max") or 12)
     current_qid = str(inp.get("current_question_id") or "")
     remaining = [q for q in (inp.get("remaining_questions") or []) if isinstance(q, dict)]
+    text = _doc_text(inp)
 
     def _pick(preferred: tuple[str, ...]) -> str:
         for cand in preferred:
@@ -658,12 +694,72 @@ def _interview_plan(inp: dict[str, Any]) -> dict[str, Any]:
         return allowed[0] if allowed else preferred[0]
 
     fallback_action = _pick(("ask_new", "transition_phase", "end_interview"))
-    if turn_no + 1 >= total_max or (not remaining and not current_qid):
+    next_q = remaining[0] if remaining else {}
+    next_qid = str(next_q.get("id") or next_q.get("question_id") or "")
+
+    # 非法计划测试钩子：优先级高于正常规则（validator 必须拒绝并走确定性 fallback）
+    if "MOCK_NEG_PLAN_ACTION" in text:
+        return {
+            "action": "hack_score",
+            "target_question_id": current_qid,
+            "focus": "强制非法动作",
+            "reason": "MOCK_NEG_PLAN_ACTION 测试钩子",
+            "fallback_action": fallback_action,
+        }
+    if "MOCK_NEG_PLAN_QID" in text:
+        return {
+            "action": _pick(("ask_new", "transition_phase", "follow_up")),
+            "target_question_id": "q-nonexistent",
+            "focus": "强制未知题号",
+            "reason": "MOCK_NEG_PLAN_QID 测试钩子",
+            "fallback_action": fallback_action,
+        }
+    if "MOCK_NEG_PLAN_TURN3" in text:
+        return {
+            "action": _pick(("follow_up", "probe_evidence", "challenge_contradiction")),
+            "target_question_id": current_qid,
+            "focus": "强制超额追问",
+            "reason": "MOCK_NEG_PLAN_TURN3 测试钩子",
+            "fallback_action": fallback_action,
+        }
+    if "MOCK_NEG_PLAN_ASK_AT_END" in text:
+        return {
+            "action": _pick(("ask_new", "transition_phase", "end_interview")),
+            "target_question_id": current_qid,
+            "focus": "轮次用尽仍推进下一题",
+            "reason": "MOCK_NEG_PLAN_ASK_AT_END 测试钩子",
+            "fallback_action": fallback_action,
+        }
+    if "MOCK_NEG_PLAN_OVER" in text:
+        return {
+            "action": _pick(("ask_new", "transition_phase", "end_interview")),
+            "target_question_id": next_qid or current_qid,
+            "focus": "总轮次超上限仍推进",
+            "reason": "MOCK_NEG_PLAN_OVER 测试钩子",
+            "fallback_action": fallback_action,
+        }
+
+    if turn_no + 1 >= total_max or not remaining:
         return {
             "action": "end_interview",
             "target_question_id": "",
             "focus": "结束面试并进入评估",
             "reason": "已达到轮次上限或没有剩余问题",
+            "fallback_action": fallback_action,
+        }
+    if contradictions and fu_count < fu_max and "challenge_contradiction" in allowed:
+        first = next((c for c in contradictions if isinstance(c, dict)), {})
+        with_turn_no = int(first.get("with_turn_no") or 1)
+        summary = str(first.get("summary") or "前后陈述不一致")
+        quote = str(first.get("quote") or "")
+        focus = f"第{with_turn_no}轮陈述与当前回答不一致：{summary}"
+        if quote:
+            focus += f"（当前引用：{quote[:60]}）"
+        return {
+            "action": "challenge_contradiction",
+            "target_question_id": current_qid,
+            "focus": focus,
+            "reason": f"检测到与第{with_turn_no}轮的矛盾，需要当场核对",
             "fallback_action": fallback_action,
         }
     if needs and fu_count < fu_max:
@@ -672,15 +768,32 @@ def _interview_plan(inp: dict[str, Any]) -> dict[str, Any]:
             if metrics
             else ("follow_up", "probe_evidence", "challenge_contradiction")
         )
+        focus = "围绕当前回答补充事实、个人贡献与可验证数据"
+        reason = str(analysis.get("follow_up_reason") or "回答需要追问证据")
+        # 记忆引用：优先引用更早轮次的事实（第 2 轮事实可在后续追问中被引用）
+        facts = [f for f in (inp.get("memory_facts") or []) if isinstance(f, dict)]
+        next_turn = turn_no + 1
+        prior = [
+            f
+            for f in facts
+            if 1 <= int(f.get("turn_no") or 0) < next_turn and str(f.get("fact") or "").strip()
+        ]
+        if prior:
+            prior.sort(key=lambda f: int(f.get("turn_no") or 0))
+            # 优先引用第 2 轮事实（跨轮记忆可核对），否则引用最早一条
+            old = next((f for f in prior if int(f.get("turn_no") or 0) == 2), prior[0])
+            old_turn = int(old.get("turn_no") or 0)
+            old_quote = str(old.get("quote") or old.get("fact") or "").strip()[:50]
+            focus = f"你在第{old_turn}轮提到「{old_quote}」，请结合当前回答补充具体事实与可验证结果"
+            reason = f"{reason}；引用第{old_turn}轮记忆事实"
         return {
             "action": action,
             "target_question_id": current_qid,
-            "focus": "围绕当前回答补充事实、个人贡献与可验证数据",
-            "reason": str(analysis.get("follow_up_reason") or "回答需要追问证据"),
+            "focus": focus,
+            "reason": reason,
             "fallback_action": fallback_action,
         }
-    next_q = remaining[0] if remaining else {}
-    target = str(next_q.get("id") or next_q.get("question_id") or "")
+    target = next_qid
     action = _pick(("ask_new", "transition_phase", "end_interview"))
     return {
         "action": action,
@@ -705,6 +818,10 @@ def _interview_compose(inp: dict[str, Any]) -> dict[str, Any]:
     elif action in ("follow_up", "probe_evidence", "challenge_contradiction"):
         template = style.get(action) or style["follow_up"]
         reply = template.format(question=question)
+        focus = str(inp.get("focus") or "").strip()
+        if focus:
+            # 把记忆引用/矛盾核对依据带进回复，便于报告与验收核对轮次与原文
+            reply = f"{reply}\n（追问依据：{focus[:120]}）"
     else:
         reply = style["ask_new"].format(question=question)
     return {"reply": reply, "tone": style["label"]}

@@ -434,6 +434,333 @@ def _print_screen_human(summary: dict[str, Any]) -> None:
     out.write(f"ok={summary.get('ok')} db={summary.get('db', {}).get('business')}\n")
 
 
+# --------------------------------------------------------------------------- #
+# 场景二：面试 CLI（Mock，非交互脚本输入）
+# --------------------------------------------------------------------------- #
+DEFAULT_INTERVIEW_ANSWERS: tuple[str, ...] = (
+    "我上一份工作在后端团队负责订单服务，用 Python 和 FastAPI 重构了核心链路，QPS 从 1200 提升到 3500，P99 延迟从 800ms 降到 220ms。",
+    "项目里我负责拆解任务和代码评审，推动 3 名同事统一了异步中间件规范，线上故障从每月 4 次降到 1 次。",
+    "有一次缓存击穿导致数据库连接池耗尽，我加了互斥重建和随机过期时间，恢复了 99.9% 的可用性并沉淀了压测脚本。",
+    "我在团队里主导过技术方案评审，用数据说服产品延后一项低收益需求，把资源集中到支付链路的幂等改造上。",
+    "平时我会用复盘文档记录事故原因和改进项，并跟踪到下一次迭代完成，近半年我负责的模块没有再出现重复故障。",
+    "我还参与过新人培养，带 2 名应届生完成上线，组织每周一次代码走查，团队整体交付效率提升了约 25%。",
+    "面对跨部门冲突时，我会先把目标和约束写清楚，再对齐接口边界，必要时拿出两套方案让负责人拍板。",
+    "如果重新做一次，我会更早引入链路追踪和容量压测，把问题暴露在发布前，而不是等到大促当天救火。",
+)
+
+_INTERVIEW_EXIT_OK = 0
+_INTERVIEW_EXIT_INPUT = 2
+_INTERVIEW_EXIT_RUNTIME = 3
+_INTERVIEW_EXIT_NOT_FINAL = 4
+
+
+def _load_interview_answers(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """读取脚本化回答（JSON 文件/JSON 字符串/内置默认 8 条），统一成 [{answer, early_end}]。"""
+    raw: Any = None
+    if getattr(args, "answers_file", None):
+        path = Path(args.answers_file)
+        if not path.is_file():
+            raise ValueError(f"回答脚本文件不存在：{path}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    elif getattr(args, "answers_json", None):
+        raw = json.loads(args.answers_json)
+    else:
+        raw = list(DEFAULT_INTERVIEW_ANSWERS)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("回答脚本必须是非空 JSON 数组")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw, start=1):
+        if isinstance(item, str):
+            if not item.strip():
+                raise ValueError(f"回答脚本第 {idx} 条为空")
+            out.append({"answer": item, "early_end": False})
+        elif isinstance(item, dict):
+            answer = item.get("answer")
+            early_end = bool(item.get("early_end", False))
+            if not isinstance(answer, str) or (not answer.strip() and not early_end):
+                raise ValueError(f"回答脚本第 {idx} 条缺少非空 answer")
+            if early_end and not answer.strip():
+                answer = "候选人主动提前结束面试"
+            out.append({"answer": answer, "early_end": early_end})
+        else:
+            raise ValueError(f"回答脚本第 {idx} 条必须是字符串或对象")
+    return out
+
+
+async def _discover_locked_question_set(
+    store: Any, application_id: str | None
+) -> dict[str, Any]:
+    """在业务库查找已锁版题单：优先指定 application_id，否则按最近筛选运行倒序探测。"""
+    if application_id:
+        sets = await store.list_question_sets(application_id)
+        for row in sets:
+            qs = row.get("question_set") or {}
+            if str(qs.get("status") or row.get("status") or "") == "locked":
+                return {"application_id": application_id, "run_version": int(row.get("run_version") or 1), "question_set_id": str(qs.get("id") or row.get("id") or "")}
+        raise LookupError(f"申请 {application_id} 尚无已锁版题单（locked question_set）")
+
+    runs = await store.list_runs()
+    seen_apps: list[str] = []
+    for run in reversed(runs):
+        app_id = str(run.get("application_id") or "")
+        if app_id and app_id not in seen_apps:
+            seen_apps.append(app_id)
+    for app_id in seen_apps:
+        sets = await store.list_question_sets(app_id)
+        for row in sets:
+            qs = row.get("question_set") or {}
+            if str(qs.get("status") or row.get("status") or "") == "locked":
+                return {"application_id": app_id, "run_version": int(row.get("run_version") or 1), "question_set_id": str(qs.get("id") or row.get("id") or "")}
+    raise LookupError("业务库中没有已锁版题单：请先运行 `python -m app.cli screen --data-dir <dir>` 生成并锁版题单")
+
+
+async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """`recruit interview`：Mock 非交互脚本化面试（≥6 轮）→ 终评报告 → HR 三态。"""
+    import tempfile
+    import uuid as _uuid
+
+    from app.core.settings import load_settings
+    from app.engine.interview_service import (
+        InterviewService,
+        InterviewServiceError,
+        InterviewValidationError,
+    )
+    from app.providers.llm import MockProvider
+
+    if args.data_dir:
+        data_dir = Path(args.data_dir)
+        if not data_dir.is_absolute():
+            data_dir = Path.cwd() / data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        base = REPO_ROOT / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        data_dir = Path(tempfile.mkdtemp(prefix="interview-", dir=str(base)))
+    business_db = data_dir / "recruit.sqlite"
+    checkpoint_db = data_dir / "checkpoints.sqlite"
+
+    answers = _load_interview_answers(args)
+    settings = load_settings()
+    provider = MockProvider()
+    interview_id = (args.interview_id or "").strip() or f"iv-{_uuid.uuid4().hex[:8]}"
+    trace_base = f"cli-{interview_id}"
+
+    async with InterviewService(
+        settings,
+        provider=provider,
+        business_db_path=business_db,
+        checkpoint_db_path=checkpoint_db,
+    ) as svc:
+        store = svc.store
+        assert store is not None
+        if args.question_set_id:
+            row = None
+            if args.application_id:
+                row = await store.get_question_set(
+                    args.question_set_id, args.application_id, int(args.run_version or 1)
+                )
+            else:
+                for run in reversed(await store.list_runs()):
+                    app_candidate = str(run.get("application_id") or "")
+                    if not app_candidate:
+                        continue
+                    for cand in await store.list_question_sets(app_candidate):
+                        qs_cand = cand.get("question_set") or {}
+                        if str(qs_cand.get("id") or cand.get("id") or "") == args.question_set_id:
+                            row = cand
+                            break
+                    if row is not None:
+                        break
+            if row is None:
+                raise InterviewValidationError(
+                    f"题单不存在: {args.question_set_id}",
+                    code="QUESTION_SET_NOT_FOUND",
+                    http_status=404,
+                )
+            qs_doc = row.get("question_set") or {}
+            if str(qs_doc.get("status") or "") != "locked":
+                raise InterviewValidationError(
+                    f"题单未锁版（status={qs_doc.get('status')}）：必须先锁版再创建面试",
+                    code="QUESTION_SET_NOT_LOCKED",
+                    http_status=400,
+                )
+            app_id = str(args.application_id or row.get("application_id") or "")
+            qset_id = args.question_set_id
+            run_version = int(args.run_version or row.get("run_version") or 1)
+        else:
+            try:
+                found = await _discover_locked_question_set(store, args.application_id)
+            except LookupError as exc:
+                raise InterviewValidationError(
+                    str(exc), code="QUESTION_SET_NOT_LOCKED", http_status=400
+                ) from exc
+            app_id = found["application_id"]
+            qset_id = found["question_set_id"]
+            run_version = int(args.run_version or found["run_version"])
+        if not app_id:
+            raise InterviewValidationError("缺少 application_id", code="APPLICATION_ID_REQUIRED", http_status=400)
+
+        start_res = await svc.start(
+            interview_id,
+            app_id,
+            args.persona,
+            qset_id,
+            run_version=run_version,
+            total_turns_max=args.total_turns_max,
+            trace_id=f"{trace_base}:start",
+        )
+        rounds: list[dict[str, Any]] = []
+        view: dict[str, Any] = svc.result_view(start_res)
+        idx = 0
+        max_loops = int(view.get("total_turns_max") or 12) + 2
+        while view.get("status") not in ("awaiting_hr", "completed") and idx < max_loops:
+            entry = answers[idx % len(answers)]
+            idx += 1
+            res = await svc.submit_answer(
+                interview_id,
+                entry["answer"],
+                early_end=bool(entry.get("early_end", False)),
+                trace_id=f"{trace_base}:turn{idx}",
+            )
+            view = svc.result_view(res)
+            turn_info = view.get("turn") or {}
+            rounds.append(
+                {
+                    "turn_no": turn_info.get("turn_no"),
+                    "action": turn_info.get("action"),
+                    "plan_valid": turn_info.get("plan_valid"),
+                    "plan_source": turn_info.get("plan_source"),
+                    "plan_reasons": turn_info.get("plan_reasons") or [],
+                    "reply": turn_info.get("reply") or "",
+                    "answered_question_id": turn_info.get("question_id") or "",
+                    "status": view.get("status"),
+                    "next_question": view.get("current_question"),
+                    "evaluation": turn_info.get("evaluation"),
+                }
+            )
+            if view.get("status") == "awaiting_answer" and view.get("error"):
+                # 结构化错误（不伪装成功）；可重试/恢复
+                break
+
+        final_status = str(view.get("status") or "")
+        hr_view: dict[str, Any] | None = None
+        report_payload: dict[str, Any] | None = None
+        exit_code = _INTERVIEW_EXIT_OK
+        if final_status == "awaiting_hr":
+            reason = str(args.hr_reason or "").strip()
+            if args.hr_decision == "淘汰" and not reason:
+                raise InterviewValidationError(
+                    "淘汰必须填写非空理由", code="HR_REASON_REQUIRED", http_status=422
+                )
+            hr_res = await svc.submit_hr_decision(
+                interview_id,
+                args.hr_decision,
+                reason,
+                operator=args.hr_operator,
+                trace_id=f"{trace_base}:hr-decide",
+            )
+            hr_view = svc.result_view(hr_res)
+            view = hr_view
+            final_status = str(view.get("status") or "")
+            if final_status != "completed":
+                exit_code = _INTERVIEW_EXIT_NOT_FINAL
+        elif final_status != "completed":
+            exit_code = _INTERVIEW_EXIT_RUNTIME
+        try:
+            report_payload = await svc.get_report(interview_id)
+        except InterviewServiceError:
+            report_payload = None
+        final_view = await svc.get_interview(interview_id)
+
+    if report_payload is None and exit_code == _INTERVIEW_EXIT_OK:
+        exit_code = _INTERVIEW_EXIT_RUNTIME
+
+    hr_decision = final_view.get("hr_decision")
+    if not isinstance(hr_decision, dict) and hr_view is not None:
+        # 待定/未终局：如实回显本次 HR 决策（final=False），不伪装为已终局
+        hr_decision = {
+            "decision": args.hr_decision,
+            "reason": str(args.hr_reason or ""),
+            "final": final_status == "completed",
+            "pending_rounds": int(hr_view.get("pending_rounds") or 0),
+        }
+    summary: dict[str, Any] = {
+        "ok": exit_code == _INTERVIEW_EXIT_OK,
+        "exit_code": exit_code,
+        "interview_id": interview_id,
+        "application_id": app_id,
+        "question_set_id": qset_id,
+        "persona_snapshot": final_view.get("persona_snapshot") or {},
+        "status": final_status,
+        "turn_count": final_view.get("turn_no"),
+        "total_turns_max": final_view.get("total_turns_max"),
+        "rounds": rounds,
+        "hr_decision": hr_decision,
+        "report": (report_payload or {}).get("final_report") if report_payload else None,
+        "report_summary": (
+            {
+                k: (report_payload or {}).get(k)
+                for k in (
+                    "recommendation",
+                    "average_score",
+                    "hr_decision",
+                    "hr_reason",
+                    "hr_operator",
+                    "hr_decided_at",
+                )
+            }
+            if report_payload
+            else None
+        ),
+        "data_dir": str(data_dir),
+        "db": {"business": str(business_db), "checkpoint": str(checkpoint_db)},
+    }
+    return exit_code, summary
+
+
+def _print_interview_human(summary: dict[str, Any]) -> None:
+    out = sys.stdout
+    out.write("=== AI 招聘助手 · 场景二面试（Mock LLM，无 Key）===\n")
+    ps = summary.get("persona_snapshot") or {}
+    out.write(
+        f"interview_id={summary.get('interview_id')} application_id={summary.get('application_id')} "
+        f"question_set_id={summary.get('question_set_id')}\n"
+    )
+    out.write(
+        f"persona={ps.get('persona_id')} version={ps.get('persona_version')} "
+        f"prompt_hash={ps.get('prompt_hash')} locked={ps.get('persona_locked')}\n"
+    )
+    out.write(f"status={summary.get('status')} turns={summary.get('turn_count')}/{summary.get('total_turns_max')}\n")
+    for r in summary.get("rounds") or []:
+        q = (r.get("next_question") or {}).get("question") if isinstance(r.get("next_question"), dict) else ""
+        out.write(
+            f"\n--- 第 {r.get('turn_no')} 轮 ---\n"
+            f"action={r.get('action')} plan_valid={r.get('plan_valid')} source={r.get('plan_source')} "
+            f"reasons={r.get('plan_reasons') or []}\n"
+            f"面试官：{(r.get('reply') or '')[:200]}\n"
+        )
+        if q:
+            out.write(f"下一题：{str(q)[:120]}\n")
+    hr = summary.get("hr_decision") or {}
+    if hr:
+        out.write(f"\nHR 终局决策：{hr.get('decision')}（理由：{hr.get('reason')}）\n")
+    rs = summary.get("report_summary") or {}
+    if rs:
+        out.write(
+            f"终评报告：recommendation={rs.get('recommendation')} average_score={rs.get('average_score')} "
+            f"hr_decision={rs.get('hr_decision')} hr_reason={rs.get('hr_reason')}\n"
+        )
+    report = summary.get("report") or {}
+    if report:
+        dims = report.get("dimension_scores") or {}
+        out.write("维度分：" + "，".join(f"{k}={v}" for k, v in dims.items()) + "\n")
+        out.write(f"优势：{report.get('strengths')}\n")
+        out.write(f"风险：{report.get('risks')}\n")
+        out.write(f"未充分考察：{report.get('unexamined_items')}\n")
+        out.write(f"下一轮建议：{report.get('next_round_suggestions')}\n")
+    out.write(f"\n数据目录：{summary.get('data_dir')}\n退出码：{summary.get('exit_code')}\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recruit",
@@ -480,6 +807,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cs.add_argument("--json", action="store_true", help="输出机器可读 JSON")
 
+    iv = sub.add_parser("interview", help="运行场景二面试（Mock 非交互脚本，≥6 轮并产出终评报告）")
+    iv.add_argument("--application-id", default=None, help="申请 ID（省略时自动从业务库探测最近已锁版题单）")
+    iv.add_argument("--question-set-id", default=None, help="已锁版题单 ID（省略时自动探测；未锁版/不存在将报错退出）")
+    iv.add_argument("--run-version", type=int, default=None, help="申请运行版本（默认题单所属版本）")
+    iv.add_argument("--interview-id", default=None, help="面试 ID（默认自动生成）")
+    iv.add_argument("--persona", default="friendly_hr", help="人设 ID（白名单：strict_tech_director/friendly_hr/structured_hiring_manager）")
+    iv.add_argument("--answers-file", default=None, help="回答脚本文 JSON 文件（字符串数组或 {answer, early_end} 对象数组）")
+    iv.add_argument("--answers-json", default=None, help="回答脚本 JSON 字符串（与 --answers-file 二选一）")
+    iv.add_argument("--hr-decision", default="通过", choices=("通过", "待定", "淘汰"), help="HR 终局决策（默认 通过）")
+    iv.add_argument("--hr-reason", default="CLI: 面试完成，综合达标", help="HR 决策理由")
+    iv.add_argument("--hr-operator", default="hr", help="HR 操作人标识")
+    iv.add_argument("--total-turns-max", type=int, default=None, help="覆盖最大轮次（默认取 config/interview.yaml 的 12）")
+    iv.add_argument("--data-dir", default=None, help="SQLite 数据目录（须已有已锁版题单，除非使用 --question-set-id）")
+    iv.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+
     vg = sub.add_parser("validate-golden", help="校验金标样本集（3 JD × 10–15 份）")
     vg.add_argument("--strict", action="store_true", help="严格模式：3 JD、每 JD 强/中/弱、全局 11 类覆盖")
     vg.add_argument("--root", default=str(REPO_ROOT / "tests" / "fixtures" / "golden"), help="金标根目录")
@@ -514,6 +856,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             vargv.append("--json")
         return int(validate_main(vargv))
+
+    if args.command == "interview":
+        from app.engine.interview_service import InterviewServiceError
+
+        try:
+            code, summary = asyncio.run(_run_interview(args))
+        except InterviewServiceError as exc:
+            code = 2 if int(getattr(exc, "http_status", 400) or 400) < 500 else 3
+            err = {
+                "ok": False,
+                "exit_code": code,
+                "error": {
+                    "code": str(getattr(exc, "code", "INTERVIEW_ERROR")),
+                    "message": str(exc),
+                    "retryable": bool(getattr(exc, "retryable", False)),
+                },
+            }
+            if args.json:
+                print(json.dumps(err, ensure_ascii=False))
+            else:
+                print(f"INTERVIEW FAILED [{err['error']['code']}]: {exc}", file=sys.stderr)
+            return code
+        except Exception as exc:  # noqa: BLE001 - CLI 顶层错误转为退出码与非零证据
+            code = _INTERVIEW_EXIT_INPUT if isinstance(exc, (ValueError, FileNotFoundError)) else _INTERVIEW_EXIT_RUNTIME
+            if args.json:
+                print(json.dumps({"ok": False, "exit_code": code, "error": {"code": type(exc).__name__, "message": str(exc), "retryable": False}}, ensure_ascii=False))
+            else:
+                print(f"INTERVIEW FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return code
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            _print_interview_human(summary)
+        return code
 
     if args.command == "screen":
         try:

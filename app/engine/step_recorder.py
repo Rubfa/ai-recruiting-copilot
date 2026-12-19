@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # 图标识与版本：写入 output_json，便于后续审计区分不同图结构
 GRAPH_ID = "scene1:ScreeningGraph"
 GRAPH_VERSION = "m1-v1"
+# 场景二模拟面试图标识与版本（M2）
+INTERVIEW_GRAPH_ID = "scene2:InterviewGraph"
+INTERVIEW_GRAPH_VERSION = "m2-v1"
 
 # 当前请求的 trace_id（由 API 层经 engine.start/resume 写入，step_runs.trace_id 与之对齐）
 _current_trace_id: ContextVar[str] = ContextVar("step_current_trace_id", default="")
@@ -59,6 +62,13 @@ def current_audit_sink() -> list[dict[str, Any]] | None:
 
 def _attempt_key(state: dict[str, Any], node: str) -> str:
     """确定性 attempt 键：同一轮次/同一次修复重放命中同一行，补题轮/复评轮区分开。"""
+    if str(state.get("interview_id") or ""):
+        # 场景二：按已答轮次 + 是否结束 + HR 待定轮次区分，同一轮重放覆盖同一行
+        return (
+            f"turn:{int(state.get('turn_no', 0) or 0)}"
+            f"|ending:{int(bool(state.get('ending')))}"
+            f"|hp:{int(state.get('hr_pending_rounds', 0) or 0)}"
+        )
     round_no = int(state.get("question_round", 0) or 0)
     repair = int(state.get("repair_attempts", 0) or 0)
     reeval = 1 if state.get("reeval_done") else 0
@@ -80,6 +90,31 @@ def _safe_digest(payload: Any) -> str:
 
 def _state_digest(state: dict[str, Any], node: str) -> str:
     """输入状态摘要哈希：只含计数/存在性/标识，不落原文。"""
+    if str(state.get("interview_id") or ""):
+        # 场景二摘要：仅计数/标识/布尔，不包含回答原文、引用原文或人设正文
+        return _safe_digest(
+            {
+                "node": node,
+                "interview_id": str(state.get("interview_id") or ""),
+                "application_id": str(state.get("application_id") or ""),
+                "run_version": int(state.get("run_version", 1) or 1),
+                "thread_id": str(state.get("thread_id") or ""),
+                "turn_no": int(state.get("turn_no", 0) or 0),
+                "q_index": int(state.get("q_index", 0) or 0),
+                "current_question_id": str(state.get("current_question_id") or ""),
+                "answered_question_id": str(state.get("answered_question_id") or ""),
+                "follow_up_count": int(state.get("follow_up_count", 0) or 0),
+                "follow_up_total": int(state.get("follow_up_total", 0) or 0),
+                "plan_valid": state.get("plan_valid"),
+                "plan_source": str(state.get("plan_source") or ""),
+                "ending": bool(state.get("ending")),
+                "early_end": bool(state.get("early_end")),
+                "answer_chars": len(str(state.get("answer") or "")),
+                "turns_count": len(state.get("turns") or []),
+                "memory_facts_count": len(state.get("memory_facts") or []),
+                "hr_pending_rounds": int(state.get("hr_pending_rounds", 0) or 0),
+            }
+        )
     dims = state.get("dimensions") or []
     profile = state.get("profile") or {}
     qset = state.get("question_set") or {}
@@ -112,11 +147,146 @@ def _redact_short(value: Any, max_len: int = 240) -> str:
     return redact_text(str(value), max_len=max_len)
 
 
+def _summarize_interview_result(result: dict[str, Any]) -> dict[str, Any]:
+    """场景二节点结果摘要：只保留动作/计数/分数/哈希等安全字段，绝不含回答原文或引用原文。"""
+    keys = (
+        "interview_id",
+        "turn_no",
+        "q_index",
+        "current_question_id",
+        "answered_question_id",
+        "ending",
+        "early_end",
+        "next_action",
+        "follow_up_count",
+        "follow_up_total",
+        "plan_valid",
+        "plan_source",
+        "hr_pending_rounds",
+    )
+    if not any(k in result for k in keys) and not isinstance(result.get("final_report"), dict):
+        return {}
+    summary: dict[str, Any] = {}
+    for key in keys:
+        if key in result:
+            value = result[key]
+            summary[key] = value if isinstance(value, (int, float, bool, type(None))) else _redact_short(value)
+    if result.get("plan_reasons"):
+        summary["plan_reasons"] = [_redact_short(r, 160) for r in list(result["plan_reasons"])[:6]]
+    if result.get("error"):
+        summary["error"] = _redact_short(result["error"], 400)
+    if isinstance(result.get("reply"), str):
+        summary["reply"] = _redact_short(result["reply"], 240)
+    if isinstance(result.get("reply_style"), dict):
+        rs = result["reply_style"]
+        summary["reply_style"] = {
+            "persona_id": str(rs.get("persona_id") or ""),
+            "style_tag": _redact_short(rs.get("style_tag") or "", 60),
+            "action": str(rs.get("action") or ""),
+        }
+    for plan_key in ("turn_plan", "validated_plan", "fallback_plan"):
+        plan = result.get(plan_key)
+        if isinstance(plan, dict):
+            summary[plan_key] = {
+                "action": str(plan.get("action") or ""),
+                "question_id": plan.get("question_id"),
+                "focus": _redact_short(plan.get("focus") or "", 160),
+                "rationale": _redact_short(plan.get("rationale") or "", 160),
+            }
+    analysis = result.get("analysis")
+    if isinstance(analysis, dict):
+        summary["analysis"] = {
+            "question_id": str(analysis.get("question_id") or ""),
+            "answer_len": int(analysis.get("answer_len") or 0),
+            "has_metric": bool(analysis.get("has_metric")),
+            "needs_follow_up": bool(analysis.get("needs_follow_up")),
+            "claims_count": len(analysis.get("claims") or []),
+            "metrics_count": len(analysis.get("metrics") or []),
+            "quotes_count": len(analysis.get("evidence_quotes") or []),
+            "contradictions_count": len(analysis.get("contradictions") or []),
+            "memory_facts_count": len(analysis.get("memory_facts") or []),
+        }
+    qscores = result.get("question_scores")
+    if isinstance(qscores, list) and qscores:
+        summary["question_scores"] = [
+            {
+                "question_id": str(s.get("question_id") or ""),
+                "dimension_id": str(s.get("dimension_id") or ""),
+                "score": s.get("score"),
+                "anchor": str(s.get("anchor") or ""),
+                "turn_no": s.get("turn_no"),
+                "quote_present": bool(s.get("quote")),
+                "quote_chars": len(str(s.get("quote") or "")),
+            }
+            for s in qscores[-6:]
+            if isinstance(s, dict)
+        ]
+    dims = result.get("dimensions")
+    if isinstance(dims, dict):
+        summary["dimensions"] = {
+            str(k): (round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+            for k, v in dims.items()
+        }
+    if result.get("unexamined_items"):
+        summary["unexamined_items"] = [_redact_short(x, 80) for x in list(result["unexamined_items"])[:12]]
+    if isinstance(result.get("hr_decision"), dict):
+        hd = result["hr_decision"]
+        summary["hr_decision"] = {
+            "decision": str(hd.get("decision") or ""),
+            "final": bool(hd.get("final")),
+            "pending_rounds": int(hd.get("pending_rounds") or 0),
+        }
+    if isinstance(result.get("audit"), list) and result["audit"]:
+        summary["audit"] = [
+            {
+                "action": str(a.get("action") or ""),
+                "decision": str(a.get("decision") or ""),
+                "pending_rounds": a.get("pending_rounds"),
+            }
+            for a in result["audit"][-6:]
+            if isinstance(a, dict)
+        ]
+    if isinstance(result.get("persona_snapshot"), dict):
+        ps = result["persona_snapshot"]
+        summary["persona_snapshot"] = {
+            "persona_id": str(ps.get("persona_id") or ""),
+            "persona_version": str(ps.get("persona_version") or ""),
+            "label": str(ps.get("label") or ""),
+        }
+    report = result.get("final_report")
+    if isinstance(report, dict) and report.get("report_type") == "interview":
+        report_persona = report.get("persona_snapshot") if isinstance(report.get("persona_snapshot"), dict) else {}
+        dim_scores = report.get("dimension_scores") if isinstance(report.get("dimension_scores"), dict) else {}
+        summary["final_report"] = {
+            "interview_id": str(report.get("interview_id") or ""),
+            "recommendation": str(report.get("recommendation") or ""),
+            "average_score": report.get("average_score"),
+            "turn_count": int(report.get("turn_count") or 0),
+            "persona_snapshot": {
+                "persona_id": str(report_persona.get("persona_id") or ""),
+                "persona_version": str(report_persona.get("persona_version") or ""),
+                "prompt_hash": str(report_persona.get("prompt_hash") or ""),
+            },
+            "dimension_keys": sorted(dim_scores.keys())[:16],
+            "dimension_scored_count": sum(
+                1 for v in dim_scores.values() if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ),
+            "question_scores_count": len(report.get("question_scores") or []),
+            "strengths_count": len(report.get("strengths") or []),
+            "risks_count": len(report.get("risks") or []),
+            "evidence_refs_count": len(report.get("evidence_refs") or []),
+            "unexamined_items_count": len(report.get("unexamined_items") or []),
+            "mode": str(report.get("mode") or ""),
+        }
+    return summary
+
+
 def _summarize_result(result: Any) -> dict[str, Any]:
     """从节点返回 dict 中抽取白名单摘要字段（不包含任何原文/画像/岗位正文）。"""
     if not isinstance(result, dict):
         return {}
     summary: dict[str, Any] = {}
+    summary.update(_summarize_interview_result(result))
     for key in (
         "thread_id",
         "phase",
@@ -225,10 +395,15 @@ def wrap_node_with_recorder(
 
         app = str(state.get("application_id") or "")
         ver = int(state.get("run_version", 1) or 1)
-        thread_id = str(state.get("thread_id") or f"screen:{app}:v{ver}")
-        rerun = int(state.get("rerun_count", 0) or 0)
-        # 请求 trace_id 优先；无请求上下文（纯引擎/CLI 调用）时退回运行级 trace 标识
-        trace_id = current_step_trace_id() or f"{app}:v{ver}:r{rerun}:{node_name}"
+        interview_id = str(state.get("interview_id") or "")
+        if interview_id:
+            thread_id = str(state.get("thread_id") or f"interview:{interview_id}")
+            trace_id = current_step_trace_id() or f"interview:{interview_id}:{node_name}"
+        else:
+            thread_id = str(state.get("thread_id") or f"screen:{app}:v{ver}")
+            rerun = int(state.get("rerun_count", 0) or 0)
+            # 请求 trace_id 优先；无请求上下文（纯引擎/CLI 调用）时退回运行级 trace 标识
+            trace_id = current_step_trace_id() or f"{app}:v{ver}:r{rerun}:{node_name}"
         attempt_key = _attempt_key(state, node_name)
         input_hash = _state_digest(state, node_name)
         sink: list[dict[str, Any]] = []
@@ -261,6 +436,26 @@ def wrap_node_with_recorder(
                 "result": _summarize_result(result),
                 "skills": skills,
             }
+            if interview_id:
+                # 面试图：附带锁角快照摘要（不含人设正文/回答原文）与配置快照哈希
+                persona_snapshot = state.get("persona_snapshot") if isinstance(state.get("persona_snapshot"), dict) else {}
+                config_snapshot = state.get("config_snapshot") if isinstance(state.get("config_snapshot"), dict) else {}
+                output["persona_snapshot"] = {
+                    "persona_id": str(persona_snapshot.get("persona_id") or ""),
+                    "persona_version": str(persona_snapshot.get("persona_version") or ""),
+                    "prompt_hash": str(persona_snapshot.get("prompt_hash") or ""),
+                }
+                output["config_snapshot_hash"] = str(config_snapshot.get("bundle_hash") or "")
+                # 初始化/未调 Skill 的节点不伪造模板哈希；init_interview 记录真实锁角 hash
+                if not str(meta.get("prompt_hash") or "") and node_name == "init_interview" and persona_snapshot:
+                    meta = {
+                        **meta,
+                        "prompt_version": (
+                            f"persona:{persona_snapshot.get('persona_id', '')}@{persona_snapshot.get('persona_version', '')}"
+                        ),
+                        "prompt_hash": str(persona_snapshot.get("prompt_hash") or ""),
+                        "mode": str(meta.get("mode") or "mock"),
+                    }
             # 错误优先级：节点抛异常 > 节点返回 error > Skill 失败 > 校验错误（仅记摘要）
             if not error_text and isinstance(result, dict):
                 if result.get("error"):
@@ -279,7 +474,7 @@ def wrap_node_with_recorder(
                 "step_run_id": step_run_id_for(thread_id, node_name, attempt_key),
                 "application_id": app,
                 "run_version": ver,
-                "interview_id": "",
+                "interview_id": interview_id,
                 "thread_id": thread_id,
                 "node": node_name,
                 "skill": ",".join(s["skill"] for s in skills) if skills else "",

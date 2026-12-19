@@ -508,6 +508,34 @@ def _decode_document_row(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _decode_interview_message_row(row: dict[str, Any]) -> dict[str, Any]:
+    """解码面试消息行：额外解析 analysis/plan JSON，保留原始 JSON 列。"""
+    try:
+        row["analysis"] = json.loads(row.get("analysis_json") or "{}")
+    except (TypeError, ValueError):
+        row["analysis"] = {}
+    try:
+        row["plan"] = json.loads(row.get("plan_json") or "{}")
+    except (TypeError, ValueError):
+        row["plan"] = {}
+    return row
+
+
+def _decode_interview_report_row(row: dict[str, Any]) -> dict[str, Any]:
+    """解码面试终评报告行：解析 final_report/persona_snapshot/config_snapshot JSON。"""
+    for src, dst in (
+        ("final_report_json", "final_report"),
+        ("persona_snapshot_json", "persona_snapshot"),
+        ("config_snapshot_json", "config_snapshot"),
+    ):
+        try:
+            parsed = json.loads(row.get(src) or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        row[dst] = parsed if isinstance(parsed, dict) else {}
+    return row
+
+
 class BusinessStore:
     """业务库访问层（aiosqlite，async）。"""
 
@@ -1100,6 +1128,327 @@ class BusinessStore:
             d["question_set"] = json.loads(d.pop("question_set_json"))
             out.append(d)
         return out
+
+    # ------------------------------------------------------------------ #
+    # 场景二：模拟面试（interviews / interview_messages / interview_reports /
+    # decision_feedback）——全部按业务主键幂等 upsert，供 resume/重放安全使用
+    # ------------------------------------------------------------------ #
+    async def save_interview(self, record: dict[str, Any]) -> dict[str, Any]:
+        """创建或更新面试会话行（interviews 主键 interview_id；不覆盖 started_at/created_at）。"""
+        now = utc_now_iso()
+        interview_id = str(record.get("interview_id") or "").strip()
+        if not interview_id:
+            raise ValueError("interview_id 不能为空")
+        state_json = record.get("state_json")
+        if not isinstance(state_json, str):
+            state_json = json.dumps(record.get("state") or {}, ensure_ascii=False)
+        await self._conn.execute(
+            """
+            INSERT INTO interviews (
+                interview_id, application_id, run_version, parent_run_id, question_set_id,
+                persona_id, persona_version, prompt_hash, persona_locked, status, phase,
+                state_json, turn_count, started_at, ended_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(interview_id) DO UPDATE SET
+                application_id = excluded.application_id,
+                run_version = excluded.run_version,
+                parent_run_id = excluded.parent_run_id,
+                question_set_id = excluded.question_set_id,
+                persona_id = excluded.persona_id,
+                persona_version = excluded.persona_version,
+                prompt_hash = excluded.prompt_hash,
+                persona_locked = excluded.persona_locked,
+                status = excluded.status,
+                phase = excluded.phase,
+                state_json = excluded.state_json,
+                turn_count = excluded.turn_count,
+                ended_at = excluded.ended_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                interview_id,
+                str(record.get("application_id") or ""),
+                int(record.get("run_version") or 1),
+                str(record.get("parent_run_id") or ""),
+                str(record.get("question_set_id") or ""),
+                str(record.get("persona_id") or ""),
+                str(record.get("persona_version") or ""),
+                str(record.get("prompt_hash") or ""),
+                int(record.get("persona_locked", 1)),
+                str(record.get("status") or "pending"),
+                str(record.get("phase") or "开场"),
+                state_json,
+                int(record.get("turn_count") or 0),
+                str(record.get("started_at") or now),
+                record.get("ended_at"),
+                str(record.get("created_at") or now),
+                str(record.get("updated_at") or now),
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_interview(self, interview_id: str) -> dict[str, Any] | None:
+        """按 interview_id 读取面试会话（state_json 额外解析为 state 字典）。"""
+        cur = await self._conn.execute("SELECT * FROM interviews WHERE interview_id=?", (str(interview_id),))
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        try:
+            data["state"] = json.loads(data.get("state_json") or "{}")
+        except (TypeError, ValueError):
+            data["state"] = {}
+        return data
+
+    async def list_interviews(self, application_id: str | None = None) -> list[dict[str, Any]]:
+        """列出面试会话（可按 application_id 过滤），按创建时间倒序。"""
+        if application_id is None:
+            cur = await self._conn.execute(
+                "SELECT interview_id FROM interviews ORDER BY created_at DESC, interview_id DESC"
+            )
+        else:
+            cur = await self._conn.execute(
+                "SELECT interview_id FROM interviews WHERE application_id=? ORDER BY created_at DESC, interview_id DESC",
+                (str(application_id),),
+            )
+        out: list[dict[str, Any]] = []
+        for row in await cur.fetchall():
+            item = await self.get_interview(str(row["interview_id"]))
+            if item is not None:
+                out.append(item)
+        return out
+
+    async def save_interview_message(self, message: dict[str, Any]) -> dict[str, Any]:
+        """幂等写入单条面试消息：唯一键 (interview_id, turn_no, role)。"""
+        interview_id = str(message.get("interview_id") or "").strip()
+        role = str(message.get("role") or "").strip()
+        turn_no = int(message.get("turn_no") or 0)
+        if not interview_id or turn_no < 1 or role not in ("interviewer", "candidate", "system", "hr"):
+            raise ValueError("面试消息字段非法")
+        msg_id = str(message.get("id") or f"imsg:{interview_id}:{turn_no}:{role}")
+        analysis_json = message.get("analysis_json")
+        if not isinstance(analysis_json, str):
+            analysis_json = json.dumps(message.get("analysis") or {}, ensure_ascii=False)
+        plan_json = message.get("plan_json")
+        if not isinstance(plan_json, str):
+            plan_json = json.dumps(message.get("plan") or {}, ensure_ascii=False)
+        now = str(message.get("created_at") or utc_now_iso())
+        await self._conn.execute(
+            """
+            INSERT INTO interview_messages (
+                id, interview_id, turn_no, role, content, analysis_json, plan_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(interview_id, turn_no, role) DO UPDATE SET
+                content = excluded.content,
+                analysis_json = excluded.analysis_json,
+                plan_json = excluded.plan_json
+            """,
+            (
+                msg_id,
+                interview_id,
+                turn_no,
+                role,
+                str(message.get("content") or ""),
+                analysis_json,
+                plan_json,
+                now,
+            ),
+        )
+        await self._conn.commit()
+        cur = await self._conn.execute(
+            "SELECT * FROM interview_messages WHERE interview_id=? AND turn_no=? AND role=?",
+            (interview_id, turn_no, role),
+        )
+        row = await cur.fetchone()
+        return _decode_interview_message_row(dict(row)) if row is not None else {}
+
+    async def list_interview_messages(
+        self, interview_id: str, *, after_turn_no: int | None = None
+    ) -> list[dict[str, Any]]:
+        """读取某场面试的消息（按轮次升序，可按 after_turn_no 断线重连增量拉取）。"""
+        if after_turn_no is None:
+            cur = await self._conn.execute(
+                "SELECT * FROM interview_messages WHERE interview_id=? ORDER BY turn_no ASC, CASE role WHEN 'system' THEN 0 WHEN 'interviewer' THEN 1 WHEN 'candidate' THEN 2 WHEN 'hr' THEN 3 ELSE 4 END ASC",
+                (str(interview_id),),
+            )
+        else:
+            cur = await self._conn.execute(
+                "SELECT * FROM interview_messages WHERE interview_id=? AND turn_no>? ORDER BY turn_no ASC, CASE role WHEN 'system' THEN 0 WHEN 'interviewer' THEN 1 WHEN 'candidate' THEN 2 WHEN 'hr' THEN 3 ELSE 4 END ASC",
+                (str(interview_id), int(after_turn_no)),
+            )
+        return [_decode_interview_message_row(dict(r)) for r in await cur.fetchall()]
+
+    async def save_interview_report(
+        self,
+        interview_id: str,
+        report: dict[str, Any],
+        *,
+        persona_snapshot: dict[str, Any] | None = None,
+        config_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """幂等写入/刷新终评报告行（不覆盖已有 HR 决策字段；HR 终局通过 update_interview_report_hr 更新）。"""
+        now = utc_now_iso()
+        recommendation = str(report.get("recommendation") or "待定")
+        if recommendation not in ("强烈推荐", "推荐", "待定", "不推荐"):
+            raise ValueError(f"非法规格推荐结论: {recommendation!r}")
+        avg = report.get("average_score")
+        try:
+            avg_value = float(avg) if avg is not None else 0.0
+        except (TypeError, ValueError):
+            avg_value = 0.0
+        avg_value = max(0.0, min(10.0, round(avg_value, 2)))
+        await self._conn.execute(
+            """
+            INSERT INTO interview_reports (
+                interview_id, final_report_json, recommendation, average_score,
+                hr_decision, hr_reason, hr_operator, hr_decided_at,
+                persona_snapshot_json, config_snapshot_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(interview_id) DO UPDATE SET
+                final_report_json = excluded.final_report_json,
+                recommendation = excluded.recommendation,
+                average_score = excluded.average_score,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(interview_id),
+                json.dumps(report, ensure_ascii=False, sort_keys=True),
+                recommendation,
+                avg_value,
+                None,
+                None,
+                "hr",
+                None,
+                json.dumps(persona_snapshot or {}, ensure_ascii=False),
+                json.dumps(config_snapshot or {}, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        await self._conn.commit()
+        row = await self.get_interview_report(str(interview_id))
+        if row is None:  # pragma: no cover
+            raise RuntimeError(f"面试报告 {interview_id} 写入后读取失败")
+        return row
+
+    async def update_interview_report_hr(
+        self,
+        interview_id: str,
+        decision: str,
+        reason: str | None,
+        *,
+        operator: str = "hr",
+        decided_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """更新终评报告的 HR 终局字段（淘汰必须非空理由由表级 CHECK 兜底）。"""
+        if decision not in ("通过", "待定", "淘汰"):
+            raise ValueError(f"非法 HR 决策: {decision!r}")
+        clean_reason = (str(reason).strip() if reason is not None else "") or None
+        if decision == "淘汰" and clean_reason is None:
+            raise ValueError("淘汰必须填写非空理由")
+        now = str(decided_at or utc_now_iso())
+        await self._conn.execute(
+            """
+            UPDATE interview_reports
+            SET hr_decision=?, hr_reason=?, hr_operator=?, hr_decided_at=?, updated_at=?
+            WHERE interview_id=?
+            """,
+            (decision, clean_reason, str(operator or "hr"), now, now, str(interview_id)),
+        )
+        await self._conn.commit()
+        return await self.get_interview_report(str(interview_id))
+
+    async def get_interview_report(self, interview_id: str) -> dict[str, Any] | None:
+        """读取终评报告行（解析 final_report_json/persona_snapshot_json/config_snapshot_json）。"""
+        cur = await self._conn.execute(
+            "SELECT * FROM interview_reports WHERE interview_id=?", (str(interview_id),)
+        )
+        row = await cur.fetchone()
+        return _decode_interview_report_row(dict(row)) if row is not None else None
+
+    async def list_interview_reports(self, application_id: str | None = None) -> list[dict[str, Any]]:
+        """列出终评报告（可按 application_id 关联过滤）。"""
+        if application_id is None:
+            cur = await self._conn.execute(
+                "SELECT interview_id FROM interview_reports ORDER BY created_at DESC, interview_id DESC"
+            )
+        else:
+            cur = await self._conn.execute(
+                """
+                SELECT r.interview_id AS interview_id FROM interview_reports r
+                JOIN interviews i ON i.interview_id = r.interview_id
+                WHERE i.application_id = ?
+                ORDER BY r.created_at DESC, r.interview_id DESC
+                """,
+                (str(application_id),),
+            )
+        out: list[dict[str, Any]] = []
+        for row in await cur.fetchall():
+            item = await self.get_interview_report(str(row["interview_id"]))
+            if item is not None:
+                out.append(item)
+        return out
+
+    async def record_decision_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]:
+        """幂等写入 HR 决策反馈（feedback_id 确定性派生；同一条重放不重复插入）。"""
+        feedback_id = str(feedback.get("feedback_id") or "").strip()
+        if not feedback_id:
+            raise ValueError("feedback_id 不能为空")
+        decision = str(feedback.get("decision") or "")
+        if decision not in ("通过", "待定", "驳回", "淘汰"):
+            raise ValueError(f"非法 feedback decision: {decision!r}")
+        now = str(feedback.get("created_at") or utc_now_iso())
+        await self._conn.execute(
+            """
+            INSERT INTO decision_feedback (
+                feedback_id, decision_id, application_id, run_version, decision,
+                reason_code, reason_text, operator, prompt_version, config_snapshot_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(feedback_id) DO UPDATE SET
+                decision = excluded.decision,
+                reason_code = excluded.reason_code,
+                reason_text = excluded.reason_text,
+                operator = excluded.operator,
+                prompt_version = excluded.prompt_version,
+                config_snapshot_hash = excluded.config_snapshot_hash
+            """,
+            (
+                feedback_id,
+                str(feedback.get("decision_id") or ""),
+                str(feedback.get("application_id") or ""),
+                int(feedback.get("run_version") or 1),
+                decision,
+                str(feedback.get("reason_code") or ""),
+                str(feedback.get("reason_text") or ""),
+                str(feedback.get("operator") or "hr"),
+                str(feedback.get("prompt_version") or ""),
+                str(feedback.get("config_snapshot_hash") or ""),
+                now,
+            ),
+        )
+        await self._conn.commit()
+        cur = await self._conn.execute("SELECT * FROM decision_feedback WHERE feedback_id=?", (feedback_id,))
+        row = await cur.fetchone()
+        return dict(row) if row is not None else {}
+
+    async def list_decision_feedback(
+        self, *, decision_id: str | None = None, application_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """查询 HR 决策反馈（可按 decision_id / application_id 过滤，按创建时间升序）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if decision_id is not None:
+            clauses.append("decision_id=?")
+            params.append(str(decision_id))
+        if application_id is not None:
+            clauses.append("application_id=?")
+            params.append(str(application_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cur = await self._conn.execute(
+            f"SELECT * FROM decision_feedback{where} ORDER BY created_at ASC, feedback_id ASC",  # noqa: S608
+            params,
+        )
+        return [dict(r) for r in await cur.fetchall()]
 
     async def record_step_run(self, record: dict[str, Any]) -> None:
         """幂等写入节点级审计行（同一 step_run_id 重放/resume 时覆盖为最新一次执行结果）。"""

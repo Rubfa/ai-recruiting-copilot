@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,7 +24,7 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -37,6 +38,10 @@ from app.core.redaction import redact_text
 from app.core.settings import Settings, load_settings
 from app.domain.enums import DegreeLevel, DocumentKind, HRDecision, RerunFrom
 from app.domain.models import JobSpec
+from app.engine.interview_service import (
+    InterviewService,
+    InterviewServiceError,
+)
 from app.engine.service import EngineResult, ScreeningEngine, ThreadReadOnlyError
 from app.services.ingest import IngestError, parse_file
 
@@ -69,12 +74,14 @@ class ApiError(Exception):
         message: str,
         *,
         details: dict[str, Any] | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = int(status_code)
         self.code = code
         self.message = message
         self.details = details
+        self.retryable = bool(retryable)
 
 
 def _trace_id(request: Request) -> str:
@@ -86,9 +93,24 @@ def _trace_id(request: Request) -> str:
     return str(value)
 
 
-def _ok(request: Request, data: Any, *, status_code: int = 200) -> JSONResponse:
+def _ok(
+    request: Request,
+    data: Any,
+    *,
+    status_code: int = 200,
+    evidence_refs: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> JSONResponse:
+    """成功信封：M1 字段 + M2 统一 envelope（error/evidence_refs/meta），兼容既有调用。"""
     trace = _trace_id(request)
-    body = {"ok": True, "data": data, "trace_id": trace}
+    body = {
+        "ok": True,
+        "data": data,
+        "error": None,
+        "evidence_refs": list(evidence_refs or []),
+        "meta": dict(meta or {}),
+        "trace_id": trace,
+    }
     return JSONResponse(
         status_code=status_code,
         content=jsonable_encoder(body),
@@ -103,12 +125,26 @@ def _error_response(
     code: str,
     message: str,
     details: dict[str, Any] | None = None,
+    retryable: bool = False,
+    evidence_refs: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> JSONResponse:
     trace = _trace_id(request)
-    err: dict[str, Any] = {"code": code, "message": redact_text(message, max_len=500)}
+    err: dict[str, Any] = {
+        "code": code,
+        "message": redact_text(message, max_len=500),
+        "retryable": bool(retryable),
+    }
     if details:
         err["details"] = details
-    body = {"ok": False, "error": err, "trace_id": trace}
+    body = {
+        "ok": False,
+        "data": None,
+        "error": err,
+        "evidence_refs": list(evidence_refs or []),
+        "meta": dict(meta or {}),
+        "trace_id": trace,
+    }
     return JSONResponse(
         status_code=status_code,
         content=jsonable_encoder(body),
@@ -161,6 +197,33 @@ class DecisionIn(BaseModel):
     rerun_from: str | None = None
     operator: str = "hr"
     decision_id: str | None = None
+
+
+class InterviewCreateIn(BaseModel):
+    """创建面试入参（场景二）：必须绑定已锁版题单与白名单人设。"""
+
+    application_id: str = Field(min_length=1)
+    persona_id: str = Field(min_length=1)
+    question_set_id: str | None = None
+    run_version: int = 1
+    interview_id: str | None = None
+    total_turns_max: int | None = None
+
+
+class InterviewAnswerIn(BaseModel):
+    """提交面试回答入参；early_end=True 表示候选人主动提前结束。"""
+
+    answer: str = ""
+    turn_no: int | None = None
+    early_end: bool = False
+
+
+class InterviewHrDecisionIn(BaseModel):
+    """HR 终局决策入参（通过/待定/淘汰；淘汰必须填写非空理由）。"""
+
+    decision: str
+    reason: str = ""
+    operator: str = "hr"
 
 
 # --------------------------------------------------------------------------- #
@@ -394,6 +457,13 @@ def create_app(
             checkpoint_db_path=checkpoint_db_path,
         )
         await engine.open()
+        interview_service = InterviewService(
+            resolved_settings,
+            provider=provider,
+            business_db_path=business_db_path,
+            checkpoint_db_path=checkpoint_db_path,
+        )
+        await interview_service.open()
         object_store, object_info = build_object_store(
             resolved_settings.local_object_dir,
             minio_endpoint=resolved_settings.minio_endpoint,
@@ -403,11 +473,13 @@ def create_app(
             minio_secure=resolved_settings.minio_secure,
         )
         application.state.engine = engine
+        application.state.interview_service = interview_service
         application.state.object_store = object_store
         application.state.object_store_info = object_info
         try:
             yield
         finally:
+            await interview_service.close()
             await engine.close()
 
     application = FastAPI(title="AI Recruiting Copilot API", version="0.1.0", lifespan=lifespan)
@@ -433,6 +505,16 @@ def create_app(
             code=exc.code,
             message=exc.message,
             details=exc.details,
+        )
+
+    @application.exception_handler(InterviewServiceError)
+    async def _handle_interview_error(request: Request, exc: InterviewServiceError) -> JSONResponse:
+        return _error_response(
+            request,
+            status_code=int(getattr(exc, "http_status", 400) or 400),
+            code=str(getattr(exc, "code", "INTERVIEW_ERROR")),
+            message=str(exc),
+            retryable=bool(getattr(exc, "retryable", False)),
         )
 
     @application.exception_handler(RequestValidationError)
@@ -485,6 +567,14 @@ def create_app(
 
     def _engine(request: Request) -> ScreeningEngine:
         return request.app.state.engine
+
+    def _interview_service(request: Request) -> InterviewService:
+        service: InterviewService | None = getattr(
+            request.app.state, "interview_service", None
+        )
+        if service is None:  # pragma: no cover - lifespan 未执行
+            raise ApiError(503, "INTERVIEW_SERVICE_NOT_READY", "面试服务尚未初始化完成")
+        return service
 
     async def _get_job_or_404(store: BusinessStore, job_id: str) -> dict[str, Any]:
         job = await store.get_job(job_id)
@@ -960,6 +1050,341 @@ def create_app(
                 "content_type": content_type,
                 "content": content,
             },
+        )
+
+    # ------------------------------------------------------------------ #
+    # 场景二：面试（人设 E 方案 / 4 Skill / 12 节点图 / SSE）
+    # ------------------------------------------------------------------ #
+    def _sse_event(event: str, data: dict[str, Any], event_id: str | None = None) -> str:
+        lines: list[str] = []
+        if event_id is not None:
+            lines.append(f"id: {event_id}")
+        lines.append(f"event: {event}")
+        lines.append(f"data: {json.dumps(data, ensure_ascii=False)}")
+        return "\n".join(lines) + "\n\n"
+
+    def _raise_api_from_interview(exc: Exception) -> None:
+        """把 InterviewService 结构化错误映射为 HTTP 错误信封（不泄露内部细节）。"""
+        if isinstance(exc, InterviewServiceError):
+            raise ApiError(
+                int(getattr(exc, "http_status", 400) or 400),
+                str(getattr(exc, "code", "INTERVIEW_ERROR")),
+                redact_text(str(exc), max_len=500),
+                retryable=bool(getattr(exc, "retryable", False)),
+            ) from exc
+        raise exc
+
+    @application.post("/api/interviews")
+    async def create_interview(request: Request, payload: InterviewCreateIn) -> JSONResponse:
+        service = _interview_service(request)
+        interview_id = (payload.interview_id or "").strip() or f"iv-{uuid.uuid4().hex[:10]}"
+        try:
+            result = await service.start(
+                interview_id,
+                payload.application_id,
+                payload.persona_id,
+                payload.question_set_id,
+                run_version=payload.run_version,
+                total_turns_max=payload.total_turns_max,
+                trace_id=_trace_id(request),
+            )
+        except Exception as exc:  # noqa: BLE001 - 统一转为 HTTP 错误信封
+            _raise_api_from_interview(exc)
+        row = await service.store.get_interview(interview_id) if service.store else None
+        return _ok(request, service.result_view(result, row), status_code=201)
+
+    @application.get("/api/interviews")
+    async def list_interviews_route(
+        request: Request, application_id: str | None = None
+    ) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            views = await service.list_interviews(application_id)
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        return _ok(request, {"interviews": views, "count": len(views)})
+
+    @application.get("/api/interviews/{interview_id}")
+    async def get_interview_route(request: Request, interview_id: str) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            view = await service.get_interview(interview_id)
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        return _ok(request, view)
+
+    @application.get("/api/interviews/{interview_id}/messages")
+    async def list_interview_messages_route(
+        request: Request, interview_id: str, after_turn_no: int | None = None
+    ) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            messages = await service.list_messages(interview_id, after_turn_no=after_turn_no)
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        return _ok(request, {"interview_id": interview_id, "messages": messages})
+
+    @application.post("/api/interviews/{interview_id}/answers")
+    async def submit_interview_answer(
+        request: Request, interview_id: str, payload: InterviewAnswerIn
+    ) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            result = await service.submit_answer(
+                interview_id,
+                payload.answer,
+                turn_no=payload.turn_no,
+                trace_id=_trace_id(request),
+                early_end=payload.early_end,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        row = await service.store.get_interview(interview_id) if service.store else None
+        return _ok(request, service.result_view(result, row))
+
+    @application.post("/api/interviews/{interview_id}/end")
+    async def end_interview_early(request: Request, interview_id: str) -> JSONResponse:
+        """候选人主动提前结束面试：仍生成终评报告并标未充分考察项。"""
+        service = _interview_service(request)
+        try:
+            result = await service.submit_answer(
+                interview_id,
+                "候选人主动提前结束面试",
+                trace_id=_trace_id(request),
+                early_end=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        row = await service.store.get_interview(interview_id) if service.store else None
+        return _ok(request, service.result_view(result, row))
+
+    @application.post("/api/interviews/{interview_id}/hr-decision")
+    async def submit_interview_hr_decision(
+        request: Request, interview_id: str, payload: InterviewHrDecisionIn
+    ) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            result = await service.submit_hr_decision(
+                interview_id,
+                payload.decision,
+                payload.reason,
+                operator=payload.operator,
+                trace_id=_trace_id(request),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        row = await service.store.get_interview(interview_id) if service.store else None
+        return _ok(request, service.result_view(result, row))
+
+    @application.get("/api/interviews/{interview_id}/report")
+    async def get_interview_report_route(request: Request, interview_id: str) -> JSONResponse:
+        service = _interview_service(request)
+        try:
+            row = await service.get_report(interview_id)
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+        return _ok(
+            request,
+            {
+                "interview_id": interview_id,
+                "report": row.get("final_report") or {},
+                "recommendation": row.get("recommendation"),
+                "average_score": row.get("average_score"),
+                "persona_snapshot": row.get("persona_snapshot") or {},
+                "config_snapshot": row.get("config_snapshot") or {},
+                "hr_decision": row.get("hr_decision"),
+                "hr_reason": row.get("hr_reason"),
+                "hr_operator": row.get("hr_operator"),
+                "hr_decided_at": row.get("hr_decided_at"),
+            },
+        )
+
+    @application.get("/api/interviews/{interview_id}/events")
+    async def stream_interview_events(
+        request: Request,
+        interview_id: str,
+        after_turn_no: int = 0,
+        after_seq: int = 0,
+    ) -> StreamingResponse:
+        """SSE：按 turn_no 顺序回放已持久化的面试轮次（compose_reply 分块 + 完成事件）。
+
+        断线重连：`Last-Event-ID`（格式 ``<turn>`` 或 ``<turn>.<seq>``）或查询参数
+        ``after_turn_no`` / ``after_seq`` 决定从哪条事件之后继续，不丢不重。
+        """
+        service = _interview_service(request)
+        try:
+            view = await service.get_interview(interview_id)
+            messages = await service.list_messages(interview_id)
+        except Exception as exc:  # noqa: BLE001
+            _raise_api_from_interview(exc)
+
+        skip_turn = max(0, int(after_turn_no or 0))
+        skip_seq = max(0, int(after_seq or 0))
+        resume_turn: int | None = None
+        resume_complete = False
+        last_id = request.headers.get("Last-Event-ID", "").strip()
+        if last_id and last_id != "snapshot":
+            base, _, sub = last_id.partition(".")
+            try:
+                last_turn = int(base)
+            except ValueError:
+                last_turn = 0
+            if last_turn > 0:
+                if sub == "complete" or sub == "":
+                    skip_turn, skip_seq = last_turn, 0
+                else:
+                    resume_turn = last_turn
+                    try:
+                        skip_seq = int(sub)
+                    except ValueError:
+                        skip_seq = 0
+                    skip_turn = last_turn - 1
+        skip_turn = max(skip_turn, 0)
+
+        turns: dict[int, dict[str, Any]] = {}
+        for msg in messages:
+            t = int(msg.get("turn_no") or 0)
+            if t < 1:
+                continue
+            slot = turns.setdefault(
+                t,
+                {
+                    "turn_no": t,
+                    "reply": "",
+                    "plan": {},
+                    "plan_source": "",
+                    "analysis": {},
+                    "question": "",
+                    "question_id": "",
+                    "action": "",
+                    "evaluation": None,
+                },
+            )
+            role = str(msg.get("role") or "")
+            if role == "interviewer":
+                slot["reply"] = str(msg.get("content") or "")
+                plan = msg.get("plan") if isinstance(msg.get("plan"), dict) else {}
+                slot["plan"] = plan.get("plan") if isinstance(plan.get("plan"), dict) else {}
+                slot["plan_source"] = str(plan.get("plan_source") or "")
+                slot["question"] = str(plan.get("question") or "")
+                slot["question_id"] = str(plan.get("question_id") or "")
+            elif role == "candidate":
+                analysis = msg.get("analysis") if isinstance(msg.get("analysis"), dict) else {}
+                slot["analysis"] = analysis
+                slot["action"] = str(analysis.get("plan_action") or "")
+                slot["evaluation"] = (
+                    analysis.get("evaluation")
+                    if isinstance(analysis.get("evaluation"), dict)
+                    else None
+                )
+                slot["question_id"] = slot["question_id"] or str(analysis.get("question_id") or "")
+
+        terminal = str(view.get("status") or "")
+        payload_snapshot = {
+            "interview_id": interview_id,
+            "status": terminal,
+            "turn_no": int(view.get("turn_no") or 0),
+            "total_turns_max": int(view.get("total_turns_max") or 0),
+            "next_turn_no": view.get("next_turn_no"),
+            "question": view.get("current_question"),
+            "persona_snapshot": view.get("persona_snapshot") or {},
+        }
+
+        async def _gen() -> AsyncIterator[str]:
+            yield _sse_event("snapshot", payload_snapshot, "snapshot")
+            await asyncio.sleep(0)
+            chunk_size = 24
+            for t in sorted(turns):
+                if t <= skip_turn:
+                    continue
+                slot = turns[t]
+                if resume_complete and resume_turn == t:
+                    continue
+                yield _sse_event(
+                    "turn_start",
+                    {
+                        "turn_no": t,
+                        "question_id": slot.get("question_id") or "",
+                        "question": slot.get("question") or "",
+                        "action": slot.get("action") or "",
+                        "plan_source": slot.get("plan_source") or "",
+                    },
+                    f"{t}.start",
+                )
+                await asyncio.sleep(0)
+                reply = str(slot.get("reply") or "")
+                chunks = [reply[i : i + chunk_size] for i in range(0, len(reply), chunk_size)] or [""]
+                for seq, chunk in enumerate(chunks, start=1):
+                    if resume_turn == t and seq <= skip_seq:
+                        continue
+                    yield _sse_event(
+                        "reply_chunk",
+                        {
+                            "turn_no": t,
+                            "seq": seq,
+                            "chunk": chunk,
+                            "final": seq == len(chunks),
+                        },
+                        f"{t}.{seq}",
+                    )
+                    await asyncio.sleep(0)
+                yield _sse_event(
+                    "turn_complete",
+                    {
+                        "turn_no": t,
+                        "question_id": slot.get("question_id") or "",
+                        "action": slot.get("action") or "",
+                        "plan_source": slot.get("plan_source") or "",
+                        "evaluation": slot.get("evaluation"),
+                    },
+                    f"{t}.complete",
+                )
+                await asyncio.sleep(0)
+            if terminal == "completed":
+                yield _sse_event(
+                    "completed",
+                    {
+                        "interview_id": interview_id,
+                        "turn_no": int(view.get("turn_no") or 0),
+                        "recommendation": (view.get("report_meta") or {}).get("recommendation"),
+                        "hr_decision": view.get("hr_decision"),
+                    },
+                    "status",
+                )
+            elif terminal == "awaiting_hr":
+                yield _sse_event(
+                    "awaiting_hr",
+                    {
+                        "interview_id": interview_id,
+                        "turn_no": int(view.get("turn_no") or 0),
+                        "pending_rounds": int(view.get("pending_rounds") or 0),
+                        "options": ((view.get("interrupt") or {}).get("options") or []),
+                    },
+                    "status",
+                )
+            else:
+                yield _sse_event(
+                    "awaiting_answer",
+                    {
+                        "interview_id": interview_id,
+                        "turn_no": int(view.get("turn_no") or 0),
+                        "next_turn_no": view.get("next_turn_no"),
+                        "question_id": view.get("current_question_id") or "",
+                        "question": view.get("current_question"),
+                        "error": view.get("error"),
+                    },
+                    "status",
+                )
+            yield _sse_event(
+                "done",
+                {"interview_id": interview_id, "turn_no": int(view.get("turn_no") or 0)},
+                "done",
+            )
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     return application

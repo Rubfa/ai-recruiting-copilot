@@ -56,7 +56,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["app/core", "app/domain", "app/services", "app/engine", "app/api", "app/providers"]
+source = ["app/core", "app/domain", "app/services", "app/engine", "app/api", "app/providers", "app/skills"]
 omit = ["**/__init__.py"]
 
 [tool.coverage.report]

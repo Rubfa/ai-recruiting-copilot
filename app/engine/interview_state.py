@@ -29,9 +29,13 @@ class InterviewState(TypedDict, total=False):
     next_action: str
     hr_decision: dict[str, Any] | None
 
-    # ---- 输入（运行开始冻结） ----
+    # ---- 输入/冻结快照（运行开始冻结，锁角后不随配置变更） ----
     question_set: dict[str, Any] | None   # QuestionSet.model_dump(mode="json") 序列化结果
     questions: list[dict[str, Any]]       # 归一化题单（[{id, question, dimension_id, ...}]）
+    job_id: str
+    persona_snapshot: dict[str, Any] | None  # 锁角快照（含 prompt_hash 与完整人设装配文本）
+    config_snapshot: dict[str, Any]          # 运行开始冻结的配置快照（bundle_hash/versions）
+    memory_scope: str                         # 记忆作用域：默认 session_only（不跨场继承）
 
     # ---- 运行态 ----
     turn_no: int                          # 已完成的问答轮数（1 起）
@@ -44,8 +48,12 @@ class InterviewState(TypedDict, total=False):
     ending: bool
     total_turns_max: int                  # 总轮次硬上限（init_interview 从配置冻结）
 
-    # ---- analyze_answer 分析回答 ----
+    # ---- analyze_answer 分析回答 / 会话记忆（按 interview_id 隔离，仅本会话状态） ----
     analysis: dict[str, Any] | None
+    memory_facts: list[dict[str, Any]]     # 结构化事实：[{fact, turn_no, quote}]
+    rolling_summary: str                   # 有界滚动摘要（最近 N 条事实）
+    recent_history: list[dict[str, Any]]   # 最近窗口（脱敏视图）：[{turn_no, question_id, action, answer}]
+    early_end: bool                        # 候选人主动提前结束标记
 
     # ---- plan_turn / validate_turn_plan / fallback_plan 回合规划、校验与兜底 ----
     turn_plan: dict[str, Any] | None       # plan_turn 原始提案
@@ -66,7 +74,11 @@ class InterviewState(TypedDict, total=False):
     turns: list[dict[str, Any]]           # 回合列表：[{turn_no, question_id, action, answer, reply}]
 
     # ---- evaluate_answer / aggregate_dimensions 逐题评分与维度聚合 ----
-    question_scores: list[dict[str, Any]]  # 题目得分列表：[{question_id, score, answer}]
+    question_scores: list[dict[str, Any]]  # 逐题评分（含 quote/anchor/维度分，供报告与聚合）
+    turn_evaluations: list[dict[str, Any]]  # 每轮评估明细（quote 原文回验后结果）
+    evidence_refs: list[str]               # 报告证据引用（与逐题评分一致）
+    evaluate_meta: dict[str, Any]          # 最近一次 evaluate Skill 的 prompt 元数据
+    compose_meta: dict[str, Any]           # 最近一次 compose Skill 的 prompt 元数据
     dimensions: dict[str, float | None]
     unexamined_items: list[str]
     scores: list[dict[str, Any]]           # 兼容别名：同 question_scores
