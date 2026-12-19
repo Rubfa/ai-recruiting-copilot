@@ -304,6 +304,48 @@ class ScreeningEngine:
             return self._to_result(new_tid, result2)
         return res
 
+    async def record_awaiting_hr_run(self, result: EngineResult) -> bool:
+        """把 hr_gate 挂起结果投影到 screening_runs（API 读模型层）。
+
+        - 图的 hr_gate 节点在 interrupt 之前保持零业务库写入（M0 契约不变）；
+        - API 在 ``start`` / ``resume`` 返回挂起结果后调用本方法，将当前版本
+          幂等落为 ``awaiting_hr``，供匹配报告列表/候选人列表在 HR 决策前即可见；
+        - 仅处理 ``interrupted=True`` 且 gate=``hr_gate`` 的结果，其它状态不触碰；
+        - 同一 ``(application_id, run_version)`` 仅占一行，重复调用只刷新状态与摘要。
+        """
+        self._require()
+        assert self.store is not None
+        if not result.interrupted:
+            return False
+        payload = result.interrupt_payload or {}
+        if payload.get("gate") != "hr_gate":
+            return False
+        state = result.state or {}
+        app_id = str(state.get("application_id") or payload.get("application_id") or "").strip()
+        if not app_id:
+            return False
+        run_version = int(state.get("run_version") or payload.get("run_version") or 1)
+        job_obj = state.get("job") or {}
+        report = state.get("match_report") or {}
+        total = payload.get("total", report.get("total"))
+        suggestion = payload.get("decision_suggestion", report.get("decision_suggestion"))
+        rerun_raw = payload.get("rerun_count")
+        if rerun_raw is None:
+            rerun_raw = state.get("rerun_count")
+        await self.store.upsert_run(
+            app_id,
+            run_version,
+            status=RunStatus.AWAITING_HR.value,
+            job_id=str(payload.get("job_id") or job_obj.get("job_id") or ""),
+            resume_doc_id=str(payload.get("resume_doc_id") or state.get("resume_doc_id") or ""),
+            parent_run_id=str(payload.get("parent_run_id") or state.get("parent_run_id") or ""),
+            active_run_version=run_version,
+            rerun_count=int(rerun_raw or 0),
+            total=total,
+            decision_suggestion=str(suggestion) if suggestion is not None else None,
+        )
+        return True
+
     async def _await_existing_run(
         self, thread_id: str, *, timeout_s: float = 5.0
     ) -> EngineResult | None:

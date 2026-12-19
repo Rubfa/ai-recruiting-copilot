@@ -176,7 +176,7 @@ flowchart LR
     E -->|should_end=true：题单问完 / 追问到上限 / 轮次用尽| G["⑩ aggregate_dimensions（代码）<br/>维度分 = 逐题分按锚点聚合；不交 LLM 求和"]
     E -->|should_end=false：继续下一轮| W
     G --> F["⑪ final_report（LLM 总结 + 代码校验）<br/>优势 / 风险 / 建议 + 证据引用 + gap 验证 + persona 快照"]
-    F --> H["⑫ hr_decide（interrupt，人工）<br/>通过 / 待定 / 淘汰 + 非空理由<br/>写 hr_decisions + decision_feedback"]
+    F --> H["⑫ hr_decide（interrupt，人工）<br/>通过 / 待定 / 驳回 / 淘汰 + 非空理由<br/>写 hr_decisions；通过/驳回/淘汰写 decision_feedback（待定不写）"]
     H --> E0["END<br/>报告已交付 · HR 决策已落库"]
 ```
 
@@ -348,7 +348,7 @@ total           = min(100, base_100 + education_bonus)
 - **蓝军复核**：LLM 初评后由蓝军角色反向挑战「哪些题证据最弱、哪些分可能虚高」；初评与蓝军复核均分差 > 1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥ 2 触发复评（≤1 次），复评后仍分歧 → 转 HR 确认门，不让模型互相说服。阈值在 `config/rubrics/match_11d.yaml` 可配，待黄金集校准。
 - **定向补题**：题单校验发现 must-have / 高危 gap 未覆盖时，只针对缺口补题，最多 2 轮；仍不通过 → 标 `unqualified`，不发布。
 - **矛盾检测与跨轮记忆**：面试中记录 `claims_to_verify` 与前后矛盾，后续追问引用原话，报告里每条风险都能追到轮次与原文。
-- **HR 决策飞轮**：HR 的通过 / 待定 / 驳回 / 淘汰与理由（驳回仅场景一）进入 `decision_feedback`；后续相似岗位的判定可参考历史决策的**校准示例**（不改 rubric、不改权重）；看板展示 HR–AI 一致率、题质量分（采用率 / 区分度 / 使用次数）、Prompt 版本对比。
+- **HR 决策飞轮**：HR 的通过 / 驳回 / 淘汰与理由（驳回仅场景一）写入 `decision_feedback`（待定仅记入 `hr_decisions` 并保持挂起，不写反馈；通过 / 驳回 / 淘汰的反馈按决策幂等键幂等写入并透传 `operator`）；后续相似岗位的判定可参考历史决策的**校准示例**（不改 rubric、不改权重）；看板展示 HR–AI 一致率、题质量分（采用率 / 区分度 / 使用次数）、Prompt 版本对比。
 - **评测驱动**：固定金标集（3 JD × 10–15 份简历 + 注入样本，另留 2–3 份 held-out 样本，调 Prompt 时不得查看、仅最终回归用）；`make eval` 产出一致率、证据命中率、覆盖 100%、循环上限测试通过率等指标。硬门槛（v0.1）：schema 100%、证据/降级 100%、must-have 覆盖 100%、循环上限与 validator 测试全过、注入样本拦截、未知角色 100% 拒绝、判断类 Prompt 0 个人设字段。Mock/模板结果不得包装成模型效果，`EVAL_REPORT.md` 必须标注模式。
 - **诚实边界**：飞轮是「检索 + 提示词校准 + 评测回归」，**不是训练/微调模型**，也不会自动固化 HR 偏好去替候选人打分。
 
@@ -399,6 +399,7 @@ total           = min(100, base_100 + education_bonus)
 - FastAPI 同源托管 `web/dist`（`/`、`/assets/*`、SPA 深链回退 `index.html`；`/api/*` 保持 JSON 404 信封不被 SPA 吞掉）；`web/dist` 缺失时 `GET /` 等非 API 路径返回 `503 text/html; charset=utf-8` 中文构建引导页（含 `cd web && npm ci && npm run build`，不含堆栈/绝对路径），`/assets/*` 返回 404，`/api/health` 仍 200。
 - 新增只读接口：`GET /api/personas` 返回 3 个白名单角色摘要与真实 64 位十六进制 `prompt_hash`（不含 persona/core 原文）；`GET /api/screenings` additive 增补 `filename` / `job_title` / `job_id`（保留既有字段与筛选兼容，支持 `application_id` / `job_id` / `filename` / `job_title` / `limit`）。
 - 数据隔离：`python scripts/seed_demo.py --data-dir <目录>` 新增可选参数，仅将业务 SQLite、Checkpoint、本地对象目录重定向到隔离目录（默认不传参行为不变）；若环境配置了 `MINIO_ENDPOINT` / `MILVUS_URI` 等外部服务，脚本仍按环境连接外部服务，需隔离时请显式清空这些变量。
+- HR 决策反馈口径（R-M3-02）：筛选与面试场景的「待定」均不写 `decision_feedback`；筛选的通过 / 驳回 / 淘汰（按当前版本）与面试的通过 / 淘汰（终局）写且仅写一行反馈，按决策幂等键幂等 upsert，并透传请求中的 `operator`；匹配报告列表在 HR 决策前即可见 `awaiting_hr` 运行行（由 API 层在读模型投影落库，图的 `hr_gate` interrupt 前仍保持零业务库写入）。
 - 测试资产：`tests/test_m3_*.py`（`@pytest.mark.m3_contract`）、`web/e2e/` 三个 Playwright 规格（`scenario-one`、`scenario-two`、`zz-quality`）与 `docs/assets/m3/` 23 张真实浏览器 PNG 截图。
 
 ```bash
@@ -587,7 +588,7 @@ AI_ meeting/
 
 **M0-A 已签收（Lead 2026-12-19；35/35 条 P0 通过，evaluator 窄复核见 `docs/reviews/m0-review-002-recheck.md`）——本地测试：`pytest -o addopts="" -q` 322 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII；`coverage --branch --source=app/core,app/domain,app/services,app/engine` 行 88.37%（2924/3309） / 分支 73.93%（726/982））；M1–M5 与真实环境验收项仍为「未验收」。**
 
-**M3 前端工作台代码候选（待独立验收；以下均为开发自测，不构成验收证据）——全量 `pytest -o addopts="" -q` 479 passed；`m3_contract` 8 passed（`tests/test_m3_api_contract.py` 4 + `tests/test_m3_interview_progress.py` 2 + `tests/test_m3_seed_demo.py` 2）；`m0_contract` 322 / `m1_contract` 86 / `m2_contract` 63 / `unit` 391 / `integration` 83 / `e2e` 18 / `tests/test_redis_cache.py` 9 passed；`validate_golden.py --strict` PASSED；`check_docs_consistency.py` PASS；`cd web && npm run typecheck && npm run build` EXIT 0（仅 chunk>500 kB 既有警告）；`cd web && npm run e2e`（真实 Chromium，@playwright/test 1.63.0，隔离运行目录）9 passed（1.3m），截图 23 张入 `docs/assets/m3/`；`coverage --branch` 七目录聚合：行 **87.16%**（7891/9053） / 分支 **73.22%**（2204/3010）。M3 独立验收与 evaluator 38 条 P0 尚未执行，不能据此宣称 M3 已签收。** 评测维度与证据对照：
+**M3 前端工作台代码候选-2（定向修复 R-M3-01..04；待独立复验，以下均为开发自测，不构成验收证据）——全量 `pytest -o addopts="" -q` 482 passed；`m3_contract` 11 passed（`tests/test_m3_api_contract.py` 4 + `tests/test_m3_interview_progress.py` 2 + `tests/test_m3_seed_demo.py` 2 + `tests/test_m3_screening_visibility.py` 3）；`m0_contract` 322 / `m1_contract` 86 / `m2_contract` 63 / `unit` 391 / `integration` 86 / `e2e` 18 / `tests/test_redis_cache.py` 9 passed；`validate_golden.py --strict` PASSED；`check_docs_consistency.py` PASS；`cd web && npm run typecheck && npm run build` EXIT 0（仅 chunk>500 kB 既有警告）；`cd web && npm run e2e`（真实 Chromium，@playwright/test 1.63.0，隔离运行目录）9 passed（1.4m），截图 23 张入 `docs/assets/m3/`；`coverage --branch` 七目录聚合：行 **87.18%**（7920/9085） / 分支 **73.23%**（2210/3018）。候选-2 修复：筛选在 HR 决策前投影 `awaiting_hr` 行（API 层落库，图 interrupt 前仍零写入）、待定不写 `decision_feedback` 由通过/驳回/淘汰写（幂等且透传 operator）、409 提交失败错误持续可见+toast、无注入报告明确中文文案；独立复评 4 项 P0 的复验尚未执行，不能据此宣称 M3 已签收。** 评测维度与证据对照：
 
 | 评估维度 | 本项目的对应机制 | 可验收证据（待产出） | 当前状态 |
 | --- | --- | --- | --- |

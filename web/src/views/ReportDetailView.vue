@@ -551,7 +551,6 @@ async function load(version?: number): Promise<void> {
       error.value = '匹配报告尚未生成，请稍后刷新或检查筛选运行状态。'
     }
     activeDecision.value = ''
-    decisionError.value = ''
     decisionReason.value = ''
   } catch (err) {
     if (err instanceof ApiClientError && err.status === 404) {
@@ -639,10 +638,16 @@ async function handleSubmitDecision(): Promise<void> {
       if (err.code === 'INVALID_DECISION') {
         decisionError.value = `请填写非空决策理由（所有 HR 决策均需理由）：${err.message}`
       } else if (err.code === 'SCREENING_NOT_ACTIONABLE') {
-        decisionError.value = '当前运行不在 HR 决策节点（可能已终局或硬门槛未通过），已刷新最新状态。'
+        const message =
+          '当前运行不在 HR 决策节点（可能已终局或硬门槛未通过），已刷新最新状态。'
+        decisionError.value = message
+        ElMessage.error(message)
         await load(currentVersion.value)
       } else if (err.code === 'RUN_READ_ONLY') {
-        decisionError.value = '该版本为只读历史版本，请切换到当前版本后再提交决策。'
+        const message =
+          '该版本为只读历史版本，请切换到当前版本后再提交决策。'
+        decisionError.value = message
+        ElMessage.error(message)
         await load(currentVersion.value)
       } else {
         decisionError.value = err.message || '提交 HR 决策失败，请稍后重试。'
@@ -1085,6 +1090,17 @@ onMounted(() => {
               本版本已提交「待定」{{ pendingRounds }} 次，流程仍处于待 HR 决策，可继续选择终局或再次待定。
             </div>
 
+            <!-- 409 等提交失败提示移到表单之外：刷新后表单可能卸载，提示仍需保持可见。 -->
+            <p
+              v-if="decisionError"
+              class="form-error decision-error-persist"
+              role="alert"
+              aria-live="assertive"
+              data-testid="decision-error"
+            >
+              {{ decisionError }}
+            </p>
+
             <template v-if="isActionable">
               <div class="decision-options" role="group" aria-label="选择 HR 决策">
                 <button
@@ -1151,10 +1167,6 @@ onMounted(() => {
                     <span class="muted">{{ decisionReason.length }}/500</span>
                   </div>
                 </div>
-
-                <p v-if="decisionError" class="form-error" role="alert" data-testid="decision-error">
-                  {{ decisionError }}
-                </p>
 
                 <el-button
                   type="primary"
@@ -1260,6 +1272,9 @@ onMounted(() => {
                 <li v-for="(hit, idx) in report.injection_hits" :key="idx" class="mono">{{ injectionSummary(hit) }}</li>
               </ul>
             </div>
+            <p v-else class="muted injection-empty" data-testid="injection-empty">
+              未检测到提示词注入信号。
+            </p>
 
             <div v-if="report.flags?.length" class="flag-block">
               <p class="field-label">降级 / 复核标记（{{ report.flags.length }}）</p>
@@ -2099,6 +2114,10 @@ onMounted(() => {
   line-height: 1.5;
 }
 
+.decision-error-persist {
+  margin-bottom: var(--space-3);
+}
+
 .submit-decision-btn {
   width: 100%;
 }
@@ -2200,6 +2219,10 @@ onMounted(() => {
   border-radius: var(--radius-md);
   background: var(--c-danger-soft);
   margin-bottom: var(--space-3);
+}
+
+.injection-empty {
+  margin: 0 0 var(--space-3);
 }
 
 .injection-head {

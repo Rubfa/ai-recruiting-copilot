@@ -887,6 +887,8 @@ def create_app(
             raise ApiError(422, "SCREENING_FAILED", f"启动筛选失败: {_safe_message(exc)}")
         except ValueError as exc:
             raise ApiError(422, "SCREENING_FAILED", f"启动筛选入参非法: {_safe_message(exc)}")
+        # M3 读模型投影：hr_gate 挂起后即可在筛选/候选人列表看到 awaiting_hr 行（图内 interrupt 前仍零写入）。
+        await engine.record_awaiting_hr_run(result)
         return _ok(request, _screening_view(result), status_code=201)
 
     @application.get("/api/screenings")
@@ -1130,6 +1132,8 @@ def create_app(
         except RuntimeError as exc:
             # 仅当线程存在但当前不在可恢复 interrupt 点（非只读终态）时使用 SCREENING_NOT_ACTIONABLE。
             raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
+        # 待定保持挂起 / 驳回后新版本再次挂起：投影当前返回版本为 awaiting_hr。
+        await engine.record_awaiting_hr_run(result)
         return _ok(request, _screening_view(result))
 
     @application.get("/api/decisions")

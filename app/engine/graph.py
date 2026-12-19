@@ -192,7 +192,7 @@ def _default_decision_id(
     return f"hr:{app}:v{ver}:r{rerun}:{digest}"
 
 
-def _parse_hr_decision(raw: Any) -> tuple[HRDecision, str, RerunFrom | None, str | None]:
+def _parse_hr_decision(raw: Any) -> tuple[HRDecision, str, RerunFrom | None, str | None, str]:
     if not isinstance(raw, dict):
         raise ValueError("HR 决策必须为对象 {decision, reason, rerun_from?}")
     try:
@@ -216,7 +216,46 @@ def _parse_hr_decision(raw: Any) -> tuple[HRDecision, str, RerunFrom | None, str
         raise ValueError("仅「驳回」可指定 rerun_from")
     explicit_id = raw.get("decision_id")
     decision_id = str(explicit_id).strip() if explicit_id else None
-    return decision, reason, rerun_from, decision_id
+    # 操作人透传到 hr_decisions 与 decision_feedback（缺省保持 "hr"）。
+    operator = str(raw.get("operator") or "hr").strip() or "hr"
+    return decision, reason, rerun_from, decision_id, operator
+
+
+async def _record_screening_feedback(
+    store: BusinessStore,
+    state: dict[str, Any],
+    record: HRDecisionRecord,
+    *,
+    reason_code: str,
+) -> None:
+    """写筛选场景 HR 决策反馈（decision_feedback，幂等）。
+
+    - 待定不写；通过 / 驳回 / 淘汰各写 1 行，decision_id 与 hr_decisions 一致；
+    - feedback_id 由 申请/版本/决策幂等键 确定性派生，重放同一决策不新增行。
+    """
+    snap = state.get("config_snapshot") or {}
+    config_hash = str(snap.get("bundle_hash") or snap.get("config_snapshot_hash") or "")
+    feedback_id = (
+        "sfb:"
+        + hashlib.sha256(
+            f"{record.application_id}:{record.run_version}:{record.decision_id}".encode("utf-8")
+        ).hexdigest()[:24]
+    )
+    await store.record_decision_feedback(
+        {
+            "feedback_id": feedback_id,
+            "decision_id": record.decision_id,
+            "application_id": record.application_id,
+            "run_version": record.run_version,
+            "decision": record.decision.value,
+            "reason_code": reason_code,
+            "reason_text": record.reason,
+            "operator": record.operator,
+            "prompt_version": "",
+            "config_snapshot_hash": config_hash,
+            "created_at": record.created_at,
+        }
+    )
 
 
 def _verify_and_downgrade(
@@ -920,7 +959,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             raw = interrupt(view)
             try:
                 # 解析并校验决策：非法选项/缺 reason/非法 rerun_from 都会抛 ValueError
-                decision, reason, rerun_from, explicit_id = _parse_hr_decision(raw)
+                decision, reason, rerun_from, explicit_id, operator = _parse_hr_decision(raw)
             except ValueError as exc:
                 # 非法 resume：只回显错误并重新挂起，不写任何业务库（fail-closed）
                 err = {
@@ -942,6 +981,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 decision=decision,
                 reason=reason,
                 rerun_from=rerun_from,
+                operator=operator,
             )
             if decision == HRDecision.HOLD:
                 # 待定：持久化“挂起中”状态（决策 + 报告 + 运行记录 + outbox 通知），然后再次挂起
@@ -1035,6 +1075,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "phase": "hr_gate",
                     "next_action": "end",
                 }
+            # 驳回成功：旧版本写 1 条决策反馈（按 v1 的 decision_id，操作人透传）
+            await _record_screening_feedback(
+                store, state, record, reason_code="HR_REJECT"
+            )
             # 驳回成功：返回版本链信息，旧版本只读封存，流程结束（新版本由服务层另行启动）
             tp = {
                 "decision_id": decision_id,
@@ -1066,6 +1110,13 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             app, ver, rerun, report,
             total=report.get("total"),
             score_status=str(report.get("score_status") or ""),
+        )
+        # 通过 / 淘汰：写决策反馈（待定不写；幂等键由 decision_id 派生）
+        await _record_screening_feedback(
+            store,
+            state,
+            record,
+            reason_code="HR_PASS" if decision == HRDecision.PASS else "HR_ELIMINATE",
         )
         # 通用返回栏目：决策记录 + 是否新插入 + 报告已保存
         base: dict[str, Any] = {

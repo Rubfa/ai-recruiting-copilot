@@ -32,7 +32,8 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     page,
     request,
   }) => {
-    const tracker = trackPage(page)
+    // 负向用例：409 回归由下方显式 route 注入并逐条断言；其余正常流程仍要求零错误。
+    const tracker = trackPage(page, { allowStatuses: [409] })
 
     // ------------------------------------------------------------------
     // 1. 岗位管理：空态 → JD 解析预填 → 创建 → 编辑/归档（无引用物理删除）
@@ -99,6 +100,40 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     await expect(page.locator('[data-testid="dimension-list"] > li')).toHaveCount(11)
     await expect(page.locator('[data-testid="report-version"]')).toContainText('v1')
     await expect(page.locator('[data-testid="report-status"]')).toContainText('待')
+    // R-M3-01 / P0-M3-14/15：HR 决策前，API 读模型与候选人列表即可见 awaiting_hr 行（含 filename/job_title）。
+    const visibleBeforeHr = await apiData<{
+      total: number
+      screenings: Array<{
+        application_id: string
+        run_version: number
+        status: string
+        filename?: string
+        job_title?: string
+        job_id?: string
+      }>
+    }>(request, '/api/screenings?application_id=app-m3-e2e-01')
+    expect(visibleBeforeHr.total).toBe(1)
+    const beforeHrRow = visibleBeforeHr.screenings[0]
+    expect(beforeHrRow.status).toBe('awaiting_hr')
+    expect(beforeHrRow.filename).toBe('res-jd-ai-agent-01.md')
+    expect(beforeHrRow.job_title).toBe('AI Agent 工程师')
+    const beforeHrDb = queryDb<{ status: string; job_id: string; resume_doc_id: string }>(
+      'SELECT status, job_id, resume_doc_id FROM screening_runs WHERE application_id = ? AND run_version = ?',
+      'app-m3-e2e-01',
+      1,
+    )
+    expect(beforeHrDb).toHaveLength(1)
+    expect(beforeHrDb[0].status).toBe('awaiting_hr')
+    expect(beforeHrDb[0].job_id).toBe('job-m3-e2e-01')
+    expect(beforeHrDb[0].resume_doc_id.length).toBeGreaterThan(0)
+    await page.goto('/candidates')
+    await expect(page.locator('[data-testid="candidate-row-app-m3-e2e-01-1"]')).toBeVisible({
+      timeout: 30_000,
+    })
+    await page.goto('/reports/app-m3-e2e-01?run_version=1')
+    await expect(page.locator('[data-testid="dimension-list"] > li')).toHaveCount(11, { timeout: 30_000 })
+    // R-M3-04：无注入报告给出明确中文文案（不是空白）。
+    await expect(page.locator('[data-testid="injection-empty"]')).toContainText('未检测到提示词注入信号')
 
     // 证据抽屉：引用高亮 + 字符区间可回验
     const d01Evidence = page.locator('[data-testid="dimension-evidence-d01"]')
@@ -116,6 +151,73 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     await expect(page.locator('[data-testid="evidence-drawer"]')).toBeHidden()
 
     await shot(page, '04-match-report-detail.png', { fullPage: true })
+
+    // R-M3-03 / P0-M3-19：409 提交失败时错误文案持续可见 + 错误 toast，不产生假成功/状态漂移。
+    const decisionError = page.locator('[data-testid="decision-error"]')
+    let interceptMode: 'SCREENING_NOT_ACTIONABLE' | 'RUN_READ_ONLY' | null = 'SCREENING_NOT_ACTIONABLE'
+    const decisionRouteHandler = async (route: import('@playwright/test').Route) => {
+      if (route.request().method() !== 'POST' || !interceptMode) {
+        await route.continue()
+        return
+      }
+      const mode = interceptMode
+      const message =
+        mode === 'SCREENING_NOT_ACTIONABLE'
+          ? '当前运行不在 HR 决策节点（e2e 拦截校验）'
+          : '该版本为只读历史版本（e2e 拦截校验）'
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        headers: { 'X-Trace-ID': 'e2e-409-regression' },
+        body: JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: mode, message, retryable: false },
+          evidence_refs: [],
+          meta: {},
+          trace_id: 'e2e-409-regression',
+        }),
+      })
+    }
+    await page.route('**/api/decisions', decisionRouteHandler)
+
+    await page.locator('[data-testid="decision-option-通过"]').click()
+    await page.locator('[data-testid="decision-reason"]').fill('409 回归：终局态拦截')
+    await page.locator('[data-testid="submit-decision-btn"]').click()
+    await expect(decisionError).toContainText('当前运行不在 HR 决策节点', { timeout: 15_000 })
+    await expect(page.locator('.el-message--error').last()).toContainText('当前运行不在 HR 决策节点')
+    await page.waitForTimeout(1600)
+    await expect(decisionError).toBeVisible()
+    await expect(decisionError).toContainText('当前运行不在 HR 决策节点')
+    const decisionsCountAfter409a = queryDb<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM hr_decisions WHERE application_id = ?',
+      'app-m3-e2e-01',
+    )[0].n
+    const feedbackCountAfter409a = queryDb<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM decision_feedback WHERE application_id = ?',
+      'app-m3-e2e-01',
+    )[0].n
+    expect(decisionsCountAfter409a).toBe(0)
+    expect(feedbackCountAfter409a).toBe(0)
+
+    interceptMode = 'RUN_READ_ONLY'
+    await expect(page.locator('[data-testid="decision-option-待定"]')).toBeVisible()
+    await page.locator('[data-testid="decision-option-待定"]').click()
+    await page.locator('[data-testid="decision-reason"]').fill('409 回归：只读版本拦截')
+    await page.locator('[data-testid="submit-decision-btn"]').click()
+    await expect(decisionError).toContainText('该版本为只读历史版本', { timeout: 15_000 })
+    await expect(page.locator('.el-message--error').last()).toContainText('该版本为只读历史版本')
+    await page.waitForTimeout(1600)
+    await expect(decisionError).toBeVisible()
+    await expect(decisionError).toContainText('该版本为只读历史版本')
+    const decisionsCountAfter409b = queryDb<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM hr_decisions WHERE application_id = ?',
+      'app-m3-e2e-01',
+    )[0].n
+    expect(decisionsCountAfter409b).toBe(0)
+    interceptMode = null
+    await page.unroute('**/api/decisions', decisionRouteHandler)
+    await expect(page.locator('[data-testid="decision-option-待定"]')).toBeVisible()
 
     // HR 决策：待定（理由必填；空理由按钮禁用）
     await page.locator('[data-testid="decision-option-待定"]').click()
@@ -143,6 +245,19 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     expect(pendingRows).toHaveLength(1)
     expect(pendingRows[0].decision).toBe('待定')
     expect(pendingRows[0].reason.trim().length).toBeGreaterThan(0)
+    // R-M3-02：待定不写 decision_feedback；运行仍为 awaiting_hr 且只有一行。
+    const feedbackAfterPending = queryDb<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM decision_feedback WHERE application_id = ?',
+      'app-m3-e2e-01',
+    )[0].n
+    expect(feedbackAfterPending).toBe(0)
+    const pendingRuns = queryDb<{ status: string }>(
+      'SELECT status FROM screening_runs WHERE application_id = ? AND run_version = ?',
+      'app-m3-e2e-01',
+      1,
+    )
+    expect(pendingRuns).toHaveLength(1)
+    expect(pendingRuns[0].status).toBe('awaiting_hr')
 
     // 驳回并重跑：生成新版本 v2，原版本保留历史
     await page.locator('[data-testid="decision-option-驳回"]').click()
@@ -153,6 +268,41 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     await expect(page.locator('[data-testid="report-version"]')).toContainText('v2', { timeout: 60_000 })
     await expect(page.locator('[data-testid="decision-option-通过"]')).toBeVisible()
     await expect(page.locator('[data-testid="decision-history"]')).toContainText('驳回')
+    // R-M3-01/02：驳回后 v1 只读、v2 awaiting_hr 且均可列出；驳回在 v1 写 1 行反馈。
+    const runsAfterReject = await apiData<{
+      screenings: Array<{ run_version: number; status: string; filename?: string; job_title?: string }>
+    }>(request, '/api/screenings?application_id=app-m3-e2e-01')
+    expect(runsAfterReject.screenings.map((row) => [row.run_version, row.status])).toEqual([
+      [1, 'rejected_by_hr'],
+      [2, 'awaiting_hr'],
+    ])
+    expect(runsAfterReject.screenings[1].filename).toBe('res-jd-ai-agent-01.md')
+    expect(runsAfterReject.screenings[1].job_title).toBe('AI Agent 工程师')
+    const feedbackAfterReject = queryDb<{
+      decision: string
+      run_version: number
+      reason_text: string
+      operator: string
+      decision_id: string
+      reason_code: string
+    }>(
+      'SELECT decision, run_version, reason_text, operator, decision_id, reason_code FROM decision_feedback WHERE application_id = ? ORDER BY run_version',
+      'app-m3-e2e-01',
+    )
+    expect(feedbackAfterReject).toHaveLength(1)
+    expect(feedbackAfterReject[0].decision).toBe('驳回')
+    expect(feedbackAfterReject[0].run_version).toBe(1)
+    expect(feedbackAfterReject[0].reason_code).toBe('HR_REJECT')
+    expect(feedbackAfterReject[0].operator).toBe('hr')
+    expect(feedbackAfterReject[0].reason_text).toContain('驳回：重跑匹配草稿')
+    const rejectDecisionRows = queryDb<{ decision_id: string }>(
+      'SELECT decision_id FROM hr_decisions WHERE application_id = ? AND run_version = ? AND decision = ?',
+      'app-m3-e2e-01',
+      1,
+      '驳回',
+    )
+    expect(rejectDecisionRows).toHaveLength(1)
+    expect(feedbackAfterReject[0].decision_id).toBe(rejectDecisionRows[0].decision_id)
 
     // v2 通过：终局，只读，历史可查
     await page.locator('[data-testid="decision-option-通过"]').click()
@@ -179,6 +329,37 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     )
     expect(decisionRows.map((r) => r.decision)).toEqual(['待定', '驳回', '通过'])
     for (const row of decisionRows) expect(row.reason.trim().length).toBeGreaterThan(0)
+    // R-M3-02：待定不写；驳回（v1）+ 通过（v2）各 1 行，total 2，字段/幂等键与 hr_decisions 一致。
+    const feedbackFinal = queryDb<{
+      decision: string
+      run_version: number
+      reason_text: string
+      operator: string
+      decision_id: string
+      reason_code: string
+      feedback_id: string
+    }>(
+      'SELECT decision, run_version, reason_text, operator, decision_id, reason_code, feedback_id FROM decision_feedback WHERE application_id = ? ORDER BY run_version, created_at',
+      'app-m3-e2e-01',
+    )
+    expect(feedbackFinal).toHaveLength(2)
+    expect(feedbackFinal.map((row) => [row.run_version, row.decision, row.reason_code])).toEqual([
+      [1, '驳回', 'HR_REJECT'],
+      [2, '通过', 'HR_PASS'],
+    ])
+    for (const row of feedbackFinal) {
+      expect(row.operator).toBe('hr')
+      expect(row.reason_text.trim().length).toBeGreaterThan(0)
+      expect(row.feedback_id).toMatch(/^sfb:[0-9a-f]{24}$/)
+    }
+    const passDecisionRow = queryDb<{ decision_id: string }>(
+      'SELECT decision_id FROM hr_decisions WHERE application_id = ? AND run_version = ? AND decision = ?',
+      'app-m3-e2e-01',
+      2,
+      '通过',
+    )
+    expect(passDecisionRow).toHaveLength(1)
+    expect(feedbackFinal[1].decision_id).toBe(passDecisionRow[0].decision_id)
 
     // ------------------------------------------------------------------
     // 3. 锁版题单：覆盖矩阵、题卡 5·3·1、筛选、导出 JSON/MD
@@ -321,6 +502,31 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     expect(eliminatedRows).toHaveLength(1)
     expect(eliminatedRows[0].decision).toBe('淘汰')
     expect(eliminatedRows[0].reason.trim().length).toBeGreaterThan(0)
+    const eliminateFeedback = queryDb<{
+      decision: string
+      run_version: number
+      reason_text: string
+      operator: string
+      reason_code: string
+      decision_id: string
+    }>(
+      'SELECT decision, run_version, reason_text, operator, reason_code, decision_id FROM decision_feedback WHERE application_id = ?',
+      'app-m3-e2e-02',
+    )
+    expect(eliminateFeedback).toHaveLength(1)
+    expect(eliminateFeedback[0].decision).toBe('淘汰')
+    expect(eliminateFeedback[0].run_version).toBe(1)
+    expect(eliminateFeedback[0].reason_code).toBe('HR_ELIMINATE')
+    expect(eliminateFeedback[0].operator).toBe('hr')
+    expect(eliminateFeedback[0].reason_text).toContain('淘汰：核心技能与岗位要求差距明显')
+    const eliminateDecisionRow = queryDb<{ decision_id: string }>(
+      'SELECT decision_id FROM hr_decisions WHERE application_id = ? AND run_version = ? AND decision = ?',
+      'app-m3-e2e-02',
+      1,
+      '淘汰',
+    )
+    expect(eliminateDecisionRow).toHaveLength(1)
+    expect(eliminateFeedback[0].decision_id).toBe(eliminateDecisionRow[0].decision_id)
 
     // ------------------------------------------------------------------
     // 5. 硬门槛拦截（大专学历）：无匹配报告分数、无 HR 决策按钮
@@ -412,6 +618,12 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     await expect(page.locator('[data-testid="job-card-job-m3-e2e-01"]')).toHaveCount(0)
     await expect(page.locator('[data-testid="job-list"]')).toHaveCount(0)
 
+    // 全流程只允许 409 回归注入的两次预期错误；任何其它 4xx/5xx 都会在这里暴露。
+    expect(tracker.badResponses).toHaveLength(2)
+    for (const resp of tracker.badResponses) {
+      expect(resp.status).toBe(409)
+      expect(resp.url).toContain('/api/decisions')
+    }
     tracker.assertClean()
   })
 })
