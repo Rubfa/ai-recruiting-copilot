@@ -502,6 +502,121 @@ class InterviewService:
     # ------------------------------------------------------------------ #
     # 结果视图
     # ------------------------------------------------------------------ #
+    def _live_progress(self, state: dict[str, Any]) -> dict[str, Any]:
+        """实时面板只读投影：维度均分/覆盖、最新一轮评分与有界记忆摘要（均不含原文）。
+
+        仅作为前端展示用读模型：分数来自状态里已回验过的 question_scores/turn_evaluations，
+        不重新计算、不补造；记忆事实与滚动摘要由面试图在写入状态前完成脱敏。
+        """
+        raw = getattr(self.bundle, "rubric", {}) or {}
+        catalog: dict[str, dict[str, Any]] = {}
+        for item in (raw.get("dimensions") if isinstance(raw, dict) else None) or []:
+            if isinstance(item, dict) and item.get("id"):
+                catalog[str(item["id"])] = dict(item)
+        sums: dict[str, float] = {}
+        counts: dict[str, int] = {}
+        for rec in state.get("question_scores") or []:
+            if not isinstance(rec, dict):
+                continue
+            did = str(rec.get("dimension_id") or "")
+            score = rec.get("score")
+            if not did or isinstance(score, bool) or not isinstance(score, (int, float)):
+                continue
+            sums[did] = sums.get(did, 0.0) + float(score)
+            counts[did] = counts.get(did, 0) + 1
+        dimension_scores: dict[str, float | None] = {}
+        dimension_labels: dict[str, str] = {}
+        dimension_items: list[dict[str, Any]] = []
+        for did, item in catalog.items():
+            label = str(item.get("name") or did)
+            score = round(sums[did] / counts[did], 2) if counts.get(did) else None
+            dimension_scores[did] = score
+            dimension_labels[did] = label
+            dimension_items.append(
+                {
+                    "dimension_id": did,
+                    "name": label,
+                    "weight": item.get("weight"),
+                    "core": bool(item.get("core", False)),
+                    "score": score,
+                    "covered": score is not None,
+                }
+            )
+        for did in sums:
+            if did in catalog:
+                continue
+            score = round(sums[did] / counts[did], 2)
+            dimension_scores[did] = score
+            dimension_labels[did] = did
+            dimension_items.append(
+                {
+                    "dimension_id": did,
+                    "name": did,
+                    "weight": None,
+                    "core": False,
+                    "score": score,
+                    "covered": True,
+                }
+            )
+        covered = sum(1 for item in dimension_items if item["covered"])
+        latest_eval: dict[str, Any] | None = None
+        evaluations = state.get("turn_evaluations") or []
+        if evaluations and isinstance(evaluations[-1], dict):
+            ev = evaluations[-1]
+            latest_eval = {
+                "turn_no": int(ev.get("turn_no") or 0),
+                "question_id": str(ev.get("question_id") or ""),
+                "dimension_scores": [
+                    {
+                        "dimension_id": str(r.get("dimension_id") or ""),
+                        "dimension_name": str(r.get("dimension_name") or ""),
+                        "score": r.get("score") if isinstance(r.get("score"), (int, float)) and not isinstance(r.get("score"), bool) else None,
+                        "level": str(r.get("level") or ""),
+                    }
+                    for r in (ev.get("dimension_scores") or [])
+                    if isinstance(r, dict)
+                ],
+                "communication": {
+                    "score": (
+                        (ev.get("communication") or {}).get("score")
+                        if isinstance(ev.get("communication"), dict)
+                        and isinstance((ev.get("communication") or {}).get("score"), (int, float))
+                        and not isinstance((ev.get("communication") or {}).get("score"), bool)
+                        else None
+                    ),
+                    "level": str((ev.get("communication") or {}).get("level") or "")
+                    if isinstance(ev.get("communication"), dict)
+                    else "",
+                },
+                "unexamined_dimension_ids": [
+                    str(x) for x in (ev.get("unexamined_dimension_ids") or []) if isinstance(x, str)
+                ],
+            }
+        facts = [
+            {
+                "turn_no": int(f.get("turn_no") or 0),
+                "question_id": str(f.get("question_id") or ""),
+                "fact": str(f.get("fact") or ""),
+            }
+            for f in (state.get("memory_facts") or [])
+            if isinstance(f, dict)
+        ][-8:]
+        cfg = getattr(self.bundle, "interview", {}) or {}
+        fu_max = int(cfg.get("follow_up_per_question_max") or 2)
+        return {
+            "follow_up_count": int(state.get("follow_up_count") or 0),
+            "follow_up_total": int(state.get("follow_up_total") or 0),
+            "follow_up_per_question_max": min(2, max(0, fu_max)),
+            "memory_scope": str(state.get("memory_scope") or "session_only"),
+            "memory_summary": str(state.get("rolling_summary") or ""),
+            "memory_facts": facts,
+            "live_dimension_scores": dimension_scores,
+            "dimension_labels": dimension_labels,
+            "dimension_items": dimension_items,
+            "coverage": {"covered": covered, "total": len(dimension_items)},
+            "live_evaluation": latest_eval,
+        }
+
     def _state_view(self, state: dict[str, Any], payload: dict[str, Any] | None) -> dict[str, Any]:
         questions = state.get("questions") if isinstance(state.get("questions"), list) else []
         pending_qid = None
@@ -544,6 +659,7 @@ class InterviewService:
                 for a in (state.get("audit") or [])
                 if isinstance(a, dict)
             ],
+            "progress": self._live_progress(state),
         }
 
     def build_view(
@@ -624,6 +740,7 @@ class InterviewService:
             "action_history": state_view["action_history"],
             "last_reply": state_view["last_reply"],
             "audit": state_view["audit"],
+            "progress": state_view["progress"],
             "hr_decision": state.get("hr_decision") or (
                 {
                     "decision": report_row.get("hr_decision"),
@@ -1081,7 +1198,12 @@ class InterviewService:
             interrupted, new_payload = _extract_interrupt(result)
             state = _clean_state(result)
             if interrupted and str((new_payload or {}).get("type") or "") == "hr_decide":
-                # 待定：继续挂起，状态仍为 awaiting_hr；不写 decision_feedback
+                # 待定：继续挂起，状态仍为 awaiting_hr；不写 decision_feedback。
+                # 图节点在循环 interrupt 时尚未把本地累加的待定轮次写回 state，
+                # 这里同步补写到持久化状态，保证刷新后待定轮次不丢。
+                pending_count = int((new_payload or {}).get("pending_rounds") or before_pending + 1)
+                if isinstance(state, dict):
+                    state["hr_pending_rounds"] = pending_count
                 await self._persist_interview(iid, state, "awaiting_hr")
                 refreshed = await self.store.get_interview(iid) or row
                 return InterviewResult(
@@ -1093,7 +1215,7 @@ class InterviewService:
                     state=state,
                     report=await self.store.get_interview_report(iid),
                     turn_no=int(state.get("turn_no") or 0),
-                    pending_rounds=int((new_payload or {}).get("pending_rounds") or before_pending + 1),
+                    pending_rounds=pending_count,
                 )
 
             # 终局（通过 / 淘汰）：写报告 HR 字段、HR 消息、decision_feedback、会话状态
@@ -1201,6 +1323,11 @@ class InterviewService:
             status = "completed"
         elif str((payload or {}).get("type") or "") == "hr_decide":
             status = "awaiting_hr"
+            # 待定循环中图节点尚未把累加轮次写回 state；以中断 payload 的
+            # pending_rounds 为准回填，避免刷新/重连后待定轮次被清零。
+            payload_pending = int(payload.get("pending_rounds") or 0)
+            if payload_pending > int(values.get("hr_pending_rounds") or 0):
+                values["hr_pending_rounds"] = payload_pending
         if status == "aborted" and interrupts:
             status = "in_progress"
         self._sync_runtime_from_state(values)

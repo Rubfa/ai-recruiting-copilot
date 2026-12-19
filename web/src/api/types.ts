@@ -314,6 +314,79 @@ export interface PersonaListData {
   count?: number
 }
 
+export interface InterviewQuestionRef {
+  id: string
+  question: string
+  category?: string
+  dimension_id?: string
+  turn_no?: number
+  error?: string | null
+}
+
+export interface InterviewInterruptPayload extends InterviewQuestionRef {
+  type?: string
+  interview_id?: string
+  thread_id?: string
+  options?: string[]
+  pending_rounds?: number
+  [key: string]: unknown
+}
+
+export interface DimensionProgressItem {
+  dimension_id: string
+  name: string
+  weight?: number | null
+  core?: boolean
+  score: number | null
+  covered: boolean
+}
+
+export interface InterviewLiveEvaluation {
+  turn_no: number
+  question_id: string
+  dimension_scores: Array<{
+    dimension_id: string
+    dimension_name: string
+    score: number | null
+    level?: string
+  }>
+  communication: { score: number | null; level?: string }
+  unexamined_dimension_ids: string[]
+}
+
+export interface InterviewMemoryFact {
+  turn_no: number
+  question_id: string
+  fact: string
+}
+
+export interface InterviewProgress {
+  follow_up_count: number
+  follow_up_total: number
+  follow_up_per_question_max: number
+  memory_scope: string
+  memory_summary: string
+  memory_facts: InterviewMemoryFact[]
+  live_dimension_scores: Record<string, number | null>
+  dimension_labels: Record<string, string>
+  dimension_items: DimensionProgressItem[]
+  coverage: { covered: number; total: number }
+  live_evaluation: InterviewLiveEvaluation | null
+}
+
+export interface InterviewTurnResult {
+  turn_no?: number
+  question_id?: string
+  question?: string
+  action?: string
+  reply?: string
+  plan_valid?: boolean
+  plan_source?: string
+  plan_reasons?: string[]
+  evaluation?: Record<string, unknown>
+  [key: string]: unknown
+}
+
 export interface InterviewView {
   interview_id: string
   application_id: string
@@ -325,20 +398,29 @@ export interface InterviewView {
   next_turn_no?: number
   total_turns_max?: number
   current_question_id?: string
-  current_question?: {
-    id: string
-    question: string
-    category?: string
-    dimension_id?: string
-  } | null
+  current_question?: InterviewQuestionRef | null
   question_count?: number
   persona_id?: string
+  persona_version?: string
+  prompt_hash?: string
+  persona_locked?: boolean
+  question_set_id?: string
   persona_snapshot?: Record<string, unknown>
   last_reply?: string
   action_history?: string[]
   pending_actions?: string[]
-  interrupt?: Record<string, unknown> | null
+  interrupted?: boolean
+  interrupt?: InterviewInterruptPayload | null
+  pending_rounds?: number
   report?: FinalReport | null
+  report_meta?: {
+    recommendation?: string | null
+    average_score?: number | null
+    hr_decision?: string | null
+    hr_reason?: string | null
+    hr_operator?: string | null
+    hr_decided_at?: string | null
+  } | null
   hr_decision?: {
     decision?: string
     reason?: string
@@ -347,8 +429,13 @@ export interface InterviewView {
     operator?: string
     decided_at?: string
   } | null
-  error?: string | null
+  progress?: InterviewProgress | null
+  config_snapshot?: Record<string, unknown>
+  error?: { code?: string; message?: string; retryable?: boolean; node?: string } | string | null
   audit?: Array<Record<string, unknown>>
+  already_processed?: boolean
+  turn?: InterviewTurnResult | null
+  provider?: { mode?: string; model?: string; [key: string]: unknown }
   [key: string]: unknown
 }
 
@@ -360,6 +447,8 @@ export interface InterviewMessage {
   content: string
   analysis_json?: Record<string, unknown>
   plan_json?: Record<string, unknown>
+  analysis?: Record<string, unknown>
+  plan?: Record<string, unknown>
   created_at?: string
 }
 
@@ -381,10 +470,13 @@ export interface QuestionScoreItem {
   anchor?: string
   note?: string
   dimension_id?: string
+  dimension_name?: string
   dimension_scores?: Array<{ dimension_id: string; score: number | null; level?: string; quote?: string; rationale?: string }>
   level?: string
   rationale?: string
   turn_no?: number
+  evidence_ref?: string
+  evidence_refs?: string[]
   [key: string]: unknown
 }
 
@@ -392,6 +484,7 @@ export interface FinalReport {
   report_type?: string
   interview_id?: string
   application_id?: string
+  job_id?: string
   thread_id?: string
   persona_snapshot?: {
     persona_id?: string
@@ -404,11 +497,14 @@ export interface FinalReport {
   }
   question_scores?: QuestionScoreItem[]
   dimension_scores?: Record<string, number | null>
+  dimension_labels?: Record<string, string>
   communication?: string
+  communication_detail?: { score?: number | null; level?: string; quote?: string }
   strengths?: Array<string | Record<string, unknown>>
   risks?: Array<string | Record<string, unknown>>
   next_round_suggestions?: Array<string | Record<string, unknown>>
   recommendation?: string
+  recommendation_reason?: string
   average_score?: number | null
   turn_count?: number
   action_history?: string[]
@@ -416,6 +512,7 @@ export interface FinalReport {
   unexamined_items?: string[]
   mode?: string
   prompt_meta?: Record<string, unknown>
+  config_snapshot?: Record<string, unknown>
   [key: string]: unknown
 }
 
@@ -423,6 +520,14 @@ export interface InterviewReportData {
   interview_id?: string
   status?: string
   report?: FinalReport | null
+  recommendation?: string | null
+  average_score?: number | null
+  persona_snapshot?: Record<string, unknown>
+  config_snapshot?: Record<string, unknown>
+  hr_decision?: string | null
+  hr_reason?: string | null
+  hr_operator?: string | null
+  hr_decided_at?: string | null
   [key: string]: unknown
 }
 

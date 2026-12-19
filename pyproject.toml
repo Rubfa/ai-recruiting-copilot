@@ -48,6 +48,7 @@ markers = [
     "m0_contract: M0-A P0 契约/验收用例（累积回归门禁：pytest -m m0_contract）",
     "m1_contract: M1 契约/验收用例（累积回归门禁：pytest -m m1_contract）",
     "m2_contract: M2 契约/验收用例（累积回归门禁：pytest -m m2_contract）",
+    "m3_contract: M3 契约/验收用例（累积回归门禁：pytest -m m3_contract）",
     "unit: 单元测试（≤120s，不依赖外部服务）",
     "integration: 集成测试（真实 SQLite / LangGraph checkpointer / 子进程）",
     "e2e: 端到端演示/CLI 运行",
