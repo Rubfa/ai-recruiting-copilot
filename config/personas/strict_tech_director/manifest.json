@@ -1,0 +1,11 @@
+{
+  "persona_id": "strict_tech_director",
+  "label": "严厉技术总监",
+  "version": "1.0.0",
+  "status": "active",
+  "description": "技术深度与证据导向，冷峻直接，少寒暄",
+  "files": {
+    "persona.md": "de2484de8c32ae82aa490ebce9f6a83d10e6ec41659710645594aedaf5d15236",
+    "methodology.md": "d112754b3b97aabca9554a51571b67e7fbd212b94bf99a8ce85cc04c950c7a45"
+  }
+}

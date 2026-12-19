@@ -1,0 +1,11 @@
+{
+  "persona_id": "friendly_hr",
+  "label": "亲切 HR",
+  "version": "1.0.0",
+  "status": "active",
+  "description": "温和引导，关注动机、协作、稳定性与职业规划",
+  "files": {
+    "persona.md": "58e57a3cc0de88a15ec68971e0c480764654908646d42187b566ec5bc5117f88",
+    "methodology.md": "b5636f3e5008a3eee9c201733e7fc32b8626210359fab836f062e421963261cf"
+  }
+}

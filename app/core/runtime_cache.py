@@ -469,6 +469,22 @@ def _bundle_from_cache_payload(payload: Any) -> FrozenBundle:
     return _bundle_from_objects(str(payload["name"]), objs)
 
 
+def resolve_bundle_spec(name: str) -> tuple[str, ...] | None:
+    """bundle 名称 → 依赖配置项列表；支持 scene1 与场景二 persona:<persona_id>。"""
+    spec = BUNDLE_SPECS.get(name)
+    if spec is not None:
+        return spec
+    if name.startswith("persona:"):
+        persona_id = name.split(":", 1)[1]
+        from app.core.personas import PERSONA_IDS
+
+        if persona_id in PERSONA_IDS:
+            from app.core.config_store import persona_bundle_spec
+
+            return persona_bundle_spec(persona_id)
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # RuntimeConfigCache 运行时配置缓存
 # --------------------------------------------------------------------------- #
@@ -615,7 +631,7 @@ class RuntimeConfigCache:
                 self._log_hit(SOURCE_REDIS, bundle_key)
                 return bundle
 
-        spec = BUNDLE_SPECS.get(name)
+        spec = resolve_bundle_spec(name)
         if spec is None:
             raise ConfigNotFound(f"缺少必需配置 bundle:{name}（fail-closed）")
         rows = self.store.read_current_many(spec)
@@ -675,6 +691,7 @@ __all__ = [
     "NullCache",
     "RedisCache",
     "RuntimeConfigCache",
+    "resolve_bundle_spec",
     "SOURCE_L1",
     "SOURCE_REDIS",
     "SOURCE_SQLITE",

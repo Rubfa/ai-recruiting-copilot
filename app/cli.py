@@ -473,6 +473,11 @@ def _build_parser() -> argparse.ArgumentParser:
     cs = sub.add_parser("config-sync", help="配置同步唯一写入口（先写库 → 后失效 L1/bundle）")
     cs.add_argument("--root", default=None, help="配置目录（默认 CONFIG_DIR 或仓库 config/）")
     cs.add_argument("--db", default=None, help="业务 SQLite 路径（默认设置 DATABASE_URL 对应路径）")
+    cs.add_argument(
+        "--with-personas",
+        action="store_true",
+        help="同时同步场景二人设资产（core:interview_core + persona:<id>）并失效 persona bundle",
+    )
     cs.add_argument("--json", action="store_true", help="输出机器可读 JSON")
 
     vg = sub.add_parser("validate-golden", help="校验金标样本集（3 JD × 10–15 份）")
@@ -494,6 +499,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cargv += ["--root", args.root]
         if args.db:
             cargv += ["--db", args.db]
+        if getattr(args, "with_personas", False):
+            cargv.append("--with-personas")
         if args.json:
             cargv.append("--json")
         return int(config_sync_main(cargv))

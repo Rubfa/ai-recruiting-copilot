@@ -50,6 +50,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--root", default=None, help="配置目录（默认 CONFIG_DIR 或仓库 config/）")
     parser.add_argument("--db", default=None, help="业务 SQLite 路径（默认设置 DATABASE_URL 对应路径）")
+    parser.add_argument(
+        "--with-personas",
+        action="store_true",
+        help="同时同步场景二人设资产（core:interview_core + persona:<id>）并失效 persona bundle",
+    )
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     return parser
 
@@ -92,7 +97,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         l2 = build_l2_cache(settings.redis_url if isinstance(settings.redis_url, str) else None)
         cache = RuntimeConfigCache(store, l1=l1, l2=l2)
 
-        result = sync_config(root=root, store=store, cache=cache)
+        result = sync_config(
+            root=root,
+            store=store,
+            cache=cache,
+            include_interview_assets=bool(args.with_personas),
+        )
     except (ConfigError, ConfigSyncError, ConfigStoreError, ConfigInvalidationError, OSError, Exception) as exc:  # noqa: BLE001
         # 统一脱敏：任何异常都不得回显密钥原值；不打印 traceback 原值
         message = redact_text(f"{type(exc).__name__}: {exc}")

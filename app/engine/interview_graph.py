@@ -111,8 +111,13 @@ def validate_persona(bundle: ConfigBundle, persona_id: Any) -> str:
 
 
 def persona_prompt_hash(persona_id: str) -> str:
-    raw = json.dumps(PERSONA_STYLES[persona_id], ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    """返回真实装配 prompt 的 sha256（来自 config/personas 资产，可复现）。
+
+    角色包缺失/被篡改时由 app.core.personas 抛 PersonaError（fail-closed）。
+    """
+    from app.core.personas import persona_prompt_hash as _asset_prompt_hash
+
+    return _asset_prompt_hash(persona_id)
 
 
 # ---------------------------------------------------------------------------

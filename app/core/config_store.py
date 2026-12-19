@@ -51,6 +51,21 @@ BUNDLE_SPECS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+def persona_bundle_spec(persona_id: str) -> tuple[str, ...]:
+    """场景二 persona bundle 的组成项：core:interview_core + persona:<persona_id>。"""
+    return ("core:interview_core", f"persona:{persona_id}")
+
+
+def invalidated_bundle_keys(*, include_interview_assets: bool = False) -> tuple[str, ...]:
+    """config-sync 需要失效的依赖 bundle key 列表（默认仅 M0 scene1）。"""
+    keys = [f"bundle:{name}" for name in sorted(BUNDLE_SPECS)]
+    if include_interview_assets:
+        from app.core.personas import PERSONA_IDS
+
+        keys.extend(f"bundle:persona:{pid}" for pid in PERSONA_IDS)
+    return tuple(keys)
+
+
 SNAPSHOT_SCOPES: frozenset[str] = frozenset({"match", "interview", "eval"})
 
 # 配置对象 key 的安全格式（禁止路径穿越 / 分隔符 / NUL）
@@ -213,10 +228,54 @@ def _bundle_to_items(bundle: ConfigBundle) -> list[PreparedItem]:
     return items
 
 
-def prepare_items(root: str | Path | None = None) -> tuple[list[PreparedItem], str]:
-    """从 YAML seed 全量校验并准备待写配置项（任何非法抛 ConfigError，零 DB 写）。"""
+def _interview_assets_to_items(root: str | Path | None) -> list[PreparedItem]:
+    """准备场景二人设资产配置项：core:interview_core + 白名单 persona:<id>。
+
+    任何角色包缺失/未知/被篡改都会在写库前抛 PersonaError（fail-closed）。
+    """
+    from app.core.personas import (
+        core_item_value,
+        load_persona_assets,
+        persona_item_value,
+    )
+
+    core, packages = load_persona_assets(root)
+    items: list[PreparedItem] = []
+
+    def _add(kind: str, logical_key: str, value: dict[str, Any], config_version: str) -> None:
+        value_json = _canonical_json(value)
+        items.append(
+            PreparedItem(
+                kind=kind,
+                logical_key=logical_key,
+                key=item_key(kind, logical_key),
+                value_json=value_json,
+                sha256=_sha256_text(value_json),
+                config_version=config_version,
+            )
+        )
+
+    _add("core", "interview_core", core_item_value(core), core.version)
+    for pid in sorted(packages):
+        pkg = packages[pid]
+        _add("persona", pid, persona_item_value(pkg), pkg.version)
+    return items
+
+
+def prepare_items(
+    root: str | Path | None = None,
+    *,
+    include_interview_assets: bool = False,
+) -> tuple[list[PreparedItem], str]:
+    """从 YAML seed 全量校验并准备待写配置项（任何非法抛 ConfigError，零 DB 写）。
+
+    include_interview_assets=True 时才纳入场景二人设资产（core/persona）；
+    默认 False 保持 M0 的 4 项契约与 scene1 bundle 不变。
+    """
     bundle = load_config(root)
     items = _bundle_to_items(bundle)
+    if include_interview_assets:
+        items.extend(_interview_assets_to_items(root))
     items_hash = {it.key: it.sha256 for it in items}
     return items, compute_bundle_hash(items_hash)
 
@@ -504,8 +563,12 @@ def sync_config(
     store: ConfigStore | None = None,
     cache: Any = None,
     now: str | None = None,
+    include_interview_assets: bool = False,
 ) -> SyncResult:
     """config-sync 唯一写入口：校验 → 写库提交 → 失效缓存（先写库后失效）。
+
+    include_interview_assets=True 时同时同步场景二人设资产（core + persona），
+    并失效 persona bundle；默认 False 仅同步 M0 的 4 份 YAML 与 scene1 bundle。
 
     - 校验失败（非法 YAML/schema/密钥）抛 ConfigError，不写库、不切 current；
     - 写库成功后才调用 cache.invalidate(keys)；失效失败抛 ConfigInvalidationError，
@@ -516,7 +579,7 @@ def sync_config(
         from app.core.settings import load_settings
 
         root = load_settings().config_dir
-    items, bundle_hash = prepare_items(root)
+    items, bundle_hash = prepare_items(root, include_interview_assets=include_interview_assets)
     target_db = Path(store.db_path) if store is not None else _resolve_db_path(db_path)
     config_store = store or ConfigStore(target_db)
     try:
@@ -533,7 +596,9 @@ def sync_config(
         bundle_hash=bundle_hash,
         items_hash=items_hash,
     )
-    keys = [it.key for it in items] + [f"bundle:{name}" for name in sorted(BUNDLE_SPECS)]
+    keys = [it.key for it in items] + list(
+        invalidated_bundle_keys(include_interview_assets=include_interview_assets)
+    )
     if cache is not None:
         try:
             cache.invalidate(keys)

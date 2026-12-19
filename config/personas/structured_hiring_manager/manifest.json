@@ -1,0 +1,11 @@
+{
+  "persona_id": "structured_hiring_manager",
+  "label": "结构化用人经理",
+  "version": "1.0.0",
+  "status": "active",
+  "description": "按维度顺序推进，强调情境-任务-行动-结果",
+  "files": {
+    "persona.md": "d26ab027c765d12538ed4c15d73ec6498a8c65cd0970798f03577daa99b84a3a",
+    "methodology.md": "c383b2170d74d4533c5315af6c8753e93d3f713aaf6f234adb494ed109ddf6e3"
+  }
+}
