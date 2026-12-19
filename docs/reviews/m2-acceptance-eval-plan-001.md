@@ -1,6 +1,6 @@
 # M2 验收与测试边界方案（m2-acceptance-eval-plan-001）
 
-- 文档版本：v1.0（正式方案 · 待 lead-2 复核；当前**未执行**）
+- 文档版本：v1.1（正式方案 · lead-2 2026-12-20 小修订；当前**未执行**）
 - 起草人：evaluator（独立评审）
 - 日期：2026-12-20
 - 状态：**未执行**。M2 代码由 coder 实施中，尚未冻结候选基线；本方案不构成任何通过声明；禁止在候选 tag 之前用未冻结代码的测试/探针结果作为验收证据。
@@ -9,6 +9,15 @@
 - 相关代码： [interview_graph.py](../../app/engine/interview_graph.py)、[interview_state.py](../../app/engine/interview_state.py)、[test_interview_graph.py](../../tests/test_interview_graph.py)、[interview.yaml](../../config/interview.yaml)、[config_store.py](../../app/core/config_store.py)、[runtime_cache.py](../../app/core/runtime_cache.py)、[config_sync.py](../../scripts/config_sync.py)、[service.py](../../app/engine/service.py)、[app.py](../../app/api/app.py)、[cli.py](../../app/cli.py)。
 
 [PUA-DIAGNOSIS] 问题是 M2 把「人设 E 防污染 + core/persona 三级配置缓存 + 12 节点冻结契约 + 6 轮真实闭环 + SSE/恢复幂等」搅在一起，最容易被静态 fixture、新增节点和只测正常路径蒙混过关；证据是现有 [test_interview_graph.py](../../tests/test_interview_graph.py) 仍使用确定性占位评分、[interview_graph.py](../../app/engine/interview_graph.py) 的 `persona_prompt_hash` 仍是 16 位截断占位、M1 口径曾把 `interview.yaml` 运行时行为明确划归 M2；下一步是用 36 条可执行 P0 断言、5 项 D-M2 口径和独立探针把范围、冻结契约与证据链写死；验收信号是「基线不干净不开跑、任一 P0 有最小复现且不得签收、所有通过项均有本轮独立命令或探针输出」。
+
+---
+
+## 修订记录
+
+| 版本 | 日期 | 修订依据 | 修订内容与原因 | 影响范围 |
+| --- | --- | --- | --- | --- |
+| v1.0 | 2026-12-20 | evaluator 初稿 | 正式方案初版，36 条 P0 断言（P0-M2-01..36）与 5 项 D-M2 口径 | 原文保留 |
+| v1.1 | 2026-12-20 | **lead-2 2026-12-20 书面裁决** | coder 切片 A（5fe5652）复核发现 `tests/test_config_sync.py` 属 `m0_contract`，多条断言默认 `sync_config()` 只写 4 项（如 lines 374-429、778-780、822-824）且默认 `bundle:scene1` 不含 persona；M0 契约冻结不得改断言（P0-M2-04 要求 M0 322 基线不回归、无删减不变量断言）。故默认 `python scripts/config_sync.py` 保持 M0 的 4 项语义与 `bundle:scene1` 不变；M2 人设资产（`core:interview` + 3 个 `persona:<id>`）统一走 `python scripts/config_sync.py --db <临时库> --with-personas`。同时对齐核心 key 为 `core:interview`（kind=core、logical_key=interview），`settings:global` 纳入 `bundle:persona:<id>`，5 个面试 Prompt 的版本+sha256 纳入 persona bundle 与 `bundle_hash`，Prompt 不写入 `config_items`（保持 SEED_ITEMS 4 项与 scene1 行为不变）。 | 仅影响 config-sync 探测命令与 persona bundle 组成断言（§4.2、P0-M2-15/16/18/19、§7 命令清单）；**P0 数量仍为 36 条，不降低/删减其它断言** |
 
 ---
 
@@ -72,7 +81,7 @@
 | --- | --- |
 | 人设 E 方案 | 3 个角色包（`strict_tech_director` / `friendly_hr` / `structured_hiring_manager`）：`config/personas/<id>/{manifest.json, persona.md, methodology.md}`；`config/interview_core.md`；白名单与包校验；确定性装配 `renderInterviewPrompt(core, persona)`；真实 `prompt_hash`（完整 sha256）；`interviews` 锁角快照；初始化不调 LLM |
 | 防污染（选项 A） | 判断类节点 `analyze_answer` / `plan_turn` / `validate_turn_plan` / `evaluate_answer` 不读人设、不注入人设文本；仅 `compose_reply` 注入锁定角色风格块；3 角色同题单同答案的动作序列、追问次数、评分尺度一致，仅表达不同；错误换角/中途换角不改变既有会话 |
-| 配置三级缓存 | `core/interview`、`persona/<id>` 纳入 `config_items` 与 `config-sync`；`bundle:persona:<id>` 组装 core + persona + 面试 Prompt 版本集 + settings 版本集与 `bundle_hash`；L1/L2/L3 命中/回填/冻结/失效联动；无 Redis 显式降级；`config-sync` 幂等、非法 fail-closed、先库后失效；旧库打开与 scene1 bundle 不回归 |
+| 配置三级缓存 | `core:interview`、`persona/<id>` 通过 `config-sync --with-personas` 纳入 `config_items`（默认不带 flag 保持 M0 4 项契约）；`bundle:persona:<id>` 组装 core + persona + 5 个面试 Prompt 版本集 + settings 版本集与 `bundle_hash`；L1/L2/L3 命中/回填/冻结/失效联动；无 Redis 显式降级；`config-sync` 幂等、非法 fail-closed、先库后失效；旧库打开与 scene1 bundle 不回归 |
 | InterviewGraph 业务闭环 | 冻结 12 节点/2 interrupt 契约内完成 ≥6 轮 Mock 文字面试；实时逐轮回复与维度评分（rubric 5/3/1 + 原文引用、代码聚合、未覆盖标“未充分考察”）；validator 拒绝非法计划/超额追问/轮次用尽 fallback；记忆跨轮引用、改口指出与 interview 隔离；提前结束仍出报告；LLM 超时/非法 JSON 结构化失败不伪装；HR 终场三态与 `decision_feedback`；终评报告字段完整且可复现 |
 | 持久化 / 幂等 / 恢复 | `interviews`、`interview_messages`、`interview_reports` 真写；`(interview_id, turn_no)` 幂等；`interrupt()` 前零业务副作用；真实 kill 进程 → 新进程 resume 不重复写、LLM 调用不翻倍；`step_runs` 节点审计 + 真实 `prompt_version`/`prompt_hash` + `trace_id` 一致 + 输出无 PII 原文；`AsyncSqliteSaver` 与业务库分库 |
 | API / SSE / CLI | `/api/interviews` 创建/状态/提交回答/SSE/HR 终局/报告；未知角色、未锁题单、非法输入 4xx 结构化错误；统一 envelope 与 `X-Trace-ID` 透传；SSE 事件序列、断线按 `turn_no` 重连、不阻塞事件循环；CLI 6+ 轮非交互 Mock |
@@ -113,11 +122,11 @@
 
 ### 4.2 配置项与 `bundle:persona:<id>`
 
-- 纳入 `config-sync`/`config_items` 的配置：`config/interview_core.md`（kind `core`，logical_key `interview`）与 `config/personas/<id>/{manifest.json,persona.md,methodology.md}`（kind `persona`，logical_key `<id>`），与既有 4 份 YAML（settings / rubric:match_11d / questions:default / interview:default）并列；`config/interview.yaml` 运行时字段在 M2 正式成为验收对象。
-- `bundle:persona:<id>` 依赖版本集必须包含：`core:interview` + `persona:<id>` + 面试相关 Prompt（`interview_answer_analyze` / `interview_turn_plan` / `interview_compose_reply` / `interview_answer_evaluate` / `interview_report` 的版本+sha256，若实现采用其他命名以候选实际清单为准并逐项列明）+ `settings:global`；`bundle_hash` 必须包含各子项 version 与 sha256，任一子项变化 hash 必变；同一快照重算 hash 必须一致。
-- Prompt / seed_questions 仍不强制进入 `config_items`（沿用 M1 §4.1），但 Prompt 版本/hash 必须写入 `step_runs`、面试报告/快照与最终可追溯字段；若 coder 选择把 Prompt 纳入 `config_items`，必须先经 Lead 书面确认且不得破坏 M0 冻结 `SEED_ITEMS`/`BUNDLE_SPECS` 与 scene1 行为。
-- 失效联动：改 `persona/<id>` → 失效 `persona:<id>` 与 `bundle:persona:<id>`；改 `core/interview` → 失效 `core:interview` 与所有 `bundle:persona:*`；改 settings → 失效 `settings:global` 与 scene1/persona 相关 bundle；改 `rubric`/`questions`/`interview` 仍按 M0 失效联动；scene1 既有 `bundle:scene1` 不被 persona 配置误伤。
-- 写路径：`config-sync` 是配置变更唯一入口；严格“先写库事务提交 → 再失效 L1/L2 与依赖 bundle”；相同内容重复 sync 幂等（exit 0，不增版本/不新增审计行）；非法配置写库前失败（exit 1，不切 current、不脏写）；输出脱敏。文档中存在而代码未实现的 `--purge-l2` 列 P2 文档/实现缺口，不阻塞 M2（除非验收方将其列为候选声明功能）。
+- 纳入 `config-sync --with-personas`/`config_items` 的配置：`config/interview_core.md`（kind `core`，logical_key `interview`）与 `config/personas/<id>/{manifest.json,persona.md,methodology.md}`（kind `persona`，logical_key `<id>`），与既有 4 份 YAML（settings / rubric:match_11d / questions:default / interview:default）并列；`config/interview.yaml` 运行时字段在 M2 正式成为验收对象。**默认不带 `--with-personas` 的 `python scripts/config_sync.py` 保持 M0 的 4 项语义与 `bundle:scene1` 不变（M0 322 契约冻结）；`--with-personas` 时才在既有 4 项之外写入 `core:interview` 与 3 个 `persona:<id>`（共 8 项）。**
+- `bundle:persona:<id>` 快照必须包含：`core:interview` + `persona:<id>` + 5 个面试 Prompt（`interview_answer_analyze` / `interview_turn_plan` / `interview_compose_reply` / `interview_answer_evaluate` / `interview_report` 的版本+sha256，命名以候选实际清单为准并逐项列明）+ `settings:global`；Prompt 不要求写入 `config_items`（若 coder 写入须先有 lead-2 书面确认）；`bundle_hash` 必须包含各子项 version 与 sha256，任一子项变化 hash 必变；同一快照重算 hash 必须一致。
+- Prompt / seed_questions 仍不强制进入 `config_items`（沿用 M1 §4.1），但 Prompt 版本/hash 必须写入 `step_runs`、面试报告/快照与最终可追溯字段；若 coder 选择把 Prompt 纳入 `config_items`，必须先经 lead-2 书面确认且不得破坏 M0 冻结 `SEED_ITEMS`/`BUNDLE_SPECS` 与 scene1 行为。
+- 失效联动（`--with-personas` 同步后）：改 `persona/<id>` → 失效 `persona:<id>` 与 `bundle:persona:<id>`；改 `core:interview` → 失效 `core:interview` 与所有 `bundle:persona:*`；改 settings → 失效 `settings:global` 与 scene1/persona 相关 bundle；改 `rubric`/`questions`/`interview` 仍按 M0 失效联动；scene1 既有 `bundle:scene1` 不被 persona 配置误伤。
+- 写路径：`config-sync`（默认或 `--with-personas`）是配置变更唯一入口；严格“先写库事务提交 → 再失效 L1/L2 与依赖 bundle”；相同内容重复 sync 幂等（exit 0，不增版本/不新增审计行）；非法配置写库前失败（exit 1，不切 current、不脏写）；输出脱敏。文档中存在而代码未实现的 `--purge-l2` 列 P2 文档/实现缺口，不阻塞 M2（除非验收方将其列为候选声明功能）。
 - 旧库迁移：用 M1 已签收基线生成的旧业务库（18 表、已有 scene1 数据）以 M2 代码打开，必须幂等完成必要 schema/配置补种，不 drop/不丢既有数据、不重复建表，二次打开无差异；旧 scene1 报告/题单/决策仍可读可恢复。
 
 ### 4.3 Redis L2 与降级三态（沿用 M1 以代码为准）
@@ -166,11 +175,11 @@
 
 | 编号 | 规则来源 | 验证方式（可执行） | 通过标准 |
 | --- | --- | --- | --- |
-| P0-M2-15 | config-cache HTML；MODULE Mod-08；本方案 §4.2 | 独立运行 `scripts/config_sync.py --db <临时库>`（合法配置）；查询 `config_items` / `config_snapshots`；核对 `prepare_items` | `core:interview` 与 3 个 `persona:<id>` 均入 `config_items`，版本/hash/逻辑键正确；config_sync 先写库成功；输出含 bundle_hash、invalidated keys；旧 4 类配置不回归 |
-| P0-M2-16 | config-cache HTML §3/§5；M1 缓存测试 | 独立探针用临时 SQLite（无 Redis 与假 Redis 两层）读 `get_bundle("persona:<id>")`：预热 L1→读 L1；清 L1→L2 命中；清 L1+L2→L3 命中；校验对象冻结与内容 | L1 命中不触 L2/L3且返回同一冻结对象；L2 命中 source=redis 并回填 L1；L3 命中 source=sqlite 并回填 L2+L1；bundle 含 core/persona/interview prompts/settings 版本集；调用方修改冻结对象抛错；缓存不含业务表/PII/密钥 |
+| P0-M2-15 | config-cache HTML；MODULE Mod-08；本方案 §4.2；lead-2 2026-12-20 裁决 | 独立运行 `python scripts/config_sync.py --db <临时库> --with-personas`（合法配置）并另跑不带 flag 的默认命令；查询 `config_items` / `config_snapshots`；核对 `prepare_items` | `--with-personas`：`config_items` 必须含既有 4 项 + `core:interview`（kind=core、logical_key=interview）+ 3 个 `persona:<id>`，版本/hash/逻辑键正确；**不带 flag 默认：仍恰为 M0 既有 4 项、`bundle:scene1` 与 M0 行为不回归**；config_sync 先写库成功；输出含 bundle_hash、invalidated keys；旧 4 类配置不回归 |
+| P0-M2-16 | config-cache HTML §3/§5；M1 缓存测试 | 独立探针用临时 SQLite（无 Redis 与假 Redis 两层）读 `get_bundle("persona:<id>")`：预热 L1→读 L1；清 L1→L2 命中；清 L1+L2→L3 命中；校验对象冻结与内容 | L1 命中不触 L2/L3且返回同一冻结对象；L2 命中 source=redis 并回填 L1；L3 命中 source=sqlite 并回填 L2+L1；`bundle:persona:<id>` 快照必须含 `core:interview` + `persona:<id>` + 5 个面试 Prompt（`interview_answer_analyze` / `interview_turn_plan` / `interview_compose_reply` / `interview_answer_evaluate` / `interview_report`，版本+sha256，以候选实际清单为准逐项列明）+ `settings:global`；Prompt 不要求进 `config_items`（若 coder 写入须先有 lead-2 书面确认）；调用方修改冻结对象抛错；缓存不含业务表/PII/密钥 |
 | P0-M2-17 | 本方案 §4.2；M1 `bundle_hash` 口径 | 独立探针计算/对比同内容重复读取、分别修改 core/persona/prompt/settings 后的 `bundle_hash` 与版本集；检查快照记录 | 同输入同版本 hash 稳定且独立重算一致；任一依赖变更 hash 必变；版本集与实际子项 version+sha256 对应；无混版本/半新半旧；面试快照中 bundle_hash 可复现 |
-| P0-M2-18 | 本方案 §4.2；M1 config-sync | 独立跑 config-sync：合法首次、合法重复、非法 core/persona（缺字段/坏 JSON/非法版本/危险内容/权重类非法）；前后查询 DB | 重复 exit0 且 changed=false、无新版本/新审计行；非法 exit1 且写库前失败，`config_items`/`is_current`/`config_snapshots` 与执行前一致；错误输出脱敏；不产生部分提交 |
-| P0-M2-19 | config-cache HTML §6；本方案 §4.2 | 独立探针在 L1/L2 预热后改 persona 再 sync；改 core 再 sync；改 scene1 配置再 sync；分别检查失效 key、依赖 bundle、旧 bundle 与 scene1 行为 | persona 变更失效 `persona:<id>`+`bundle:persona:<id>`；core 变更失效 `core:interview`+全部 `bundle:persona:*`；scene1 既有 `bundle:scene1` 失效规则与内容不回归；缓存失效失败按契约报错/非零退出并给待删 key |
+| P0-M2-18 | 本方案 §4.2；M1 config-sync；lead-2 2026-12-20 裁决 | 独立跑 `config_sync.py --with-personas`：合法首次、合法重复、非法 core/persona（缺字段/坏 JSON/非法版本/危险内容/权重类非法）；前后查询 DB | 合法首次含既有 4 项 + `core:interview` + 3 个 `persona:<id>`；重复 exit0 且 changed=false、无新版本/新审计行；非法 exit1 且写库前失败，`config_items`/`is_current`/`config_snapshots` 与执行前一致；错误输出脱敏；不产生部分提交 |
+| P0-M2-19 | config-cache HTML §6；本方案 §4.2；lead-2 2026-12-20 裁决 | 独立探针在 L1/L2 预热后，用 `--with-personas` 同步：改 persona 再 sync；改 core 再 sync；改 settings 再 sync；改 scene1 配置再 sync；分别检查失效 key、依赖 bundle、旧 bundle 与 scene1 行为 | persona 变更失效 `persona:<id>`+`bundle:persona:<id>`；core 变更失效 `core:interview`+全部 `bundle:persona:*`；settings 变更失效 `settings:global`+相关 bundle（scene1 与 persona 按依赖联动）；scene1 既有 `bundle:scene1` 失效规则与内容不回归、不被 persona 配置误伤；缓存失效失败按契约报错/非零退出并给待删 key |
 | P0-M2-20 | 本方案 §4.2；DB schema/迁移 | 用 M1 已签收基线旧库（18 表 + 既有 scene1 数据）在临时副本以 M2 代码打开/初始化两次；比对表/数据/配置项；读取旧 scene1 报告与题单 | 旧 18 表与既有数据完整保留；迁移幂等（二次打开无新增差异）；旧 scene1 报告/题单/决策仍可读；新 core/persona 配置与面试表可用；无 drop/破坏性重建；WAL/busy_timeout 保持 |
 | P0-M2-21 | M1 Redis 口径；本方案 §4.3 | 独立探针跑面试/配置读取三态：无 `REDIS_URL`（含 env 清空）→ `NullCache(l2=disabled)` 全流程；指向不可达 Redis → 显式降级/warn/熔断、不崩溃；指向可用本地 Redis（若在跑）→ L2 命中/回填/失效 | 无 Redis 时 L1→SQLite 全流程可跑且日志/状态明确 disabled；不可达时降级不崩溃、有 warn/熔断、不伪装命中；真实 Redis 可用时 L2 链路正确；真实 Redis 未运行则该项标“未验收/P1”，不冒充实测通过 |
 
@@ -237,7 +246,7 @@
 | G-1 | 独立 `data/_eval/g1_m2.py`：建 18 表 → 关闭 → 重开 → 统计表/字节/WAL/版本 | 原始输出 + 机器/python/sqlite/大小 |
 | 静态 | `uv sync --frozen`；`scripts/validate_golden.py --strict`；`scripts/check_docs_consistency.py`；`python -m app.main --help`；manifest/中文注释/密钥/绝对路径/旧名扫描 | 全部 exit 0 与关键输出 |
 | 回归 | `pytest -o addopts="" -q`（两次独立进程）；`-m m0_contract`；`-m m1_contract`；`-m m2_contract`；`-m unit`（计时）；`-m integration`；`-m e2e` | 每次 passed/failed/耗时 |
-| 配置/迁移 | 独立临时库跑合法/重复/非法 `scripts/config_sync.py`；bundle 三级命中/回填/失效探针；旧库打开/迁移两次探针 | 退出码、DB 版本/行数、失效 key、hash |
+| 配置/迁移 | 独立临时库：默认跑 `scripts/config_sync.py`（验 4 项不回归）；合法/重复/非法/失效探针用 `scripts/config_sync.py --db <临时库> --with-personas`；bundle 三级命中/回填/失效探针；旧库打开/迁移两次探针 | 退出码、DB 版本/行数、4 项/8 项差异、失效 key、hash |
 | 业务闭环 | PI-01..PI-08 探针：人设/防污染/白名单/配置/图 6+ 轮/记忆/HR/LLM 异常 | 每项通过/未通过与原始片段 |
 | 恢复/审计/接口 | PI-09 子进程 kill→resume；PI-10 step_runs/API/SSE/CLI | 调用计数、行数唯一性、trace_id、事件序列 |
 | 覆盖率 | `coverage run --branch --source=app/core,app/domain,app/services,app/engine,app/api,app/providers[,新增包] -m pytest -o addopts="" -q`；`coverage json` 统计聚合与分目录 | 行/分支百分比、stmts/miss/branches、pragma 清单 |
