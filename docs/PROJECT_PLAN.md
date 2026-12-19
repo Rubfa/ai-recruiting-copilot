@@ -339,7 +339,7 @@ flowchart TB
 
 ### 5.5 模拟面试官 Agent（场景二）
 
-- **多角色人设（E 方案，已拍板）**：每个面试官角色 = 一份独立 Agent Profile，角色资产在 `config/personas/<id>/`（`manifest.yaml` + `persona.md` + `methodology.md`）；白名单 3 个角色：`strict_tech_director`（严厉技术总监）、`friendly_hr`（亲切 HR）、`structured_hiring_manager`（结构化用人经理）。
+- **多角色人设（E 方案，已拍板）**：每个面试官角色 = 一份独立 Agent Profile，角色资产在 `config/personas/<id>/`（`manifest.json` + `persona.md` + `methodology.md`）；白名单 3 个角色：`strict_tech_director`（严厉技术总监）、`friendly_hr`（亲切 HR）、`structured_hiring_manager`（结构化用人经理）。
   - **不变量** `config/interview_core.md`：锁版题单、11 维 rubric、证据逐字回验、追问预算/轮次上限、动作集合、输出 schema、红线（不泄露评分、不自动淘汰、不歧视）。
   - **确定性装配（不调 LLM）**：HR 选角或岗位默认 → 白名单校验 → `renderInterviewPrompt(core, persona)` = core + persona.md + methodology.md + “本场面试官人设锁定：<label>，中途不得更换” → 锁定 `persona_id + persona_version + prompt_hash` 写入 `interviews` 快照。
   - **隔离**：一场面试 = 一个角色 = 一个独立 `InterviewAgent` 会话（独立 system prompt / 消息历史 / memory）；换角或重开一律新建会话，不继承旧角色提示词、旧对话或旧评分倾向；共享的只有只读知识库（题库 / rubric 锚点 / JD 知识）。
@@ -442,7 +442,7 @@ AI_ meeting/
 │   └── db/                     # SQLite 访问层
 ├── config/
 │   ├── interview_core.md       # 面试不变量：锁题单 · rubric · 证据回验 · 预算 · 红线
-│   ├── personas/               # 角色包（白名单）：<id>/manifest.yaml + persona.md + methodology.md
+│   ├── personas/               # 角色包（白名单）：<id>/manifest.json + persona.md + methodology.md
 │   │                           # strict_tech_director / friendly_hr / structured_hiring_manager
 │   ├── rubrics/                # match_11d.yaml, question.yaml, interview.yaml
 │   └── settings.yaml

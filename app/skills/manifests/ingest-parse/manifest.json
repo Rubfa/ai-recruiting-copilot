@@ -1,0 +1,97 @@
+{
+  "manifest_version": 1,
+  "order": 1,
+  "name": "ingest-parse",
+  "version": "1.0.0",
+  "scenario": "scenario1",
+  "description": "解析简历/JD 文本或文件（txt/md/docx/pdf）并标记提示注入（确定性）",
+  "handler": "_ingest_parse",
+  "prompt_version": "deterministic",
+  "deterministic": true,
+  "timeout": 10,
+  "max_tokens": 512,
+  "required_providers": [],
+  "side_effects": [
+    "read_file"
+  ],
+  "limits": {
+    "max_input_chars": 500000,
+    "max_output_chars": 500000
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string",
+        "enum": [
+          "resume",
+          "jd"
+        ],
+        "description": "文档类型，缺省 resume"
+      },
+      "doc_id": {
+        "type": "string",
+        "description": "文档标识（缺省 doc）"
+      },
+      "path": {
+        "type": "string",
+        "description": "文本/文件路径（与 text 二选一）"
+      },
+      "text": {
+        "type": "string",
+        "description": "原始文本（与 path 二选一）"
+      }
+    },
+    "anyOf": [
+      {
+        "required": [
+          "path"
+        ]
+      },
+      {
+        "required": [
+          "text"
+        ]
+      }
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "parsed_document",
+      "doc_id",
+      "parsed_text",
+      "sha256",
+      "status",
+      "injection_hits",
+      "page_count"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "parsed_document": {
+        "type": "object"
+      },
+      "doc_id": {
+        "type": "string"
+      },
+      "parsed_text": {
+        "type": "string"
+      },
+      "sha256": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string"
+      },
+      "injection_hits": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "page_count": {
+        "type": "integer"
+      }
+    }
+  }
+}

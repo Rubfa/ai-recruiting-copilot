@@ -1,20 +1,21 @@
 """Skill manifest 加载器与确定性 schema 校验（G4）。
 
 契约：
-- 每个 Skill 一份 `manifest.yaml`（`app/skills/manifests/<skill-name>/manifest.yaml`），
+- 每个 Skill 一份 `manifest.json`（`app/skills/manifests/<skill-name>/manifest.json`），
   注册表从 manifest 读取 name/version/description/prompt_version/deterministic/入参出参 schema；
-- YAML 加载只走 `yaml.safe_load`，并在加载前用 `yaml.scan` 拒绝任何非核心 tag（如
-  `!!python/object/apply`、`!custom`），拒绝任何危险 tag 时不执行、不构造任何对象；
+- Skill manifest 全 JSON（不含注释，说明写入 description 字段）；加载只走严格 `json.loads`
+  （`object_pairs_hook` 拒绝重复 key、拒绝 NaN/Infinity 等非标准常量、拒绝尾随内容），
+  非对象/语法错误/重复 key 一律结构化 `ManifestError`，不执行任何代码；
 - 入参/出参校验是确定性代码：支持 JSON Schema 子集
   （type/properties/required/additionalProperties/items/enum/anyOf/minLength/maxLength/minimum/maximum）。
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -34,47 +35,40 @@ class ManifestError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# 安全 YAML 加载：safe_load + 危险 tag 显式拒绝
+# 严格 JSON 加载：拒绝重复 key、尾随内容、NaN/Infinity 等非标准常量
 # --------------------------------------------------------------------------- #
-_ALLOWED_TAG_PREFIX = "tag:yaml.org,2002:"
-_ALLOWED_CORE_TAGS = frozenset(
-    {"str", "int", "float", "bool", "null", "seq", "map", "timestamp", "merge", "value"}
-)
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`object_pairs_hook`：同一对象内出现重复 key 立即失败（fail-closed）。"""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ManifestError("JSON_PARSE_ERROR", f"JSON 重复 key: {key!r}")
+        result[key] = value
+    return result
 
 
-def assert_only_safe_yaml_tags(text: str, source: str = "<yaml>") -> None:
-    """扫描 YAML token 流，拒绝任何非核心 tag（先拒绝，再 safe_load）。"""
+def _reject_nonstandard_constant(token: str) -> Any:
+    """拒绝 JSON 标准之外的字面量（NaN / Infinity / -Infinity）。"""
+    raise ManifestError("JSON_PARSE_ERROR", f"JSON 不允许非标准常量: {token!r}")
+
+
+def strict_json_loads(text: str, source: str = "<json>") -> Any:
+    """严格 JSON 入口：拒绝重复 key、尾随内容与非标准常量，统一抛结构化 ManifestError。"""
     try:
-        tokens = list(yaml.scan(text, Loader=yaml.SafeLoader))
-    except yaml.YAMLError as exc:
-        raise ManifestError("YAML_PARSE_ERROR", f"{source}: YAML 解析失败: {str(exc)[:200]}") from exc
-    for token in tokens:
-        if isinstance(token, yaml.TagToken):
-            raw = token.value
-            handle, suffix = raw if isinstance(raw, tuple) else ("", str(raw or ""))
-            handle = handle or ""
-            suffix = suffix or ""
-            if handle == "!!":
-                safe = suffix in _ALLOWED_CORE_TAGS
-            elif handle == "" and suffix.startswith(_ALLOWED_TAG_PREFIX):
-                safe = suffix[len(_ALLOWED_TAG_PREFIX):] in _ALLOWED_CORE_TAGS
-            else:
-                safe = False
-            if not safe:
-                shown = f"{handle}{suffix}" if handle else suffix
-                raise ManifestError(
-                    "DANGEROUS_YAML_TAG",
-                    f"{source}: 拒绝危险/非白名单 YAML tag {shown!r}",
-                )
-
-
-def safe_load_yaml(text: str, source: str = "<yaml>") -> Any:
-    """唯一 YAML 入口：先 tag 白名单扫描，再 yaml.safe_load。"""
-    assert_only_safe_yaml_tags(text, source)
-    try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ManifestError("YAML_PARSE_ERROR", f"{source}: YAML 解析失败: {str(exc)[:200]}") from exc
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonstandard_constant,
+        )
+    except ManifestError as exc:
+        raise ManifestError(exc.code, f"{source}: {exc.message}") from exc
+    except json.JSONDecodeError as exc:
+        raise ManifestError(
+            "JSON_PARSE_ERROR",
+            f"{source}: JSON 解析失败: {exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）",
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise ManifestError("JSON_PARSE_ERROR", f"{source}: JSON 解析失败: {str(exc)[:200]}") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -219,7 +213,7 @@ REQUIRED_LIMIT_KEYS = ("max_input_chars", "max_output_chars")
 
 
 class SkillManifest(BaseModel):
-    """单个 Skill 的 manifest.yaml 契约（extra=forbid，未知字段 fail-closed）。"""
+    """单个 Skill 的 manifest.json 契约（extra=forbid，未知字段 fail-closed）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -337,9 +331,9 @@ class SkillManifest(BaseModel):
         return self
 
 
-def parse_manifest(text: str, source: str = "<yaml>") -> SkillManifest:
-    """从 YAML 文本解析 manifest（危险 tag 先拒绝，再 safe_load + Pydantic）。"""
-    data = safe_load_yaml(text, source)
+def parse_manifest(text: str, source: str = "<json>") -> SkillManifest:
+    """从 JSON 文本解析 manifest（严格 json.loads + Pydantic）。"""
+    data = strict_json_loads(text, source)
     if not isinstance(data, dict):
         raise ManifestError("MANIFEST_INVALID", f"{source}: manifest 顶层必须是对象")
     try:
@@ -373,13 +367,13 @@ def load_manifest_file(path: Path) -> SkillManifest:
 
 
 def load_manifests_dir(directory: Path) -> list[SkillManifest]:
-    """加载目录下所有 `*/manifest.yaml`，按 order 升序返回；重复 name/order 拒绝。"""
+    """加载目录下所有 `*/manifest.json`，按 order 升序返回；重复 name/order 拒绝。"""
     directory = Path(directory)
     if not directory.is_dir():
         raise ManifestError("MANIFEST_DIR_MISSING", f"manifest 目录不存在: {directory}")
-    files = sorted(directory.glob("*/manifest.yaml"))
+    files = sorted(directory.glob("*/manifest.json"))
     if not files:
-        raise ManifestError("MANIFEST_DIR_EMPTY", f"manifest 目录下没有 */manifest.yaml: {directory}")
+        raise ManifestError("MANIFEST_DIR_EMPTY", f"manifest 目录下没有 */manifest.json: {directory}")
     manifests: list[SkillManifest] = []
     seen_names: set[str] = set()
     seen_orders: dict[int, str] = {}
@@ -409,4 +403,4 @@ def default_manifest_dir() -> Path:
 
 def iter_manifest_paths(directory: Path | None = None) -> Iterable[Path]:
     d = directory or default_manifest_dir()
-    return sorted(Path(d).glob("*/manifest.yaml"))
+    return sorted(Path(d).glob("*/manifest.json"))

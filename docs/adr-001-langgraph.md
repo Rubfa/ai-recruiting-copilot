@@ -99,7 +99,7 @@
 | PUA 机制 | 本项目 LangGraph 落点 |
 | --- | --- |
 | 核心 `SKILL.md` + 路由/协议 | `config/interview_core.md`（锁题单、11 维 rubric、证据回验、预算、红线）永远在图中并注入判断与回复 |
-| `flavors.md` 章节 + `methodology-{flavor}.md` | `config/personas/<id>/{persona.md, methodology.md}` + `manifest.yaml` |
+| `flavors.md` 章节 + `methodology-{flavor}.md` | `config/personas/<id>/{persona.md, methodology.md}` + `manifest.json` |
 | `FLAVORS` 白名单 / `resolveFlavor` | `persona_registry` 白名单；未知角色直接拒绝 |
 | `flavorLocked` + session 日志 | `interviews{persona_id, persona_version, prompt_hash, persona_locked=1}` + LangGraph state |
 | `systemPrompt.section` 按状态拼装 | `build_interview_graph(persona_id, version)` 在编译期加载该 persona bundle；`compose_reply` 节点渲染风格块 |
@@ -111,7 +111,7 @@
 ## 4. YAML 的新定位（保留为配置资产）
 
 - **不再**用自研 YAML 引擎执行流程；图结构/节点/边/条件跳转全部用 Python 中的 LangGraph 定义，类型检查与测试更直接。
-- 仍以 YAML 管理**配置资产**：`config/rubrics/*.yaml`、`config/personas/<id>/manifest.yaml`、`config/interview.yaml`、`config/settings.yaml`、prompts 的 front-matter。配置走三级缓存（L1 LRU → L2 Redis → L3 SQLite `config_items`），运行起冻结 `ConfigSnapshot`，详见 `docs/config-cache-architecture.html`。
+- 仍以 YAML 管理**配置资产**：`config/rubrics/*.yaml`、`config/interview.yaml`、`config/settings.yaml`、`config/personas/<id>/`（`persona.md` + `methodology.md` 及角色配置 YAML）、prompts 的 front-matter；**Skill manifest 全 JSON**（`app/skills/manifests/<name>/manifest.json`，`input_schema` / `output_schema` 为 JSON Schema）。配置走三级缓存（L1 LRU → L2 Redis → L3 SQLite `config_items`），运行起冻结 `ConfigSnapshot`，详见 `docs/config-cache-architecture.html`。
 - **删除**原 `config/workflows/*.yaml` DSL 与 `app/engine` 里的自研 loader/executor 计划；原「复用前序项目经验」章节保留为设计渊源与已废弃草案注记，不再作为实施依据。
 - 代码目录调整：`app/engine/` 改为 LangGraph 编排层（`graphs/scene1.py`、`graphs/interview.py`、`state.py`、`nodes/`、`checkpointer.py`）；`app/agent/` 保留 persona registry/loader；Skill 目录与 Validator/聚合/摘要代码不变。
 

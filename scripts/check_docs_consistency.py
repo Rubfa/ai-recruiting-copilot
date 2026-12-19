@@ -43,6 +43,7 @@ FORBIDDEN = [
     ("L2 Redis（仅配置，可选", ()),
     ("Redis 仅作为配置读取的 L2 缓存（可选", ()),
     ("旧项目复用前提（待路径）", ()),
+    ("manifest." + "yaml", ()),  # 旧扩展名已全量迁 JSON，任何出现都视为回退
 ]
 
 # A2. 条件允许：只有“旧称/已废弃/此前”这类历史说明行可提旧名
@@ -75,6 +76,7 @@ REQUIRED = {
         "负例",
         "outbox",
         "aiosqlite",
+        "manifest.json",
     ],
     "docs/adr-001-langgraph.md": [
         "screen:{application_id}:v{run_version}",

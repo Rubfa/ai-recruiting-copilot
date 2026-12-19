@@ -1,0 +1,119 @@
+{
+  "manifest_version": 1,
+  "order": 6,
+  "name": "question-gen",
+  "version": "1.0.0",
+  "scenario": "scenario1",
+  "description": "结构化面试题单草稿（LLM 出题，coverage/hash 由代码计算）",
+  "handler": "_question_gen",
+  "prompt_version": "question-gen@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 4096,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 200000,
+    "max_output_chars": 200000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "job",
+      "parsed_text"
+    ],
+    "properties": {
+      "job": {
+        "type": "object"
+      },
+      "parsed_text": {
+        "type": "string"
+      },
+      "required_gaps": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "gap_texts": {
+        "type": "object"
+      },
+      "evidence_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "question_round": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "set_id": {
+        "type": "string"
+      },
+      "set_version": {
+        "type": "integer"
+      },
+      "config_snapshot": {
+        "type": "object"
+      },
+      "previous_errors": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "question_set",
+      "coverage"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "question_set": {
+        "type": "object",
+        "required": [
+          "id",
+          "job_id",
+          "version",
+          "status",
+          "questions",
+          "coverage_json",
+          "hash"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "coverage_json": {
+            "type": "object"
+          },
+          "hash": {
+            "type": "string"
+          }
+        }
+      },
+      "coverage": {
+        "type": "object"
+      }
+    }
+  }
+}

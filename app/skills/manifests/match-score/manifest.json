@@ -1,0 +1,111 @@
+{
+  "manifest_version": 1,
+  "order": 3,
+  "name": "match-score",
+  "version": "1.0.0",
+  "scenario": "scenario1",
+  "description": "11 维匹配判断：LLM 出维度分与 quote，代码按 rubric 覆盖权重/core 并归一",
+  "handler": "_match_score",
+  "prompt_version": "match-score@v0.1",
+  "deterministic": false,
+  "timeout": 10,
+  "max_tokens": 2048,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 200000,
+    "max_output_chars": 100000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "job",
+      "parsed_text",
+      "profile"
+    ],
+    "properties": {
+      "job": {
+        "type": "object"
+      },
+      "parsed_text": {
+        "type": "string"
+      },
+      "profile": {
+        "type": "object"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "dimensions"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "dimensions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "weight",
+            "core",
+            "score",
+            "quote",
+            "span",
+            "status",
+            "gap",
+            "confidence"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "weight": {
+              "type": "number"
+            },
+            "core": {
+              "type": "boolean"
+            },
+            "score": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "quote": {
+              "type": "string"
+            },
+            "span": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "scored",
+                "insufficient_evidence",
+                "optional_missing"
+              ]
+            },
+            "gap": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

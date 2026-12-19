@@ -264,7 +264,7 @@ flowchart LR
 - **资产结构**
   ```
   config/interview_core.md                         # 共享不变量
-  config/personas/<id>/manifest.yaml               # id / label / version / 描述 / 默认 / 预算覆盖
+  config/personas/<id>/manifest.json               # id / label / version / 描述 / 默认 / 预算覆盖
   config/personas/<id>/persona.md                  # 角色身份、口吻、语气、鼓励语、开场收尾、禁语
   config/personas/<id>/methodology.md              # 表达模板（开场 / 追问措辞 / 澄清 / 收尾）、行为约束、示例（不改动作与评分尺度）
   ```
@@ -298,7 +298,7 @@ flowchart LR
   - **工程保障（P1-5，冻结）**：全链路 async 统一——图用 `ainvoke` / `astream`，配 `AsyncSqliteSaver`（需 `aiosqlite` 依赖）；禁止同步 `SqliteSaver` 配 async 调用混用（会直接报错）；SSE / async 路由不得阻塞事件循环。Checkpointer 与业务表分库为首选（`data/checkpoints.sqlite`），且业务库自身也开 SQLite WAL + `busy_timeout`；`interrupt()` 前不落业务副作用，恢复后按 `decision_id`（场景一）或 `(interview_id, turn_no)`（场景二）幂等写业务表；**外部调用同样幂等**：通知类副作用走 `outbox` + 幂等键，LLM 调用按节点/轮次防重放重复扣费；验收测试真实模拟「kill 进程 → resume」，断言通知只发一次、LLM 调用次数不翻倍；
   - **YAML 不再描述流程、不设自研执行器**；YAML 只保留作配置资产（rubric / persona / prompts / 阈值 / 预算），统一走配置三级缓存。
 - **Skill Registry（P0 静态注册表，按平台 Skill 模块阶段①②）**
-  - Skill 目录：`app/skills/<name>/`，含 `SKILL.md` + `manifest.yaml`（name、version、timeout、max_tokens、input/output schema、required providers、side_effects、limits）+ 实现；
+  - Skill 目录：`app/skills/<name>/`，含 `SKILL.md` + `manifest.json`（Skill manifest 全 JSON；输入/输出 schema 为 JSON Schema；name、version、timeout、max_tokens、input_schema、output_schema、required_providers、side_effects、limits）+ 实现；
   - 场景一 4 个 Skill：`ingest-parse`、`extract-profile`、`match-score`、`question-gen`（`kb-search` 为共享检索，由 `question-gen` 调用）；场景二 Skill：`analyze-answer`、`plan-turn`、`compose-reply`、`evaluate-answer`；确定性校验（`validate-turn-plan`、各类 validator、聚合、锁版）**是代码，不是 Skill**；
   - 统一调用协议：入参 schema 校验 → 身份/权限/预算检查 → 限时执行 → 出参 schema 校验 → 统一返回 `{ok, data, error{code,message,retryable}, evidence_refs[], meta{skill, skill_version, prompt_version, model, latency, tokens}, trace_id}`；`ok:false` 不等于业务成功；退出码与业务结果分离；
   - 本轮快照：每场面试 / 每次运行的 Skill 配置冻结；**不做**市场、Git 同步、工件分发、Pod、agent_env（平台演进阶段的 P2+）。

@@ -1,20 +1,22 @@
 """G4 · Skill manifest 契约测试（P0-G4-1）。
 
 验收点：
-1. 注册表从 manifest.yaml 加载（7 个实际注册 Skill，无空壳），字段与 manifest 一致；
-2. YAML 只走 safe_load，危险 tag（!!python/* / !custom）在加载前被显式拒绝且不执行任何代码；
+1. 注册表从 manifest.json 加载（7 个实际注册 Skill，无空壳），字段与 manifest 一致；
+2. Skill manifest 全 JSON：严格 json.loads 拒绝非法 JSON、重复 key、尾随内容、NaN/Infinity 与非对象顶层；
+   YAML 风格 tag（!!python/* / !custom）在 JSON 下按非法 JSON 直接语法错误拒绝且不执行任何代码；
 3. 非法 manifest（字段/结构/重名/order 冲突/目录名不符/未知 handler/scenario 不符）fail-closed；
 4. 入参/出参 schema 由注册表强制校验（确定性）；
 5. 7 个 Skill 真实走 MockProvider 全链路，出参全部通过 manifest output_schema。
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
+import app.skills.manifest as manifest_module
 from app.core.config import load_config
 from app.providers.llm import MockProvider
 from app.skills import (
@@ -29,7 +31,6 @@ from app.skills import (
     parse_manifest,
     validate_payload,
 )
-from app.skills.manifest import assert_only_safe_yaml_tags
 from app.skills.scenario1 import register_scenario1_skills
 
 pytestmark = [pytest.mark.m0_contract, pytest.mark.unit, pytest.mark.mock]
@@ -113,24 +114,41 @@ def test_registry_loads_exactly_manifest_defined_skills(registry):
 def test_manifest_schema_files_exist_under_expected_dirs():
     root = default_manifest_dir()
     for name in EXPECTED_NAMES:
-        file = root / name / "manifest.yaml"
+        file = root / name / "manifest.json"
         assert file.is_file(), f"缺少 {file}"
         m = parse_manifest(file.read_text(encoding="utf-8"), str(file))
         assert m.name == name
         assert m.handler.startswith("_")
 
 
+def test_default_manifest_dir_only_json_single_source():
+    root = default_manifest_dir()
+    assert sorted(p.parent.name for p in root.glob("*/manifest.json")) == sorted(EXPECTED_NAMES)
+    legacy = "manifest." + "yaml"
+    assert list(root.glob(f"*/{legacy}")) == []
+    assert list(root.glob("*/manifest.yml")) == []
+
+
+def test_all_real_manifests_are_canonical_json():
+    root = default_manifest_dir()
+    for name in EXPECTED_NAMES:
+        file = root / name / "manifest.json"
+        raw = file.read_text(encoding="utf-8")
+        assert raw.endswith("\n")
+        data = json.loads(raw)
+        expected = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        assert raw == expected, f"{file} 不是规范 JSON 格式"
+        assert "//" not in raw and "/*" not in raw
+
+
 def test_registration_is_single_source_from_manifest(monkeypatch, tmp_path):
-    """注册走同一份 manifest：篡改 manifest 字段后注册结果随之变化（不存在硬编码第二份）。"""
-    src = default_manifest_dir() / "ingest-parse" / "manifest.yaml"
-    text = src.read_text(encoding="utf-8").replace(
-        "version: 1.0.0", "version: 9.9.9"
-    ).replace(
-        "description: 解析简历/JD 文本或文件（txt/md/docx/pdf）并标记提示注入（确定性）",
-        "description: manifest 篡改验证",
-    )
+    src = default_manifest_dir() / "ingest-parse" / "manifest.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    data["version"] = "9.9.9"
+    data["description"] = "manifest 篡改验证"
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     (tmp_path / "ingest-parse").mkdir()
-    (tmp_path / "ingest-parse" / "manifest.yaml").write_text(text, encoding="utf-8")
+    (tmp_path / "ingest-parse" / "manifest.json").write_text(text, encoding="utf-8")
     reg = SkillRegistry()
     register_scenario1_skills(reg, tmp_path)
     spec = reg.get("ingest-parse")
@@ -140,7 +158,7 @@ def test_registration_is_single_source_from_manifest(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 2) 危险 YAML tag 拒绝 + safe_load 实测
+# 2) 严格 JSON 解析：非法 JSON / 重复 key / 顶层非对象 / YAML tag 语法错
 # --------------------------------------------------------------------------- #
 _PY_TAG_PAYLOAD = """manifest_version: 1
 order: 1
@@ -159,127 +177,196 @@ output_schema: {type: object}
 """
 
 
-def test_dangerous_python_tag_rejected_without_execution(tmp_path, monkeypatch):
+def test_yaml_payload_rejected_as_json_syntax_without_execution(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ManifestError) as ei:
         parse_manifest(_PY_TAG_PAYLOAD, "evil.yaml")
-    assert ei.value.code == "DANGEROUS_YAML_TAG"
+    assert ei.value.code == "JSON_PARSE_ERROR"
     assert not (tmp_path / "PWNED_MARKER").exists()
 
 
-def test_yaml_safe_load_itself_rejects_python_tag():
-    """实测：直接 yaml.safe_load 同样拒绝（不允许 Loader/UnsafeLoader 兜底）。"""
-    with pytest.raises(yaml.YAMLError):
-        yaml.safe_load(_PY_TAG_PAYLOAD)
+def test_dangerous_yaml_tag_string_in_json_is_inert_data(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = _sample_data()
+    data["description"] = "!!python/object/apply:os.system ['echo pwned > PWNED_MARKER']"
+    m = parse_manifest(json.dumps(data, ensure_ascii=False), "plain.json")
+    assert m.description.startswith("!!python/object/apply")
+    assert not (tmp_path / "PWNED_MARKER").exists()
 
 
 @pytest.mark.parametrize(
     "bad_text",
     [
-        "description: !custom_tag value\n",
-        "description: !!python/name:os.system\n",
-        "description: !!python/module:os\n",
-        "description: !<tag:yaml.org,2002:python/object/apply:os.system> ['echo x']\n",
+        '{"a": !custom_tag value}',
+        '{"a": !!python/name:os.system}',
+        '{"a": !!python/module:os}',
+        '{"a": !<tag:yaml.org,2002:python/object/apply:os.system> ["echo x"]}',
     ],
 )
-def test_non_whitelisted_tags_rejected(bad_text):
+def test_non_json_yaml_style_tags_rejected(bad_text):
     with pytest.raises(ManifestError) as ei:
-        assert_only_safe_yaml_tags(bad_text, "bad.yaml")
-    assert ei.value.code == "DANGEROUS_YAML_TAG"
+        parse_manifest(bad_text, "bad.json")
+    assert ei.value.code == "JSON_PARSE_ERROR"
 
 
-def test_core_yaml_tags_allowed():
-    assert_only_safe_yaml_tags("a: !!str hello\nb: !!int 3\nc: !!bool true\nd: !!null ''\n", "ok.yaml")
-    m = parse_manifest(
-        """manifest_version: 1
-order: 1
-name: core-tags
-version: !!str 1.0.0
-description: !!str 核心 tag 允许
-handler: _ingest_parse
-timeout: 10
-max_tokens: 512
-required_providers: []
-side_effects: []
-limits: {max_input_chars: 1000, max_output_chars: 1000}
-input_schema: {type: object}
-output_schema: {type: object}
-""",
-        "core-tags.yaml",
-    )
+def test_manifest_module_no_longer_depends_on_yaml_loader():
+    assert not hasattr(manifest_module, "assert_only_safe_yaml_tags")
+    assert not hasattr(manifest_module, "safe_load_yaml")
+    src = Path(manifest_module.__file__).read_text(encoding="utf-8")
+    assert "yaml" not in src.lower()
+    assert "json.loads" in src
+
+
+def test_json_syntax_error_maps_to_structured_error():
+    with pytest.raises(ManifestError) as ei:
+        parse_manifest('{"name": [unclosed', "broken.json")
+    assert ei.value.code == "JSON_PARSE_ERROR"
+    assert "broken.json" in ei.value.message
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        "",
+        "   ",
+        "name: [unclosed\n",
+        '{"name": ',
+        '{"a": 1} {"b": 2}',
+        '{"a": 1} trailing',
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": "line\nbreak"}',
+    ],
+)
+def test_invalid_json_syntax_rejected(bad_text):
+    with pytest.raises(ManifestError) as ei:
+        parse_manifest(bad_text, "bad.json")
+    assert ei.value.code == "JSON_PARSE_ERROR"
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        '{"manifest_version": 1, "manifest_version": 1}',
+        '{"name": "a", "order": 1, "order": 2}',
+        '{"name": "a", "input_schema": {"type": "object", "type": "object"}}',
+        '{"a": {"b": 1, "b": 2}}',
+    ],
+)
+def test_duplicate_json_keys_rejected(bad_json):
+    with pytest.raises(ManifestError) as ei:
+        parse_manifest(bad_json, "dup.json")
+    assert ei.value.code == "JSON_PARSE_ERROR"
+    assert "重复 key" in ei.value.message
+
+
+@pytest.mark.parametrize("bad_text", ["[]", '["a"]', '"str"', "123", "null", "true"])
+def test_top_level_non_object_rejected(bad_text):
+    with pytest.raises(ManifestError) as ei:
+        parse_manifest(bad_text, "nonobj.json")
+    assert ei.value.code == "MANIFEST_INVALID"
+    assert "顶层必须是对象" in ei.value.message
+
+
+def test_trailing_whitespace_and_valid_json_accepted():
+    data = _sample_data()
+    text = "\n  " + json.dumps(data, ensure_ascii=False, indent=2) + "\n\n"
+    m = parse_manifest(text, "ok.json")
+    assert m.name == "sample-skill"
     assert m.version == "1.0.0"
-    assert m.description == "核心 tag 允许"
-
-
-def test_yaml_syntax_error_maps_to_structured_error():
-    with pytest.raises(ManifestError) as ei:
-        parse_manifest("name: [unclosed\n", "broken.yaml")
-    assert ei.value.code == "YAML_PARSE_ERROR"
 
 
 # --------------------------------------------------------------------------- #
 # 3) 非法 manifest fail-closed
 # --------------------------------------------------------------------------- #
-_VALID_TEXT = """manifest_version: 1
-order: 1
-name: sample-skill
-version: 1.0.0
-scenario: scenario1
-description: 样例 skill
-handler: _ingest_parse
-prompt_version: deterministic
-deterministic: true
-timeout: 10
-max_tokens: 512
-required_providers: []
-side_effects: [read_file]
-limits:
-  max_input_chars: 500000
-  max_output_chars: 500000
-input_schema:
-  type: object
-  required: [text]
-  properties:
-    text: {type: string}
-output_schema:
-  type: object
-  required: [ok]
-  properties:
-    ok: {type: boolean}
-"""
+_VALID_DATA: dict[str, Any] = {
+    "manifest_version": 1,
+    "order": 1,
+    "name": "sample-skill",
+    "version": "1.0.0",
+    "scenario": "scenario1",
+    "description": "样例 skill",
+    "handler": "_ingest_parse",
+    "prompt_version": "deterministic",
+    "deterministic": True,
+    "timeout": 10,
+    "max_tokens": 512,
+    "required_providers": [],
+    "side_effects": ["read_file"],
+    "limits": {"max_input_chars": 500000, "max_output_chars": 500000},
+    "input_schema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {"text": {"type": "string"}},
+    },
+    "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}},
+    },
+}
+_VALID_TEXT = json.dumps(_VALID_DATA, ensure_ascii=False, indent=2) + "\n"
+
+
+def _sample_data() -> dict[str, Any]:
+    return json.loads(json.dumps(_VALID_DATA))  # 深拷贝，避免用例间互相污染
 
 
 def test_valid_sample_manifest_parses():
-    m = parse_manifest(_VALID_TEXT, "sample.yaml")
+    m = parse_manifest(_VALID_TEXT, "sample.json")
     assert m.name == "sample-skill"
     assert m.input_schema["required"] == ["text"]
 
 
+def _drop(key: str):
+    def mutate(d: dict[str, Any]) -> None:
+        d.pop(key, None)
+
+    return mutate
+
+
+def _set(key: str, value: Any):
+    def mutate(d: dict[str, Any]) -> None:
+        d[key] = value
+
+    return mutate
+
+
+def _nested(section: str, key: str, value: Any):
+    def mutate(d: dict[str, Any]) -> None:
+        d[section][key] = value
+
+    return mutate
+
+
 @pytest.mark.parametrize(
-    ("old", "new", "code"),
+    ("mutate", "code"),
     [
-        ("name: sample-skill\n", "", "MANIFEST_INVALID"),
-        ("version: 1.0.0\n", "", "MANIFEST_INVALID"),
-        ("manifest_version: 1\n", "manifest_version: 2\n", "MANIFEST_INVALID"),
-        ("order: 1\n", "order: 1\nextra_field: boom\n", "MANIFEST_INVALID"),
-        ("handler: _ingest_parse\n", "handler: os.system\n", "MANIFEST_INVALID"),
-        ("name: sample-skill\n", "name: Bad_Name\n", "MANIFEST_INVALID"),
-        ("text: {type: string}\n", "text: {type: string, pattern: '.*'}\n", "MANIFEST_INVALID_SCHEMA"),
-        ("input_schema:\n  type: object\n", "input_schema:\n  type: array\n", "MANIFEST_INVALID_SCHEMA"),
-        ("  required: [text]\n", "  required: text\n", "MANIFEST_INVALID_SCHEMA"),
+        (_drop("name"), "MANIFEST_INVALID"),
+        (_drop("version"), "MANIFEST_INVALID"),
+        (_set("manifest_version", 2), "MANIFEST_INVALID"),
+        (_set("extra_field", "boom"), "MANIFEST_INVALID"),
+        (_set("handler", "os.system"), "MANIFEST_INVALID"),
+        (_set("name", "Bad_Name"), "MANIFEST_INVALID"),
+        (_nested("input_schema", "properties", {"text": {"type": "string", "pattern": ".*"}}), "MANIFEST_INVALID_SCHEMA"),
+        (_set("input_schema", {"type": "array"}), "MANIFEST_INVALID_SCHEMA"),
+        (_nested("input_schema", "required", "text"), "MANIFEST_INVALID_SCHEMA"),
     ],
 )
-def test_invalid_manifest_rejected_with_structured_code(old, new, code):
-    text = _VALID_TEXT.replace(old, new, 1)
+def test_invalid_manifest_rejected_with_structured_code(mutate, code):
+    data = _sample_data()
+    mutate(data)
+    text = json.dumps(data, ensure_ascii=False)
     with pytest.raises(ManifestError) as ei:
-        parse_manifest(text, "bad.yaml")
+        parse_manifest(text, "bad.json")
     assert ei.value.code == code
 
 
 def _write_manifest(root: Path, dirname: str, text: str) -> None:
     d = root / dirname
     d.mkdir(parents=True, exist_ok=True)
-    (d / "manifest.yaml").write_text(text, encoding="utf-8")
+    (d / "manifest.json").write_text(text, encoding="utf-8")
 
 
 def test_manifest_dir_rejects_name_mismatch(tmp_path):
@@ -291,7 +378,9 @@ def test_manifest_dir_rejects_name_mismatch(tmp_path):
 
 def test_manifest_dir_rejects_duplicate_order(tmp_path):
     _write_manifest(tmp_path, "sample-skill", _VALID_TEXT)
-    other = _VALID_TEXT.replace("name: sample-skill", "name: other-skill")
+    data = _sample_data()
+    data["name"] = "other-skill"
+    other = json.dumps(data, ensure_ascii=False, indent=2) + chr(10)
     _write_manifest(tmp_path, "other-skill", other)
     with pytest.raises(ManifestError) as ei:
         load_manifests_dir(tmp_path)
@@ -308,20 +397,24 @@ def test_manifest_dir_rejects_empty_and_missing(tmp_path):
 
 
 def test_register_rejects_unknown_handler_and_wrong_scenario(tmp_path):
+    bad_handler = _sample_data()
+    bad_handler["handler"] = "_no_such_handler"
     _write_manifest(
         tmp_path,
         "sample-skill",
-        _VALID_TEXT.replace("handler: _ingest_parse", "handler: _no_such_handler"),
+        json.dumps(bad_handler, ensure_ascii=False, indent=2) + chr(10),
     )
     with pytest.raises(ManifestError) as ei:
         register_scenario1_skills(SkillRegistry(), tmp_path)
     assert ei.value.code == "MANIFEST_HANDLER_MISSING"
 
     tmp2 = tmp_path / "s2"
+    wrong_scenario = _sample_data()
+    wrong_scenario["scenario"] = "scenario2"
     _write_manifest(
         tmp2,
         "sample-skill",
-        _VALID_TEXT.replace("scenario: scenario1", "scenario: scenario2"),
+        json.dumps(wrong_scenario, ensure_ascii=False, indent=2) + chr(10),
     )
     with pytest.raises(ManifestError) as ei2:
         register_scenario1_skills(SkillRegistry(), tmp2)
@@ -332,20 +425,19 @@ def test_register_rejects_unknown_handler_and_wrong_scenario(tmp_path):
 # 3b) P0-G4-1 必填资源字段：timeout/max_tokens/required_providers/side_effects/limits
 # --------------------------------------------------------------------------- #
 _REQUIRED_RESOURCE_FIELDS = [
-    ("timeout", "timeout: 10@@"),
-    ("max_tokens", "max_tokens: 512@@"),
-    ("required_providers", "required_providers: []@@"),
-    ("side_effects", "side_effects: [read_file]@@"),
-    ("limits", "limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@"),
+    ("timeout", _drop("timeout")),
+    ("max_tokens", _drop("max_tokens")),
+    ("required_providers", _drop("required_providers")),
+    ("side_effects", _drop("side_effects")),
+    ("limits", _drop("limits")),
 ]
-_REQUIRED_RESOURCE_FIELDS = [(f, b.replace("@@", chr(10))) for f, b in _REQUIRED_RESOURCE_FIELDS]
 
 
-@pytest.mark.parametrize(("field", "block"), _REQUIRED_RESOURCE_FIELDS)
-def test_missing_required_manifest_field_fails_with_skill_and_field(tmp_path, field, block):
-    # 缺任一必填资源字段 → 注册失败，且错误消息同时指出 skill 名与字段名
-    assert block in _VALID_TEXT
-    text = _VALID_TEXT.replace(block, "", 1)
+@pytest.mark.parametrize(("field", "mutate"), _REQUIRED_RESOURCE_FIELDS)
+def test_missing_required_manifest_field_fails_with_skill_and_field(tmp_path, field, mutate):
+    data = _sample_data()
+    mutate(data)
+    text = json.dumps(data, ensure_ascii=False)
     assert text != _VALID_TEXT
     root = tmp_path / "missing"
     _write_manifest(root, "sample-skill", text)
@@ -355,7 +447,7 @@ def test_missing_required_manifest_field_fails_with_skill_and_field(tmp_path, fi
     assert "sample-skill" in ei.value.message
     assert field in ei.value.message
     with pytest.raises(ManifestError) as ei2:
-        parse_manifest(text, "app/skills/manifests/sample-skill/manifest.yaml")
+        parse_manifest(text, "app/skills/manifests/sample-skill/manifest.json")
     assert ei2.value.code == "MANIFEST_INVALID"
     assert "sample-skill" in ei2.value.message and field in ei2.value.message
 
@@ -382,37 +474,34 @@ def test_all_real_manifests_have_required_resource_fields():
 
 
 _RESOURCE_TYPE_ERRORS = [
-    ("timeout: 10@@", "timeout: 0@@"),
-    ("timeout: 10@@", "timeout: -1@@"),
-    ("timeout: 10@@", "timeout: abc@@"),
-    ("max_tokens: 512@@", "max_tokens: 0@@"),
-    ("max_tokens: 512@@", "max_tokens: -5@@"),
-    ("max_tokens: 512@@", "max_tokens: many@@"),
-    ("max_tokens: 512@@", "max_tokens: [512]@@"),
-    ("required_providers: []@@", "required_providers: [123]@@"),
-    ("required_providers: []@@", "required_providers: {}@@"),
-    ("side_effects: [read_file]@@", "side_effects: [rm_rf]@@"),
-    ("side_effects: [read_file]@@", "side_effects: [read_file, read_file]@@"),
-    ("side_effects: [read_file]@@", "side_effects: read_file@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits:@@  max_input_chars: 500000@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits:@@  max_input_chars: 0@@  max_output_chars: 500000@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits:@@  max_input_chars: abc@@  max_output_chars: 500000@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits:@@  max_input_chars: 500000@@  max_output_chars: true@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits: []@@"),
-    ("limits:@@  max_input_chars: 500000@@  max_output_chars: 500000@@", "limits: {}@@"),
-]
-_RESOURCE_TYPE_ERRORS = [
-    (a.replace("@@", chr(10)), b.replace("@@", chr(10))) for a, b in _RESOURCE_TYPE_ERRORS
+    ("timeout", 0),
+    ("timeout", -1),
+    ("timeout", "abc"),
+    ("max_tokens", 0),
+    ("max_tokens", -5),
+    ("max_tokens", "many"),
+    ("max_tokens", [512]),
+    ("required_providers", [123]),
+    ("required_providers", {}),
+    ("side_effects", ["rm_rf"]),
+    ("side_effects", ["read_file", "read_file"]),
+    ("side_effects", "read_file"),
+    ("limits", {"max_input_chars": 500000}),
+    ("limits", {"max_input_chars": 0, "max_output_chars": 500000}),
+    ("limits", {"max_input_chars": "abc", "max_output_chars": 500000}),
+    ("limits", {"max_input_chars": 500000, "max_output_chars": True}),
+    ("limits", []),
+    ("limits", {}),
 ]
 
 
-@pytest.mark.parametrize(("old", "new"), _RESOURCE_TYPE_ERRORS)
-def test_manifest_resource_fields_type_errors_rejected(old, new):
-    assert old in _VALID_TEXT
-    text = _VALID_TEXT.replace(old, new, 1)
-    assert text != _VALID_TEXT
+@pytest.mark.parametrize(("field", "value"), _RESOURCE_TYPE_ERRORS)
+def test_manifest_resource_fields_type_errors_rejected(field, value):
+    data = _sample_data()
+    data[field] = value
+    text = json.dumps(data, ensure_ascii=False)
     with pytest.raises(ManifestError) as ei:
-        parse_manifest(text, "bad-resource.yaml")
+        parse_manifest(text, "bad-resource.json")
     assert ei.value.code == "MANIFEST_INVALID"
     assert "sample-skill" in ei.value.message
 
@@ -638,9 +727,9 @@ def test_register_rejects_invalid_version_with_skill_name(bad_version: str) -> N
 
 @pytest.mark.parametrize("bad_version", ["", "1", "1.2", "v1.0.0", "1.0.0.0"])
 def test_manifest_rejects_invalid_version_field(bad_version: str) -> None:
-    data = yaml.safe_load((default_manifest_dir() / "ingest-parse" / "manifest.yaml").read_text(encoding="utf-8"))
+    data = json.loads((default_manifest_dir() / "ingest-parse" / "manifest.json").read_text(encoding="utf-8"))
     data["version"] = bad_version
-    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    text = json.dumps(data, ensure_ascii=False)
     with pytest.raises(ManifestError) as ei:
-        parse_manifest(text, "bad-version.yaml")
+        parse_manifest(text, "bad-version.json")
     assert "version" in str(ei.value)

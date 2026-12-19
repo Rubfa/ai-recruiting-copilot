@@ -798,7 +798,7 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
 # 注册
 # --------------------------------------------------------------------------- #
 def manifest_to_spec(manifest: SkillManifest, handler: SkillHandler) -> SkillSpec:
-    """把 manifest.yaml 转为注册用的 SkillSpec（单一真源：注册字段与 schema 全部来自 manifest）。"""
+    """把 manifest.json 转为注册用的 SkillSpec（单一真源：注册字段与 schema 全部来自 manifest）。"""
     return SkillSpec(
         name=manifest.name,
         version=manifest.version,
@@ -813,7 +813,7 @@ def manifest_to_spec(manifest: SkillManifest, handler: SkillHandler) -> SkillSpe
 
 
 def register_scenario1_skills(registry: SkillRegistry, manifests_dir: Any = None) -> SkillRegistry:
-    """从 `app/skills/manifests/*/manifest.yaml` 加载并注册场景一 skill（禁止硬编码第二份注册表）。
+    """从 `app/skills/manifests/*/manifest.json` 加载并注册场景一 skill（禁止硬编码第二份注册表）。
 
     fail-closed：manifest 非法 / 目录名不符 / 重复 name / handler 缺失或不可调用 / scenario 不符 → ManifestError。
     """

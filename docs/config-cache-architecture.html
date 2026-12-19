@@ -431,7 +431,7 @@
           <tr><td><code>core:interview</code></td><td><code>core</code> · <code>config/interview_core.md</code></td><td>面试核心不变量（锁题单、证据回验、预算、红线）</td><td>3min / 30d</td></tr>
           <tr><td><code>persona:strict_tech_director</code></td><td><code>persona</code> · <code>config/personas/&lt;id&gt;/</code></td><td>manifest + persona.md + methodology.md 编译结果</td><td>3min / 30d</td></tr>
           <tr><td><code>prompt:match_score:3</code></td><td><code>prompt</code> · <code>prompts/&lt;name&gt;.jinja2</code></td><td>front-matter（版本 / 模型 / 变更记录）+ 模板正文 + render hash</td><td>3min / 30d</td></tr>
-          <tr><td><code>skill:question-gen</code></td><td><code>skill</code> · <code>config/skills/&lt;key&gt;/manifest.yaml</code></td><td>Skill manifest：版本 / 超时 / schema / 权限 / 限额</td><td>3min / 30d</td></tr>
+          <tr><td><code>skill:question-gen</code></td><td><code>skill</code> · <code>config/skills/&lt;key&gt;/manifest.json</code></td><td>Skill manifest：版本 / 超时 / schema / 权限 / 限额</td><td>3min / 30d</td></tr>
           <tr><td><code>settings:global</code></td><td><code>settings</code> · <code>config/settings.yaml</code></td><td>非密钥运行开关：模型路由名、重试次数、追问默认预算、功能开关</td><td>3min / 30d</td></tr>
           <tr><td><code>bundle:scene1</code></td><td>聚合 key（由多个 kind 版本组装）</td><td>match_11d + 引用的 prompts + skills 版本集 + bundle_hash（图结构为代码，不进缓存）</td><td>3min / 30d</td></tr>
           <tr><td><code>bundle:persona:&lt;id&gt;</code></td><td>聚合 key（由多个 kind 版本组装）</td><td>core:interview + persona/&lt;id&gt; + 面试 prompts + settings 版本集 + bundle_hash</td><td>3min / 30d</td></tr>
