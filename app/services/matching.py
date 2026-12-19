@@ -132,22 +132,9 @@ def make_evidence_id(doc_id: str, field: str, start: int, end: int) -> str:
     return f"ev:{doc_id}:{field}:{start}:{end}"
 
 
-def verify_evidence(
-    parsed_text: str,
-    quote: str,
-    doc_id: str,
-    field: str = "",
-    evidence_id: str | None = None,
-) -> EvidenceSpan | None:
-    """回验 quote。命中返回 EvidenceSpan（char_start/char_end/sha256 指向原文），否则 None。
-
-    - quote 为空 / 规范化后为空 → None
-    - 规范化空白后做子串匹配；ASCII 词边界做左右保护，CJK 不做词边界限制
-    - EvidenceSpan.quote 为原文切片（verbatim），不是规范化后的文本
-    """
-    if not quote or not quote.strip():
-        return None
-    norm_text, starts, ends = _normalize_with_map(parsed_text)
+def _locate_quote(text: str, quote: str) -> tuple[int, int] | None:
+    """在 text 中定位 quote（空白规范化匹配），返回原文 [start, end) 区间或 None。"""
+    norm_text, starts, ends = _normalize_with_map(text)
     norm_quote = " ".join(quote.split())
     search_from = 0
     while True:
@@ -163,19 +150,47 @@ def verify_evidence(
         if _is_ascii_word(last) and end_idx + 1 < len(norm_text) and _is_ascii_word(norm_text[end_idx + 1]):
             right_ok = False
         if left_ok and right_ok:
-            orig_start = starts[idx]
-            orig_end = ends[end_idx]
-            raw = parsed_text[orig_start:orig_end]
-            return EvidenceSpan(
-                evidence_id=evidence_id or make_evidence_id(doc_id, field, orig_start, orig_end),
-                doc_id=doc_id,
-                field=field,
-                quote=raw,
-                char_start=orig_start,
-                char_end=orig_end,
-                sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
-            )
+            return starts[idx], ends[end_idx]
         search_from = idx + 1
+
+
+def verify_evidence(
+    parsed_text: str,
+    quote: str,
+    doc_id: str,
+    field: str = "",
+    evidence_id: str | None = None,
+    *,
+    redacted_text: str | None = None,
+) -> EvidenceSpan | None:
+    """回验 quote。命中返回 EvidenceSpan（char_start/char_end/sha256 指向原文），否则 None。
+
+    - quote 为空 / 规范化后为空 → None
+    - 先在原文 parsed_text 中做子串匹配；未命中且提供等长 redacted_text（LLM 视图）时，
+      在 redacted_text 中定位同一 quote，再用**相同 offset** 切原文 parsed_text。
+      因为脱敏视图等长（app.services.pii），偏移不会漂移；EvidenceSpan.quote 始终是原文切片。
+    - 规范化空白后做子串匹配；ASCII 词边界做左右保护，CJK 不做词边界限制
+    - EvidenceSpan.quote 为原文切片（verbatim），不是规范化后的文本
+    """
+    if not quote or not quote.strip():
+        return None
+    located = _locate_quote(parsed_text, quote)
+    if located is None:
+        if redacted_text and len(redacted_text) == len(parsed_text):
+            located = _locate_quote(redacted_text, quote)
+        if located is None:
+            return None
+    orig_start, orig_end = located
+    raw = parsed_text[orig_start:orig_end]
+    return EvidenceSpan(
+        evidence_id=evidence_id or make_evidence_id(doc_id, field, orig_start, orig_end),
+        doc_id=doc_id,
+        field=field,
+        quote=raw,
+        char_start=orig_start,
+        char_end=orig_end,
+        sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+    )
 
 
 # --------------------------------------------------------------------------- #

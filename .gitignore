@@ -3,6 +3,7 @@
 *.env.local
 # 临时草稿 / 本地代理工作区
 .tmp_learn/
+.m0_accept_tmp/
 .idea/
 # 运行期数据与缓存
 data/

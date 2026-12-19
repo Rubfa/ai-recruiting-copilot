@@ -1,8 +1,12 @@
-"""环境变量设置（仅从 .env / 进程环境读取；密钥不写日志、不进缓存）。"""
+"""环境变量设置（仅从 .env / 进程环境读取；密钥不写日志、不进缓存）。
+
+新增 LLM_* / MINIO_* 字段均有默认值，保持 M0 测试里 `Settings(...)` 的既有构造方式兼容。
+密钥字段（llm_api_key / minio_secret_key）只保存在 Settings，不进入日志、配置快照或 config_items。
+"""
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.domain.enums import LLMMode
@@ -25,6 +29,26 @@ def _load_dotenv(path: Path) -> None:
             os.environ[key] = value
 
 
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} 非法: {raw!r}（需要数字）") from exc
+
+
+def _env_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} 非法: {raw!r}（需要整数）") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     llm_mode: LLMMode
@@ -34,6 +58,18 @@ class Settings:
     local_object_dir: str
     redis_url: str | None
     config_dir: Path
+    # ---- M1 新增（均带默认值，保持旧构造兼容；密钥字段 repr=False）----
+    llm_base_url: str | None = None
+    llm_api_key: str = field(default="", repr=False)
+    llm_model: str | None = None
+    llm_timeout_seconds: float | None = None
+    llm_max_retries: int | None = None
+    llm_json_repair_max: int | None = None
+    minio_endpoint: str | None = None
+    minio_access_key: str | None = None
+    minio_secret_key: str | None = field(default=None, repr=False)
+    minio_bucket: str = "recruit"
+    minio_secure: bool = False
 
     @property
     def business_db_path(self) -> Path:
@@ -61,4 +97,15 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         local_object_dir=os.environ.get("LOCAL_OBJECT_DIR", "data/objects"),
         redis_url=os.environ.get("REDIS_URL") or None,
         config_dir=Path(os.environ.get("CONFIG_DIR", str(REPO_ROOT / "config"))),
+        llm_base_url=os.environ.get("LLM_BASE_URL") or None,
+        llm_api_key=os.environ.get("LLM_API_KEY") or "",
+        llm_model=os.environ.get("LLM_MODEL") or None,
+        llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS"),
+        llm_max_retries=_env_int("LLM_MAX_RETRIES"),
+        llm_json_repair_max=_env_int("LLM_JSON_REPAIR_MAX"),
+        minio_endpoint=os.environ.get("MINIO_ENDPOINT") or None,
+        minio_access_key=os.environ.get("MINIO_ACCESS_KEY") or None,
+        minio_secret_key=os.environ.get("MINIO_SECRET_KEY") or None,
+        minio_bucket=os.environ.get("MINIO_BUCKET") or "recruit",
+        minio_secure=(os.environ.get("MINIO_SECURE") or "").strip().lower() in ("1", "true", "yes"),
     )

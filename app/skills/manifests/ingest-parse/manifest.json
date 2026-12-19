@@ -64,7 +64,10 @@
       "sha256",
       "status",
       "injection_hits",
-      "page_count"
+      "page_count",
+      "llm_redacted_text",
+      "pii_spans",
+      "error"
     ],
     "additionalProperties": false,
     "properties": {
@@ -91,6 +94,36 @@
       },
       "page_count": {
         "type": "integer"
+      },
+      "llm_redacted_text": {
+        "type": "string"
+      },
+      "pii_spans": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "error": {
+        "type": "string"
       }
     }
   }

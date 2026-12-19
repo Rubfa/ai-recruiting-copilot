@@ -7,6 +7,8 @@
   （job / parsed_text / profile / rubric / required_gaps），quote 只能取自当次 parsed_text；
   证据回验、repair/downgrade、聚合、validator 与真实模式完全同一条链路。
 - 所有 Mock 结果显式标 mode=mock；real 模式缺 Key 在创建期显式报错，禁止静默回退 Mock。
+- real 模式：HTTP 错误/超时/非 JSON/缺字段 → json_repair 修复重试 ≤ json_repair_max 后
+  显式抛出结构化 LLMProviderError；绝不静默回退 Mock。
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
+from app.core.redaction import redact_text
 from app.domain.enums import LLMMode
 
 
@@ -41,11 +44,13 @@ class LLMRequest:
       blue_team_review / draft_questions / supplement_questions）。
     - input_data：结构化输入（Mock 的唯一输入来源；真实模式下与 messages 同源）。
     - messages：真实模式发送的对话消息（system + user）。
+    - expected_keys：真实模式期望 JSON 顶层必须包含的字段；缺失触发修复重试，仍缺则 LLM_BAD_SCHEMA。
     """
 
     purpose: str
     input_data: dict[str, Any] = field(default_factory=dict)
     messages: list[dict[str, str]] = field(default_factory=list)
+    expected_keys: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -54,6 +59,7 @@ class LLMResponse:
     model: str
     tokens: int = 0
     mode: LLMMode = LLMMode.MOCK
+    repaired: bool = False
 
 
 @runtime_checkable
@@ -97,7 +103,7 @@ class MockProvider:
 
 
 class OpenAICompatibleProvider:
-    """OpenAI 兼容 Chat Completions 实现（M0 只完成接线与错误口径，不联网测试）。"""
+    """OpenAI 兼容 Chat Completions 实现（M1：真实接线 + 修复重试 + 可注入测试 transport）。"""
 
     mode: LLMMode = LLMMode.REAL
 
@@ -109,6 +115,9 @@ class OpenAICompatibleProvider:
         model: str = "gpt-4o-mini",
         timeout_seconds: float = 60.0,
         max_retries: int = 2,
+        json_repair_max: int = 2,
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ProviderConfigError(
@@ -119,57 +128,133 @@ class OpenAICompatibleProvider:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.max_retries = max(0, int(max_retries))
+        self.json_repair_max = max(0, int(json_repair_max))
+        self._transport = transport
+        self._injected_client = client
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        url = f"{self.base_url}/chat/completions"
-        body: dict[str, Any] = {
+    def _build_body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        return {
             "model": self.model,
-            "messages": request.messages
-            or [
-                {"role": "system", "content": "你是招聘辅助模型，只输出严格 JSON，不编造原文中不存在的事实。"},
-                {"role": "user", "content": json.dumps(request.input_data, ensure_ascii=False, default=str)},
-            ],
+            "messages": messages,
             "temperature": 0,
             "response_format": {"type": "json_object"},
         }
-        last_err: Exception | None = None
-        for _ in range(self.max_retries + 1):
-            try:
-                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+
+    async def _post(self, messages: list[dict[str, str]]) -> tuple[str, str, int]:
+        """发送一次请求，返回 (content, model, tokens)；HTTP/网络错误映射为结构化错误。"""
+        url = f"{self.base_url}/chat/completions"
+        body = self._build_body(messages)
+        try:
+            if self._injected_client is not None:
+                resp = await self._injected_client.post(url, headers=self._headers(), json=body)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout_seconds, transport=self._transport
+                ) as client:
                     resp = await client.post(url, headers=self._headers(), json=body)
-                if resp.status_code >= 400:
-                    raise LLMProviderError(
-                        "LLM_HTTP_ERROR",
-                        f"LLM HTTP {resp.status_code}: {resp.text[:300]}",
-                        retryable=resp.status_code in (408, 429, 500, 502, 503, 504),
-                    )
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                if not isinstance(content, str) or not content.strip():
-                    raise LLMProviderError("LLM_EMPTY_OUTPUT", "LLM 返回空内容", retryable=True)
-                # 校验为 JSON 对象（schema 校验由 skill 负责）
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "LLM_TIMEOUT",
+                f"LLM 请求超时（{self.timeout_seconds}s）: {type(exc).__name__}",
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError(
+                "LLM_CALL_FAILED",
+                f"LLM 网络调用失败: {type(exc).__name__}: {redact_text(str(exc), 200)}",
+                retryable=True,
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise LLMProviderError(
+                "LLM_HTTP_ERROR",
+                f"LLM HTTP {resp.status_code}: {redact_text(resp.text[:300], 300)}",
+                retryable=resp.status_code in (408, 429, 500, 502, 503, 504),
+            )
+        try:
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+            usage = data.get("usage") or {}
+            model_name = str(data.get("model") or self.model)
+            tokens = int(usage.get("total_tokens") or 0)
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise LLMProviderError(
+                "LLM_BAD_RESPONSE",
+                f"LLM 响应体结构非法（缺少 choices[0].message.content）: {type(exc).__name__}",
+                retryable=True,
+            ) from exc
+        if not isinstance(content, str) or not content.strip():
+            raise LLMProviderError("LLM_EMPTY_OUTPUT", "LLM 返回空内容", retryable=True)
+        return content, model_name, tokens
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        messages: list[dict[str, str]] = [
+            dict(m) for m in request.messages
+        ] or [
+            {"role": "system", "content": "你是招聘辅助模型，只输出严格 JSON，不编造原文中不存在的事实。"},
+            {"role": "user", "content": json.dumps(request.input_data, ensure_ascii=False, default=str)},
+        ]
+
+        http_attempt = 0
+        repair_used = 0
+        while True:
+            try:
+                content, model_name, tokens = await self._post(messages)
+            except LLMProviderError as exc:
+                # 仅可重试错误按 max_retries 重试；401/403 等立即显式失败
+                if exc.retryable and http_attempt < self.max_retries:
+                    http_attempt += 1
+                    continue
+                raise
+
+            err: LLMProviderError | None = None
+            try:
                 parsed = json.loads(content)
+            except (json.JSONDecodeError, TypeError):
+                err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是合法 JSON", retryable=True)
+            else:
                 if not isinstance(parsed, dict):
-                    raise LLMProviderError("LLM_BAD_JSON", "LLM 输出不是 JSON 对象", retryable=True)
-                usage = data.get("usage") or {}
+                    err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是 JSON 对象", retryable=True)
+                else:
+                    missing = [k for k in request.expected_keys if k not in parsed]
+                    if missing:
+                        err = LLMProviderError(
+                            "LLM_BAD_SCHEMA",
+                            f"LLM 输出缺少必需字段: {', '.join(missing)}",
+                            retryable=True,
+                        )
+
+            if err is None:
                 return LLMResponse(
                     content=content,
-                    model=str(data.get("model") or self.model),
-                    tokens=int(usage.get("total_tokens") or 0),
+                    model=model_name,
+                    tokens=tokens,
                     mode=self.mode,
+                    repaired=repair_used > 0,
                 )
-            except LLMProviderError as exc:
-                last_err = exc
-                if not exc.retryable:
-                    raise
-            except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
-                last_err = LLMProviderError("LLM_CALL_FAILED", f"LLM 调用/解析失败: {exc}", retryable=True)
-        if isinstance(last_err, LLMProviderError):
-            raise last_err
-        raise LLMProviderError("LLM_CALL_FAILED", f"LLM 调用失败: {last_err}", retryable=False)
+
+            # 非 JSON / 缺字段 → 携带修复指令重试（≤ json_repair_max）；仍失败则显式抛错
+            if repair_used >= self.json_repair_max:
+                raise err
+            repair_used += 1
+            if err.code == "LLM_BAD_SCHEMA" and request.expected_keys:
+                repair_hint = (
+                    f"上一次输出无法通过 JSON 校验（{err.code}: {err.message}）。"
+                    f"请只输出一个合法 JSON 对象，且顶层必须包含字段：{', '.join(request.expected_keys)}；"
+                    "不要输出 Markdown 代码围栏、解释文字或额外内容。"
+                )
+            else:
+                repair_hint = (
+                    "上一次输出无法解析为 JSON 对象。请只输出一个合法 JSON 对象，"
+                    "不要输出 Markdown 代码围栏、解释文字或额外内容。"
+                )
+            messages = messages + [
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": repair_hint},
+            ]
 
 
 def create_provider(
@@ -180,6 +265,9 @@ def create_provider(
     model: str | None = None,
     timeout_seconds: float = 60.0,
     max_retries: int = 2,
+    json_repair_max: int = 2,
+    transport: httpx.AsyncBaseTransport | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> LLMProvider:
     """按模式创建 Provider；real 缺 Key 显式报错（不静默回退 Mock）。"""
     resolved = LLMMode(mode) if not isinstance(mode, LLMMode) else mode
@@ -191,4 +279,54 @@ def create_provider(
         model=model or "gpt-4o-mini",
         timeout_seconds=timeout_seconds,
         max_retries=max_retries,
+        json_repair_max=json_repair_max,
+        transport=transport,
+        client=client,
+    )
+
+
+def create_provider_from_settings(
+    settings: Any,
+    bundle: Any | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> LLMProvider:
+    """从 Settings（env）+ ConfigBundle（config/settings.yaml 的 llm 段）真实接线。
+
+    - LLM_MODE=mock：返回 MockProvider（mode=mock 透出）；
+    - LLM_MODE=real：缺 LLM_API_KEY / 非法配置立即 ProviderConfigError，绝不静默回退 Mock；
+    - timeout / max_retries / json_repair_max：env 显式值优先，其次 settings.yaml，最后默认值。
+    """
+    llm_cfg: dict[str, Any] = {}
+    if bundle is not None and isinstance(getattr(bundle, "settings", None), dict):
+        llm_cfg = dict(bundle.settings.get("llm") or {})
+    mode = settings.llm_mode
+    if isinstance(mode, str):
+        mode = LLMMode(mode)
+    if mode == LLMMode.MOCK:
+        return MockProvider()
+    api_key = getattr(settings, "llm_api_key", "") or ""
+    if not api_key.strip():
+        raise ProviderConfigError(
+            "LLM_MODE=real 但未配置 LLM_API_KEY：real 模式禁止静默回退 Mock，请在 .env 配置 Key 或切换 LLM_MODE=mock"
+        )
+    timeout = getattr(settings, "llm_timeout_seconds", None)
+    if timeout is None:
+        timeout = float(llm_cfg.get("timeout_seconds", 60.0))
+    retries = getattr(settings, "llm_max_retries", None)
+    if retries is None:
+        retries = int(llm_cfg.get("max_retries", 2))
+    repair_max = getattr(settings, "llm_json_repair_max", None)
+    if repair_max is None:
+        repair_max = int(llm_cfg.get("json_repair_max", 2))
+    return OpenAICompatibleProvider(
+        api_key=api_key,
+        base_url=getattr(settings, "llm_base_url", None) or str(llm_cfg.get("base_url") or "https://api.openai.com/v1"),
+        model=getattr(settings, "llm_model", None) or str(llm_cfg.get("model") or "gpt-4o-mini"),
+        timeout_seconds=timeout,
+        max_retries=retries,
+        json_repair_max=repair_max,
+        transport=transport,
+        client=client,
     )

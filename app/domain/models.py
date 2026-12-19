@@ -81,6 +81,14 @@ class ParsedPage(BaseModel):
     text: str = ""
 
 
+class PiiSpan(BaseModel):
+    """PII 掩码区间：offset 基于原文 parsed_text，脱敏视图等长映射不漂移。"""
+
+    kind: str
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+
 class ParsedDocument(BaseModel):
     doc_id: str
     kind: DocumentKind
@@ -90,6 +98,10 @@ class ParsedDocument(BaseModel):
     parser: str
     status: ParseStatus = ParseStatus.PARSED
     injection_hits: list[str] = Field(default_factory=list)
+    # LLM 评分/抽取视图：与 markdown 等长，PII 区域替换为 '*'（偏移一一对应，回验仍用 markdown）
+    llm_redacted_text: str = ""
+    pii_spans: list[PiiSpan] = Field(default_factory=list)
+    error: str = ""
 
 
 # --------------------------------------------------------------------------- #
