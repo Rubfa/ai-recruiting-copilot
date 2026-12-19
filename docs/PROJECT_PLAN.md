@@ -31,7 +31,7 @@
 
 | 评估维度（招聘方） | 我们的落地措施 | 证据来源 |
 | --- | --- | --- |
-| AI 工程化能力：Agent 编排 / Harness / Prompt 质量 / 幻觉与格式处理 | **LangGraph** `StateGraph` 编排（场景一确定性图、场景二有界回合图、`interrupt` 人工门、`SqliteSaver` Checkpointer）；约束式 `Planner → Validator` 作为图节点；Pydantic JSON Schema 强校验 + 修复重试；证据引用逐字回验；提示词版本化 + 评测集回归 | 源码、`docs/PROMPT_DESIGN.md`、评测报告 |
+| AI 工程化能力：Agent 编排 / Harness / Prompt 质量 / 幻觉与格式处理 | **LangGraph** `StateGraph` 编排（场景一确定性图、场景二有界回合图、`interrupt` 人工门、`AsyncSqliteSaver` Checkpointer）；约束式 `Planner → Validator` 作为图节点；Pydantic JSON Schema 强校验 + 修复重试；证据引用逐字回验；提示词版本化 + 评测集回归 | 源码、`docs/PROMPT_DESIGN.md`、评测报告 |
 | 系统完整性：闭环跑通 / 输入输出符合预期 / 异常处理 | 场景一、二端到端 E2E；失败重试与降级（Mock 模式可零 Key 运行）；上传校验、解析失败提示、LLM 超时兜底 | E2E 测试、演示视频 |
 | 创新与深度：反思机制、飞轮 | 双阶段评分（初评 → 蓝军复核，分歧触发复评）；HR 决策反馈入库 → 相似历史决策检索注入，校准后续打分；Prompt 版本 A/B 对比 | 飞轮模块、评测对比数据 |
 | 代码与文档质量：结构清晰、易懂、复现成本低 | 分层目录、类型注解、关键逻辑中文注释、README + 架构图 + Prompt 设计 + 难点文档、`.env.example`、一键脚本 / Docker Compose | 仓库、README |
@@ -65,7 +65,7 @@
 
 ## 3. 设计渊源与迁移：从 YAML 流程到 LangGraph 编排
 
-> **2026-12-19 决策更新（ADR-001）**：任务书硬约束要求使用 Agent 框架，本项目编排层统一使用 **LangGraph**（`StateGraph` + `SqliteSaver` + `interrupt`）；下方 §3 保留为前序电商项目经验与早期 YAML DSL 草案的设计渊源，**不再作为实施依据**；YAML 仅保留为配置资产（rubric / persona / prompt / 阈值 / 预算）。
+> **2026-12-19 决策更新（ADR-001）**：任务书硬约束要求使用 Agent 框架，本项目编排层统一使用 **LangGraph**（`StateGraph` + `AsyncSqliteSaver` + `interrupt`）；下方 §3 保留为前序电商项目经验与早期 YAML DSL 草案的设计渊源，**不再作为实施依据**；YAML 仅保留为配置资产（rubric / persona / prompt / 阈值 / 预算）。
 
 ### 3.1 前序项目资产审计（已读源码）
 
@@ -250,7 +250,7 @@ flowchart TB
   end
 
   subgraph ENGINE["编排 Harness"]
-    E1["LangGraph 编排：Scene1Graph / InterviewGraph + SqliteSaver"]
+    E1["LangGraph 编排：Scene1Graph / InterviewGraph + AsyncSqliteSaver"]
     E2["Executor: 重试/检查点/追踪/事件"]
     E3["Action Registry"]
     E4["Prompt Registry + 版本化"]
@@ -411,7 +411,7 @@ flowchart TB
 | 层 | 选型 | 理由 |
 | --- | --- | --- |
 | 后端 | Python 3.12（`uv` 管理）+ FastAPI + Pydantic v2 | 生态成熟、类型安全、异步 SSE 方便 |
-| 流程编排 | **LangGraph**（任务书硬约束；见 `docs/adr-001-langgraph.md`） | Python 3.12 同栈；显式 StateGraph / 条件边 / 循环上限；`SqliteSaver` Checkpointer、`interrupt` 人工门、`astream_events` SSE；每角色 Profile 独立 thread 隔离 |
+| 流程编排 | **LangGraph**（任务书硬约束；见 `docs/adr-001-langgraph.md`） | Python 3.12 同栈；显式 StateGraph / 条件边 / 循环上限；`AsyncSqliteSaver` Checkpointer、`interrupt` 人工门、`astream_events` SSE；每角色 Profile 独立 thread 隔离 |
 | LLM | OpenAI 兼容接口（DeepSeek / Qwen / Kimi / OpenAI 可配）+ Mock | 只用 `.env` 配置，不硬编码；模型路由：抽取/评分用低温度快模型，面试对话可配另一模型 |
 | 向量库 | Milvus（BGE-M3 稠密+稀疏双索引）+ hybrid_search + RRF(k=60) + BGE-Reranker + 断崖动态 TopK（复用前序 RAG 项目） | 复用已验证的检索链路；与调研标杆 smart-ats 同构；若 D1 Spike 不通过则回退 Chroma 本地适配器 |
 | 对象存储 | MinIO（原文件 / 解析 Markdown / 图片） | 原文件与解析产物可回溯、可重建索引；复用前序 RAG 项目经验 |
@@ -513,7 +513,7 @@ AI_ meeting/
 | 阶段 | 时间 | 交付物 | 验收信号 |
 | --- | --- | --- | --- |
 | **M0 规划与地基** | 12-19 上午 | 本计划；仓库初始化；金标数据集（3 JD × 10–15 份简历，见 Mod-09）；数据模型与 LangGraph 图状态/配置规范（加 langgraph 依赖）；`.env.example`；**Milvus+MinIO 复用 Spike**（5 条 chunk 跑通 hybrid_search + 过滤，不通过则回退 Chroma）；配置表 schema（`config_items / config_snapshots`）+ `RuntimeConfigCache` / `config-sync` 骨架 | 计划文档、fixtures 落盘；`uv` 环境可用；Spike 通过或明确回退；配置同步骨架可运行（L1/L2/L3 测试见配置缓存架构文档） |
-| **M1 场景一后端闭环** | 12-19 下午 ~ 晚间 | LangGraph 场景一 `Scene1Graph`（12 主节点 + 4 辅助/分支；三路 hard_filter；HR `interrupt`/`SqliteSaver`）；解析器；LLM/Mock Provider；SQLite/MinIO/Milvus；FastAPI 接口 | 命令行脚本对 1 JD × 3 简历端到端产出：结构化画像、11 维 100 分匹配报告+证据、≥10 题；pytest 通过 |
+| **M1 场景一后端闭环** | 12-19 下午 ~ 晚间 | LangGraph 场景一 `Scene1Graph`（12 主节点 + 4 辅助/分支；三路 hard_filter；HR `interrupt`/`AsyncSqliteSaver`）；解析器；LLM/Mock Provider；SQLite/MinIO/Milvus；FastAPI 接口 | 命令行脚本对 1 JD × 3 简历端到端产出：结构化画像、11 维 100 分匹配报告+证据、≥10 题；pytest 通过 |
 | **M2 场景二后端闭环** | 12-20 上午 | 人设 E 方案（3 角色包 · 装配器 · 白名单 · 锁角快照 · 独立会话）；**core / persona 的配置三级缓存 bundle 接入**；LangGraph 场景二 `InterviewGraph`（Persona Profile、thread_id 隔离、`interrupt` 等回答、analyze/plan/validate/reply/memory/evaluate 节点）；实时评估；终评报告；SSE | 脚本/接口可完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划测试通过；未知角色被拒、persona 快照可复现、评估类 Skill 不读 persona、未配置 Redis 时 L1→SQLite 可跑测试通过 |
 | **M3 前端 Demo** | 12-20 下午 ~ 晚间 | Vue3 工作台：岗位管理、上传、候选人排行、匹配报告、题库、面试间（流式对话+实时评估）、评估报告、反馈按钮 | 浏览器实测完整走通两场景；截图/录屏素材 |
 | **M4 评测与飞轮 + 飞书** | 12-21 上午 | 评测脚本与 `EVAL_REPORT.md`；飞轮反馈检索 + 校准看板；飞书 Bot 事件接入 + 回执/卡片（时间盒 2h，超时降级为可选） | `make eval` 产出指标；注入简历测试通过；飞书 Bot 回执/卡片发送成功或明确标注未完成 |

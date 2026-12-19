@@ -23,3 +23,7 @@ pytest-of-*/
 
 # 打包产物
 *.egg-info/
+# 覆盖率产物
+.coverage
+coverage.xml
+htmlcov/

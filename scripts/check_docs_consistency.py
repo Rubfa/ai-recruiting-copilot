@@ -44,6 +44,8 @@ FORBIDDEN = [
     ("Redis 仅作为配置读取的 L2 缓存（可选", ()),
     ("旧项目复用前提（待路径）", ()),
     ("manifest." + "yaml", ()),  # 旧扩展名已全量迁 JSON，任何出现都视为回退
+    ("85.06%", ()),  # 错误覆盖率口径（行+分支综合 Cover 误写为行覆盖率）
+    ("79.43%", ()),  # 不可复现的错误分支覆盖率
 ]
 
 # A2. 条件允许：只有“旧称/已废弃/此前”这类历史说明行可提旧名
@@ -77,6 +79,8 @@ REQUIRED = {
         "outbox",
         "aiosqlite",
         "manifest.json",
+        "行 88.37%",
+        "分支 73.93%",
     ],
     "docs/adr-001-langgraph.md": [
         "screen:{application_id}:v{run_version}",
@@ -160,6 +164,8 @@ def main() -> int:
 
         # A / A2：禁止残留口径与条件允许检查
         for i, line in enumerate(lines, 1):
+            if re.search(r"(?<!Async)SqliteSaver", line) and not any(k in line for k in ("禁止", "无同步", "不得", "不可", "混用", "不要")):
+                problems.append(f"{rel}:{i}: 现行描述疑似同步 SqliteSaver（应为 AsyncSqliteSaver）→ {line.strip()[:120]}")
             for pat, allowed in FORBIDDEN:
                 if pat in line:
                     problems.append(f"{rel}:{i}: 禁止残留 `{pat}` → {line.strip()[:120]}")

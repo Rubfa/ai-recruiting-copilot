@@ -18,7 +18,7 @@
 
 **选用 LangGraph（Python）作为唯一 Agent 编排框架。**
 
-- 依赖：`langgraph` + `langgraph-checkpoint-sqlite`（`SqliteSaver`），FastAPI SSE 通过 `astream_events` 透传。
+- 依赖：`langgraph` + `langgraph-checkpoint-sqlite`（`AsyncSqliteSaver`，需 `aiosqlite`），FastAPI SSE 通过 `astream_events` 透传。
 - 两个 `StateGraph`：
   - 场景一：`Scene1Graph`（确定性图 + 条件回退边 + HR 审批 `interrupt`）；
   - 场景二：`InterviewGraph`（有界回合图，`interrupt` 等待候选人回答，Checkpointer 持久化恢复）。
@@ -28,7 +28,7 @@
 
 | 候选框架 | 结论 | 原因 |
 | --- | --- | --- |
-| **LangGraph** | **选用** | Python 3.12 与现有栈一致；`StateGraph` 显式图/条件边/循环上限；`SqliteSaver` Checkpointer 与 SQLite 业务真源同栈；原生 `interrupt()` + `Command(resume=...)` 支持 HR 审批门与「等候选人回答」；`astream_events` 支持 SSE；可单 Agent 有界图，不必强上多 Agent 对话；求职类调研项目（zzzlip、HR-Workflow、BMN-zyb、NBTON）已验证该用法。 |
+| **LangGraph** | **选用** | Python 3.12 与现有栈一致；`StateGraph` 显式图/条件边/循环上限；`AsyncSqliteSaver` Checkpointer 与 SQLite 业务真源同栈；原生 `interrupt()` + `Command(resume=...)` 支持 HR 审批门与「等候选人回答」；`astream_events` 支持 SSE；可单 Agent 有界图，不必强上多 Agent 对话；求职类调研项目（zzzlip、HR-Workflow、BMN-zyb、NBTON）已验证该用法。 |
 | Eino | 不选 | Go 技术栈，与 FastAPI/Python 3.12 不合；平台学习文档里的 Eino 架构只作借鉴。 |
 | AutoGen / CrewAI / MetaGPT | 不选 | 面向多 Agent 对话/协作；本项目明确避免多 Agent 同场上下文污染（E 方案），且不确定性与 token 成本更高。 |
 | OpenAI Agents SDK / Claude Agent SDK | 不选 | 厂商绑定风险；本项目 LLM Provider 采用 OpenAI 兼容多模型 + Mock，不能把编排绑定到单一模型厂商。 |
@@ -39,7 +39,7 @@
 
 ### 3.1 场景一：确定性 `Scene1Graph`
 
-`thread_id = screen:{application_id}:v{run_version}`（初始 v1；驳回/重新评估递增 run_version，新 thread、`parent_run_id` 指向旧运行），`SqliteSaver` 保存每步状态，可中断、可恢复、可回放。
+`thread_id = screen:{application_id}:v{run_version}`（初始 v1；驳回/重新评估递增 run_version，新 thread、`parent_run_id` 指向旧运行），`AsyncSqliteSaver` 保存每步状态，可中断、可恢复、可回放。
 
 | 节点 | 类型 | 职责 | 出边 |
 | --- | --- | --- | --- |
@@ -70,7 +70,7 @@
 
 ### 3.2 场景二：`InterviewGraph`（每个 profile 一份，thread 隔离）
 
-`thread_id = interview:{interview_id}`；`SqliteSaver` 保存每轮状态；候选人每次输入通过 `Command(resume={"answer": text})` 恢复；SSE 把 `compose_reply` 的 token 流式发给前端。
+`thread_id = interview:{interview_id}`；`AsyncSqliteSaver` 保存每轮状态；候选人每次输入通过 `Command(resume={"answer": text})` 恢复；SSE 把 `compose_reply` 的 token 流式发给前端。
 
 | 节点 | 类型 | 职责 | 出边 |
 | --- | --- | --- | --- |
@@ -111,13 +111,13 @@
 ## 4. YAML 的新定位（保留为配置资产）
 
 - **不再**用自研 YAML 引擎执行流程；图结构/节点/边/条件跳转全部用 Python 中的 LangGraph 定义，类型检查与测试更直接。
-- 仍以 YAML 管理**配置资产**：`config/rubrics/*.yaml`、`config/interview.yaml`、`config/settings.yaml`、`config/personas/<id>/`（`persona.md` + `methodology.md` 及角色配置 YAML）、prompts 的 front-matter；**Skill manifest 全 JSON**（`app/skills/manifests/<name>/manifest.json`，`input_schema` / `output_schema` 为 JSON Schema）。配置走三级缓存（L1 LRU → L2 Redis → L3 SQLite `config_items`），运行起冻结 `ConfigSnapshot`，详见 `docs/config-cache-architecture.html`。
+- 仍以 YAML 管理**配置资产**：`config/rubrics/*.yaml`、`config/interview.yaml`、`config/settings.yaml`、`config/personas/<id>/`（`persona.md` + `methodology.md` 及角色 `manifest.json`，与 Skill manifest 同为 JSON）、prompts 的 front-matter；**Skill manifest 全 JSON**（`app/skills/manifests/<name>/manifest.json`，`input_schema` / `output_schema` 为 JSON Schema）。配置走三级缓存（L1 LRU → L2 Redis → L3 SQLite `config_items`），运行起冻结 `ConfigSnapshot`，详见 `docs/config-cache-architecture.html`。
 - **删除**原 `config/workflows/*.yaml` DSL 与 `app/engine` 里的自研 loader/executor 计划；原「复用前序项目经验」章节保留为设计渊源与已废弃草案注记，不再作为实施依据。
 - 代码目录调整：`app/engine/` 改为 LangGraph 编排层（`graphs/scene1.py`、`graphs/interview.py`、`state.py`、`nodes/`、`checkpointer.py`）；`app/agent/` 保留 persona registry/loader；Skill 目录与 Validator/聚合/摘要代码不变。
 
 ## 5. 影响与实施清单
 
-- M0：先出旧项目「接口对账清单」（函数签名 / schema / 依赖 / 同步异步风格 + 适配成本）；补 `langgraph` + `langgraph-checkpoint-sqlite` 依赖；定义 `Scene1State` / `InterviewState` + 两个空图骨架 + SqliteSaver；移除 YAML workflow DSL 设计；运行 `scripts/check_docs_consistency.py` 清零漂移。
+- M0：先出旧项目「接口对账清单」（函数签名 / schema / 依赖 / 同步异步风格 + 适配成本）；补 `langgraph` + `langgraph-checkpoint-sqlite` 依赖；定义 `Scene1State` / `InterviewState` + 两个空图骨架 + AsyncSqliteSaver；移除 YAML workflow DSL 设计；运行 `scripts/check_docs_consistency.py` 清零漂移。
 - M1：场景一按 §3.1 落图；HR 门与回退边用 LangGraph 条件边/`interrupt`；用 `astream_events`/trace 记录节点级 `step_runs`。
 - M2：场景二按 §3.2 落图；每个 persona 编译/缓存 graph profile；`thread_id = interview:{id}`；API 用 `Command(resume=...)` 驱动多轮；SSE 流式回复。
 - 文档：`PROJECT_PLAN.md`、`MODULE_DESIGN.md`、`README.md` 中「自研 YAML 引擎」表述同步更新；旧讨论稿已清理，不再纳入交付；流程与架构以 `langgraph-architecture.html` 与 `config-cache-architecture.html` 为准（本 ADR 为当前真源）；每次改契约后运行 `scripts/check_docs_consistency.py`。

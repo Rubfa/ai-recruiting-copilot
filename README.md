@@ -474,7 +474,7 @@ AI_ meeting/
 
 ## 评测与验收状态
 
-**M0 候选已通过本地测试（`pytest -o addopts="" -q` 322 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII；`coverage --branch --source=app/core,app/domain,app/services,app/engine` 行 85.06% / 分支 79.43%）；M1–M5 与真实环境验收项仍为「未验收」。** 评测维度与证据对照：
+**M0 候选已通过本地测试（`pytest -o addopts="" -q` 322 passed；`python scripts/validate_golden.py --strict` PASSED，3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII；`coverage --branch --source=app/core,app/domain,app/services,app/engine` 行 88.37%（2924/3309） / 分支 73.93%（726/982））；M1–M5 与真实环境验收项仍为「未验收」。** 评测维度与证据对照：
 
 | 评估维度 | 本项目的对应机制 | 可验收证据（待产出） | 当前状态 |
 | --- | --- | --- | --- |
@@ -505,7 +505,7 @@ AI_ meeting/
 | 阶段 · 时间 | 交付物 | 验收信号（目标） | 状态 |
 | --- | --- | --- | --- |
 | M0 规划与地基 · 12-19 上午 | 接口对账清单（`docs/reviews/m0-interface-reconciliation-001.md`）；仓库地基（`pyproject.toml` / `uv.lock` / `.python-version` / `.env.example` / `Makefile`）；金标数据 3 JD × 36 份合成简历（`tests/fixtures/golden/`，`validate_golden --strict` 校验）；Pydantic 领域契约 + 两条 LangGraph 图结构 + AsyncSqliteSaver 跨进程恢复测试；Skill manifest（JSON）驱动注册（7 个）；SQLite 18 表 DDL 与约束（17 张冻结表 + `screening_runs`）；配置三级缓存 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync`；Mock 演示 CLI（`python -m app.cli demo`） | 计划与 fixtures 落盘；`pytest -o addopts="" -q` 322 passed；demo / config-sync / validate_golden 可跑；**Milvus + MinIO Spike 未做（M0 不接，未验收）** | **M0 候选（待 evaluator 评审）** |
-| M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `SqliteSaver`）；解析器；LLM / Mock Provider；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；SQLite / MinIO / Milvus；FastAPI 接口 | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过 | 未开始 |
+| M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `AsyncSqliteSaver`）；解析器；LLM / Mock Provider；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；SQLite / MinIO / Milvus；FastAPI 接口 | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过 | 未开始 |
 | M2 场景二后端闭环 · 12-20 上午 | 人设 E 方案（3 角色包、装配器、白名单、锁角快照、独立会话）；LangGraph 场景二 `InterviewGraph`（按角色 Profile 编译、每场独立 `thread_id`、`interrupt` 等回答、Checkpoint 恢复）；有界追问预算；逐题评估；终评报告；SSE | 脚本/接口完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划 / 超额追问的测试通过 | 未开始 |
 | M3 前端 Demo · 12-20 下午–晚 | Vue3 工作台：岗位管理、上传、候选人排行、匹配报告、题库、面试间、评估报告、反馈按钮 | 浏览器实测完整走通两场景；截图 / 录屏素材 | 未开始 |
 | M4 评测与飞轮 + 飞书 · 12-21 上午 | 评测脚本与 `EVAL_REPORT.md`；飞轮反馈检索 + 校准看板；飞书 Bot 事件接入 + 卡片（时间盒 2h，超时降级） | `make eval` 产出指标；注入简历测试通过；飞书卡片发送成功或明确标注未完成 | 未开始 |
@@ -534,7 +534,7 @@ AI_ meeting/
 | [docs/langgraph-architecture.html](docs/langgraph-architecture.html) | **给评审看的流程图与架构图（LangGraph 版 v5，单文件 HTML）**：系统总体架构 + Scene1Graph / InterviewGraph 流程图 + 多角色与 PUA 机制 + 关键口径 |
 | [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) | 项目总计划：技术栈、数据模型、Prompt 设计、风险、3 天排期与验收矩阵 |
 | [docs/config-cache-architecture.html](docs/config-cache-architecture.html) | **配置运行时三级缓存架构（L1 · L2 · L3）设计稿**：读路径、写失效、故障自愈、测试清单（未实施·未验收） |
-| [docs/adr-001-langgraph.md](docs/adr-001-langgraph.md) | **ADR-001：编排框架选用 LangGraph**（任务书硬约束；两张 StateGraph、`SqliteSaver`、`interrupt`、角色 Profile/thread 隔离、PUA 风味机制对照） |
+| [docs/adr-001-langgraph.md](docs/adr-001-langgraph.md) | **ADR-001：编排框架选用 LangGraph**（任务书硬约束；两张 StateGraph、`AsyncSqliteSaver`、`interrupt`、角色 Profile/thread 隔离、PUA 风味机制对照） |
 | `docs/PROMPT_DESIGN.md` · `docs/CHALLENGES.md` · `docs/EVAL_REPORT.md` · `docs/DEMO_SCRIPT.md` | M4/M5 交付物（待生成；未验收） |
 
 ## 参考项目与借鉴

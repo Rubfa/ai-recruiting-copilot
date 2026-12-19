@@ -138,7 +138,7 @@
         <!-- Orchestration layer -->
         <rect x="36" y="116" width="1128" height="214" rx="14" fill="#fafaff" stroke="#c4b5fd" stroke-width="1.4"/>
         <text class="sv-t" x="58" y="142">LangGraph 编排层（Python）· 唯一流程控制者</text>
-        <text class="sv-m" x="1142" y="141" text-anchor="end">StateGraph · 条件边 · Checkpointer(SqliteSaver) · interrupt()/Command(resume)</text>
+        <text class="sv-m" x="1142" y="141" text-anchor="end">StateGraph · 条件边 · Checkpointer(AsyncSqliteSaver) · interrupt()/Command(resume)</text>
 
         <rect class="box-b" x="56" y="156" width="524" height="132" rx="11"/>
         <text class="sv-t" x="72" y="180">场景一 Scene1Graph（确定性 StateGraph）</text>
@@ -156,7 +156,7 @@
         <text class="sv-s" x="620" y="252">人设只进 compose_reply；analyze / plan / validate / evaluate 不读人设</text>
         <text class="sv-s" x="620" y="272">条件边：validate 失败 → fallback；should_end=false → 回 await_answer</text>
 
-        <text class="sv-s" x="58" y="314">Checkpointer(SqliteSaver) 只存图恢复状态（thread_id / checkpoint_id）；业务事实以 SQLite 业务表为唯一真源</text>
+        <text class="sv-s" x="58" y="314">Checkpointer(AsyncSqliteSaver) 只存图恢复状态（thread_id / checkpoint_id）；业务事实以 SQLite 业务表为唯一真源</text>
         <text class="sv-s" x="1142" y="314" text-anchor="end">运行时配置：RuntimeConfigCache（L1·L2·L3）冻结快照</text>
 
         <line x1="600" y1="330" x2="600" y2="350" class="sv-e" marker-end="url(#arA)"/>
@@ -345,7 +345,7 @@
         <polyline points="1017,134 1017,160 159,160 159,186" class="sv-e" marker-end="url(#arB)"/>
         <polyline points="1017,274 1017,300 159,300 159,326" class="sv-e" marker-end="url(#arB)"/>
 
-        <text class="sv-m" x="30" y="440">thread_id = screen:{application_id}:v{run_version} · Checkpointer(SqliteSaver) 保存图状态 · 业务真源写 SQLite 业务表 · HR 门恢复用 Command(resume)</text>
+        <text class="sv-m" x="30" y="440">thread_id = screen:{application_id}:v{run_version} · Checkpointer(AsyncSqliteSaver) 保存图状态 · 业务真源写 SQLite 业务表 · HR 门恢复用 Command(resume)</text>
       </svg>
 
       <div class="legend">
@@ -601,7 +601,7 @@
         <table>
           <thead><tr><th>主题</th><th>定稿口径</th><th>状态</th></tr></thead>
           <tbody>
-            <tr><td>编排框架</td><td><b>LangGraph</b>（<code>StateGraph</code> + <code>SqliteSaver</code> Checkpointer + <code>interrupt()</code>/<code>Command(resume)</code>）；两张图：<code>Scene1Graph</code> / <code>InterviewGraph</code>；YAML 只做配置资产，不再写流程</td><td><span class="badge done">已定稿 · ADR-001</span></td></tr>
+            <tr><td>编排框架</td><td><b>LangGraph</b>（<code>StateGraph</code> + <code>AsyncSqliteSaver</code> Checkpointer + <code>interrupt()</code>/<code>Command(resume)</code>）；两张图：<code>Scene1Graph</code> / <code>InterviewGraph</code>；YAML 只做配置资产，不再写流程</td><td><span class="badge done">已定稿 · ADR-001</span></td></tr>
             <tr><td>评分体系</td><td>11 维"简历—JD 匹配版"（权重合计 100：核心技能 18 / 技能深度 12 / 项目相关度 14 / 项目成果 12 / 年限职级 9 / 职责协作 8 / 领域背景 8 / 论文专利开源 5 / 资质认证 3 / 教育专业 3 / 成长敏锐度 8）；LLM 只给维度分 + 原文引用 + gap；<code>base_100 = Σ(score×weight)/10</code>；分级 75 / 60 / 45</td><td><span class="badge wait">建议稿 · Q3 待确认</span></td></tr>
             <tr><td>学历政策</td><td><b>B 方案</b>：门槛由 <code>JD.min_degree</code> 驱动（<code>degree_rank &lt; JD.min_degree</code> 代码直接淘汰，唯一例外；3 个金标 JD 均要求本科及以上，单测另含 <code>JD.min_degree=associate</code> 用例）；硕士 +2 / 博士 +5（100 分制单列 <code>education_bonus</code>）；缺学历信息 → 转人工；院校 / 第一学历 / 学习方式不加分</td><td><span class="badge ok">已拍板 · Q6</span></td></tr>
             <tr><td>防幻觉</td><td>LLM 每评分必须带原文引用 → 代码做子串回验 → 未命中修复 ≤1 次 → 仍失败：核心能力维记 <code>insufficient_evidence</code> 转人工；可选成果维（论文/专利/开源/资质）无证据直接 0 分、引用为空；不编造</td><td><span class="badge ok">已对齐</span></td></tr>

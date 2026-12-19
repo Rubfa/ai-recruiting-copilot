@@ -293,7 +293,7 @@ flowchart LR
 
 - **LangGraph 编排框架（任务书硬约束，见 [ADR-001](./adr-001-langgraph.md)）**
   - `Scene1Graph`：确定性 `StateGraph` 固定顺序调用 4 个 Skill（ingest-parse / extract-profile / match-score / question-gen；kb-search 为共享检索）；证据修复、蓝军复核、定向补题三条条件回退边；HR 审批门用 `interrupt()` + `Command(resume=...)`；
-  - `InterviewGraph`：每个 persona profile 编译/缓存一份（共享节点实现），每场 `thread_id = interview:{interview_id}`；`interrupt()` 等候选人回答；`init_interview → await_answer(interrupt) → analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer` 节点 + 条件边收尾；`SqliteSaver` 持久化；SSE 流式；
+  - `InterviewGraph`：每个 persona profile 编译/缓存一份（共享节点实现），每场 `thread_id = interview:{interview_id}`；`interrupt()` 等候选人回答；`init_interview → await_answer(interrupt) → analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer` 节点 + 条件边收尾；`AsyncSqliteSaver` 持久化；SSE 流式；
   - 节点级输入/输出/耗时写入 `step_runs`（`node, input_hash, output_json, error, latency, cost/tokens, trace_id, prompt_version`）；失败不静默、可回放；业务真源仍写业务表，Checkpointer 只存图恢复状态；
   - **工程保障（P1-5，冻结）**：全链路 async 统一——图用 `ainvoke` / `astream`，配 `AsyncSqliteSaver`（需 `aiosqlite` 依赖）；禁止同步 `SqliteSaver` 配 async 调用混用（会直接报错）；SSE / async 路由不得阻塞事件循环。Checkpointer 与业务表分库为首选（`data/checkpoints.sqlite`），且业务库自身也开 SQLite WAL + `busy_timeout`；`interrupt()` 前不落业务副作用，恢复后按 `decision_id`（场景一）或 `(interview_id, turn_no)`（场景二）幂等写业务表；**外部调用同样幂等**：通知类副作用走 `outbox` + 幂等键，LLM 调用按节点/轮次防重放重复扣费；验收测试真实模拟「kill 进程 → resume」，断言通知只发一次、LLM 调用次数不翻倍；
   - **YAML 不再描述流程、不设自研执行器**；YAML 只保留作配置资产（rubric / persona / prompts / 阈值 / 预算），统一走配置三级缓存。
@@ -494,7 +494,7 @@ flowchart LR
 
 - [PROJECT_PLAN.md](./PROJECT_PLAN.md)：项目总计划（§5.1–§5.8、§7、§11、§12 已与模块方案同步）
 - [README.md](../README.md)：仓库根 README（方案版 v0.1：定位、亮点、架构图、评分体系、工程化、快速开始、里程碑、限制、参考项目、AI 工具声明）
-- [adr-001-langgraph.md](./adr-001-langgraph.md)：ADR-001 编排框架选用 LangGraph（已采纳；两张 StateGraph、SqliteSaver、interrupt、角色 Profile/thread 隔离）
+- [adr-001-langgraph.md](./adr-001-langgraph.md)：ADR-001 编排框架选用 LangGraph（已采纳；两张 StateGraph、AsyncSqliteSaver、interrupt、角色 Profile/thread 隔离）
 - [config-cache-architecture.html](./config-cache-architecture.html)：运行时配置缓存三级架构（L1 · L2 · L3）设计稿（写法参照飞书平台架构文档；未实施、未验收）
 - [langgraph-architecture.html](./langgraph-architecture.html)：评审版流程图与架构图（LangGraph v5：系统总体架构、Scene1Graph / InterviewGraph 流程图、多角色与 PUA 机制、关键口径；设计稿、未验收）
 - 本文档：**模块化方案设计 v1.0（当前唯一模块方案总表）**
