@@ -264,17 +264,71 @@ def test_build_object_store_explicit_fallback_and_log(tmp_path: Path, caplog) ->
     assert info.fallback_reason
     assert any("object_store backend=local fallback=true" in r.getMessage() for r in caplog.records)
 
-    # 配置了 MinIO 但客户端不可用 / 连接失败 → 仍显式回退并给出原因，不静默
-    store2, info2 = build_object_store(
-        tmp_path / "local2",
-        minio_endpoint="127.0.0.1:9000",
-        minio_access_key="ak",
-        minio_secret_key="sk",
-        minio_bucket="recruit",
-    )
+    # 配置了 MinIO 但客户端不可用（注入假 MinIO 类离线抛错，不访问真实网络/端口）→ 显式回退并给出原因
+    import minio as minio_module
+
+    class _BrokenMinio:
+        def __init__(self, *args, **kwargs) -> None:
+            raise ConnectionError("minio unreachable (offline fake)")
+
+    original_minio = minio_module.Minio
+    minio_module.Minio = _BrokenMinio
+    try:
+        store2, info2 = build_object_store(
+            tmp_path / "local2",
+            minio_endpoint="minio.invalid:9000",
+            minio_access_key="ak",
+            minio_secret_key="sk",
+            minio_bucket="recruit",
+        )
+    finally:
+        minio_module.Minio = original_minio
     assert isinstance(store2, LocalObjectStore)
     assert info2.fallback is True
     assert "MinIO" in info2.fallback_reason
+    # 回退原因不得暴露凭据类环境变量名或凭据原值
+    assert "MINIO_" not in info2.fallback_reason
+    assert "sk" not in info2.fallback_reason.split("offline fake")[0]
+
+
+def test_build_object_store_injects_bounded_minio_http_client(tmp_path: Path) -> None:
+    """P0-09：MinIO 客户端必须注入有界超时/有限重试的 http_client；测试全程离线（假 MinIO 类）。"""
+    import minio as minio_module
+
+    captured: dict = {}
+
+    class _CapturingMinio:
+        def __init__(self, endpoint, access_key=None, secret_key=None, secure=False, http_client=None) -> None:
+            captured["endpoint"] = endpoint
+            captured["http_client"] = http_client
+
+        def bucket_exists(self, bucket: str) -> bool:
+            return True
+
+    original_minio = minio_module.Minio
+    minio_module.Minio = _CapturingMinio
+    try:
+        store, info = build_object_store(
+            tmp_path / "minio-bounded",
+            minio_endpoint="minio.invalid:9000",
+            minio_access_key="ak",
+            minio_secret_key="sk",
+            minio_bucket="recruit",
+            connect_timeout=0.5,
+            read_timeout=0.7,
+            max_attempts=2,
+        )
+    finally:
+        minio_module.Minio = original_minio
+    assert info.backend == "minio" and info.fallback is False
+    assert store.backend == "minio"
+    http = captured["http_client"]
+    pool_kw = http.connection_pool_kw
+    assert pool_kw["timeout"].connect_timeout == 0.5
+    assert pool_kw["timeout"].read_timeout == 0.7
+    assert pool_kw["retries"].total == 2
+    assert pool_kw["retries"].connect == 2
+    assert pool_kw["retries"].read == 2
 
 
 def test_persist_parsed_document_idempotent_keys(tmp_path: Path) -> None:

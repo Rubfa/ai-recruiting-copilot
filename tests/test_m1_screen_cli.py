@@ -110,9 +110,49 @@ def test_screen_cli_json_one_jd_three_resumes(tmp_path: Path) -> None:
     assert rejected["question_count"] == 0
 
     calls = set(body["registry_calls"])
-    assert {"extract-profile", "match-score", "repair-evidence", "question-gen"} <= calls
+    # registry_calls 来自 registry.call_log，只记录实际调用；三份样本的核心路径固定包含以下 Skill。
+    required = {"ingest-parse", "extract-profile", "match-score", "blue-team-review", "question-gen"}
+    assert required <= calls
+    # 回归保护：repair-evidence 只在回验未命中时触发；本样本未触发则不得伪造调用记录。
+    assert "repair-evidence" not in calls
+    assert calls == required
 
     assert (data_dir / "recruit.sqlite").is_file()
+
+
+def test_screen_cli_negative_quote_triggers_repair_evidence(tmp_path: Path) -> None:
+    """P0-08：正常金标样本不触发 repair-evidence；专门负例（伪造引用标记）覆盖真实修复路径。"""
+    golden_resume = REPO_ROOT / "tests" / "fixtures" / "golden" / "jd-ai-agent" / "resumes" / "res-jd-ai-agent-01.md"
+    negative = tmp_path / "res-negative-quote.md"
+    negative.write_text(
+        golden_resume.read_text(encoding="utf-8") + "\nMOCK_NEG_QUOTE_CORE\n",
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "screen-negative-data"
+    proc = _run(
+        "screen",
+        "--jd",
+        str(JD_PATH),
+        "--resume",
+        str(negative),
+        "--data-dir",
+        str(data_dir),
+        "--decision",
+        "通过",
+        "--reason",
+        "Screen 负例：伪造引用触发修复",
+        "--json",
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout[:1000]} stderr={proc.stderr[:1000]}"
+    body = _parse_json(proc)
+    assert body["ok"] is True
+    assert body["resume_count"] == 1
+    calls = set(body["registry_calls"])
+    assert "repair-evidence" in calls, f"伪造引用必须触发 repair-evidence，实际={sorted(calls)}"
+    result = body["results"][0]
+    # 修复上限（evidence.repair_attempts=1）用尽后，核心维 d03 按规则降级为证据不足，不按 0 分计。
+    assert result["score_status"] == "insufficient_evidence"
+    assert result["decision_applied"] == "通过"
     assert (data_dir / "checkpoints.sqlite").is_file()
 
     raw = proc.stdout + proc.stderr

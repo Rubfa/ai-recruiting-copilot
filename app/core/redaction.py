@@ -39,7 +39,7 @@ _QUERY_PARAM_RE = re.compile(
 )
 _KV_RE = re.compile(
     r"""(?ix)
-    (["']?(?:api[_-]?key|apikey|secret|token|password|passwd|pwd|encrypt[_-]?key|
+    (["']?(?:api[_-]?key|apikey|secret[_-]?key|secret|token|password|passwd|pwd|encrypt[_-]?key|
     private[_-]?key|access[_-]?key|credential)["']?\s*[:=]\s*)
     (["']?)
     (?!\[redacted\])

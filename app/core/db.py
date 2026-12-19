@@ -488,6 +488,9 @@ def _decode_job_row(row: dict[str, Any]) -> dict[str, Any]:
             "disqualifiers": json.loads(row.get("disqualifiers_json") or "[]"),
             "years_required": row.get("years_required"),
             "min_degree": row.get("min_degree") or "bachelor",
+            "status": row.get("status") or "active",
+            "created_at": row.get("created_at") or "",
+            "updated_at": row.get("updated_at") or "",
         }
     )
     return job

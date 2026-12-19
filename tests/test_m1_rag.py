@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from app.services.knowledge import (
+    normalize_job_family,
     CompositeReferenceSource,
     KnowledgeRetriever,
     LocalSeedVectorStore,
@@ -49,7 +50,7 @@ def test_seed_bank_loads_and_validates():
     for rec in records:
         assert rec.question.question.strip()
         assert rec.status == "published"
-        assert rec.source == "seed"
+        assert rec.source == "seed_bank"
 
 
 def test_local_seed_retriever_no_milvus_is_explicit_fallback():
@@ -80,12 +81,37 @@ def test_local_seed_search_returns_hybrid_rrf_cliff_result():
 
 def test_search_filters_by_job_family():
     retriever, _ = build_knowledge_retriever(_settings())
-    result = retriever.search("Agent 工作流", filters={"job_family": "ai_agent"}, top_k=10)
-    assert result.filters.get("job_family") == "ai_agent"
+    # 种子题库 tags.job_family 规范口径为连字符形式（ai-agent / fusion-data / ai-fullstack）。
+    result = retriever.search("Agent 工作流", filters={"job_family": "ai-agent"}, top_k=10)
+    assert result.filters.get("job_family") == "ai-agent"
     assert result.hits
     for hit in result.hits:
         meta = hit.get("metadata") or {}
-        assert meta.get("job_family", hit.get("job_family")) in ("ai_agent", "")
+        family = meta.get("job_family", hit.get("job_family"))
+        assert family in ("ai-agent", "")
+        assert meta.get("tags", {}).get("job_family") is None or set(meta["tags"]["job_family"]) == {
+            normalize_job_family(x) for x in meta["tags"]["job_family"]
+        }
+
+    # 过滤输入统一规范化：下划线写法 ai_agent 与规范连字符 ai-agent 等价，命中集合一致。
+    underscored = retriever.search("Agent 工作流", filters={"job_family": "ai_agent"}, top_k=10)
+    assert [h["chunk_id"] for h in underscored.hits] == [h["chunk_id"] for h in result.hits]
+    assert underscored.filters.get("job_family") == "ai_agent"
+
+    # 跨族排除：fusion-data 命中只能来自 fusion-data 族，且与 ai-agent 命中集合互不相交。
+    fusion = retriever.search("Agent 工作流", filters={"job_family": "fusion-data"}, top_k=10)
+    assert fusion.hits
+    ai_ids = {h["chunk_id"] for h in result.hits}
+    fusion_ids = {h["chunk_id"] for h in fusion.hits}
+    assert ai_ids.isdisjoint(fusion_ids)
+    for hit in fusion.hits:
+        meta = hit.get("metadata") or {}
+        assert meta.get("job_family", hit.get("job_family")) in ("fusion-data", "")
+
+    # 种子题元数据中的 job_family 已统一为连字符小写规范值
+    for rec in load_seed_questions():
+        for fam in rec.tags.get("job_family") or []:
+            assert fam == normalize_job_family(fam)
 
 
 class _FailingPrimary:
@@ -116,7 +142,7 @@ def test_reference_source_disabled_mianshiya_only_local_bank():
     items = source.search("LangGraph RAG", limit=5)
     assert items
     assert all(isinstance(i, ReferenceItem) for i in items)
-    assert all(i.source in ("local_bank", "seed") or i.source_question_id for i in items)
+    assert all(i.source == "seed_bank" or i.source_question_id for i in items)
     dumped = [i.to_dict() for i in items]
     text = json.dumps(dumped, ensure_ascii=False)
     assert "reference_answer" not in text and "scoring_rubric" not in text

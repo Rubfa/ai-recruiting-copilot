@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -45,6 +46,14 @@ logger = logging.getLogger(__name__)
 _ALLOWED_RESUME_SUFFIXES = {".md", ".markdown", ".txt", ".docx", ".pdf"}
 _DECISION_VALUES = {item.value for item in HRDecision}
 _RERUN_FROM_VALUES = {item.value for item in RerunFrom}
+# 响应/日志里出现的“凭据类环境变量名”一律视为敏感名称（只脱敏名称，不回显任何值）。
+_ENV_SECRET_NAME_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9_]*(?:SECRET|ACCESS_KEY|API_KEY|TOKEN|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_]*",
+    re.IGNORECASE,
+)
+# 硬门槛终态（无 HR 决策可执行）在 API 层返回 SCREENING_NOT_ACTIONABLE；
+# 旧版本只读（驳回后的 v1 等）保持 M0 冻结码 RUN_READ_ONLY。
+_HARD_GATE_READONLY_STATUSES = frozenset({"rejected_hard_gate", "needs_manual_education"})
 
 
 # --------------------------------------------------------------------------- #
@@ -305,10 +314,14 @@ def _parse_decision_payload(payload: Any) -> dict[str, Any]:
 
 
 def _object_store_meta(info: Any) -> dict[str, Any]:
+    """对象存储状态摘要（供 health/上传/筛选用）；回退原因先脱敏再输出。"""
+    # 顺序：先按值形态脱敏（URL/Bearer/key=value 等），再抹掉凭据类环境变量名，最后截断。
+    reason = redact_text(str(getattr(info, "fallback_reason", "") or ""))
+    reason = _ENV_SECRET_NAME_RE.sub("[redacted]", reason)
     return {
         "backend": getattr(info, "backend", ""),
         "fallback": bool(getattr(info, "fallback", False)),
-        "fallback_reason": getattr(info, "fallback_reason", ""),
+        "fallback_reason": reason,
     }
 
 
@@ -844,9 +857,13 @@ def create_app(
                 run_version=payload.run_version,
             )
         except ThreadReadOnlyError as exc:
-            status = 409 if exc.code == "RUN_READ_ONLY" else 422
-            raise ApiError(status, exc.code, str(exc))
+            # 硬门槛终态没有 HR 决策可执行，API 层返回 SCREENING_NOT_ACTIONABLE；
+            # 旧版本只读（驳回后的 v1 等）保持 M0 冻结码 RUN_READ_ONLY，不弱化只读保护。
+            if exc.status in _HARD_GATE_READONLY_STATUSES:
+                raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
+            raise ApiError(409, exc.code, str(exc))
         except RuntimeError as exc:
+            # 仅当线程存在但当前不在可恢复 interrupt 点（非只读终态）时使用 SCREENING_NOT_ACTIONABLE。
             raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
         return _ok(request, _screening_view(result))
 

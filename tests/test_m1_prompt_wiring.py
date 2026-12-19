@@ -9,13 +9,14 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
 
 from app.core.config import load_config
 from app.core.prompts import PromptLoader
-from app.providers.llm import MockProvider
+from app.providers.llm import LLMRequest, MockProvider
 from app.services.ingest import parse_text_document
 from app.services.matching import verify_evidence
 from app.services.pii import build_llm_redacted_text
@@ -68,6 +69,7 @@ def bundle():
     return load_config()
 
 
+# MockProvider 自身保留 requests: list[LLMRequest]（M1 请求历史），calls 仍为 int（M0 兼容）。
 def _ctx(bundle, provider: MockProvider | None = None) -> SkillContext:
     return SkillContext(provider=provider or MockProvider(), bundle=bundle, trace_id="trace-m1-prompt")
 
@@ -80,10 +82,10 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
     calls: list[tuple[str, dict[str, Any], list[Any], str]] = []
 
     def _snapshot(skill: str, before: int) -> None:
-        for req in provider.calls[before:]:
+        for req in provider.requests[before:]:
             calls.append((skill, req.input_data, req.messages, req.purpose))
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_extract = await registry.invoke(
         "extract-profile",
         {"doc_id": "doc-m1-1", "parsed_text": LABELED_RESUME},
@@ -95,12 +97,12 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
 
     payload_base = {"job": JOB, "parsed_text": LABELED_RESUME, "profile": profile}
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_match = await registry.invoke("match-score", payload_base, ctx)
     _snapshot("match-score", before)
     assert r_match.ok, r_match.error
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_repair = await registry.invoke(
         "repair-evidence",
         {
@@ -112,7 +114,7 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
     _snapshot("repair-evidence", before)
     assert r_repair.ok, r_repair.error
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_blue = await registry.invoke(
         "blue-team-review",
         {**payload_base, "initial": {"d01": 7, "d04": 5}},
@@ -133,12 +135,12 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
         "config_snapshot": {},
     }
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_qgen = await registry.invoke("question-gen", qgen_payload, ctx)
     _snapshot("question-gen", before)
     assert r_qgen.ok, r_qgen.error
 
-    before = len(provider.calls)
+    before = len(provider.requests)
     r_supp = await registry.invoke(
         "supplement-questions",
         {
@@ -162,6 +164,26 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
     return results, calls
 
 
+async def test_mock_provider_keeps_calls_counter_and_request_history(bundle):
+    """P0-04：MockProvider 保留 calls:int 计数兼容 M0，并新增 requests 请求历史；二者同步。"""
+    provider = MockProvider()
+    assert isinstance(provider.calls, int) and provider.calls == 0
+    assert provider.requests == []
+    ctx = _ctx(bundle, provider)
+    res = await build_registry().invoke(
+        "extract-profile",
+        {"doc_id": "doc-hist-1", "parsed_text": LABELED_RESUME},
+        ctx,
+    )
+    assert res.ok, res.error
+    assert provider.calls == 1 and len(provider.requests) == 1
+    req = provider.requests[0]
+    assert isinstance(req, LLMRequest)
+    assert req.purpose == "extract_profile"
+    assert "llm_redacted_text" in (req.input_data or {})
+    assert req.messages and req.messages[0]["role"] == "system"
+
+
 async def test_six_llm_skills_report_prompt_loader_versions(bundle):
     """六个 LLM Skill 的 prompt_version 均来自 PromptLoader 渲染的模板版本。"""
     results, calls = await _invoke_all_six(bundle)
@@ -170,7 +192,7 @@ async def test_six_llm_skills_report_prompt_loader_versions(bundle):
     for skill, template in SKILL_TEMPLATE.items():
         res = results[skill]
         assert res.ok, res.error
-        assert res.meta.provider_mode == "mock"
+        assert res.meta.mode == "mock"
         assert res.meta.prompt_version == loader.prompt_version(template), skill
         assert res.meta.prompt_version == f"{template}@v0.1", skill
 
@@ -329,7 +351,11 @@ async def test_mismatched_redacted_view_length_rejected(bundle):
         _ctx(bundle, provider),
     )
     assert ok.ok, ok.error
-    assert provider.calls[0].input_data["llm_redacted_text"] == same_len
+    # MockProvider 调用次数仍为 M0 冻结的 int 契约，且恰好调用一次
+    assert isinstance(provider.calls, int) and provider.calls == 1
+    assert len(provider.requests) == 1
+    assert provider.requests[0].input_data["llm_redacted_text"] == same_len
+    assert "parsed_text" not in provider.requests[0].input_data
 
 
 async def test_supplement_round_renders_supplement_template(bundle):
@@ -351,9 +377,16 @@ async def test_supplement_round_renders_supplement_template(bundle):
     res = await registry.invoke("supplement-questions", payload, _ctx(bundle, provider))
     assert res.ok, res.error
     assert res.meta.prompt_version == "question-supplement@v0.1"
-    assert len(provider.calls) == 1
-    system = provider.calls[0].messages[0]["content"]
-    user = provider.calls[0].messages[1]["content"]
-    assert "question-supplement@v0.1" in system
-    assert "题量不足 8<10" in user and "高危缺口 d04 未覆盖" in user
+    assert isinstance(provider.calls, int) and provider.calls == 1
+    assert len(provider.requests) == 1
+    system = provider.requests[0].messages[0]["content"]
+    user = provider.requests[0].messages[1]["content"]
+    # 渲染自 question-supplement 模板：system 为补题专家指令（含不可信数据边界），
+    # user 携带本轮 previous_errors 与缺口上下文；版本号由 meta.prompt_version 透出。
+    assert "定向补题专家" in system
+    assert "<<<UNTRUSTED_DOCUMENT>>>" in user and "<<<END_UNTRUSTED_DOCUMENT>>>" in user
+    # Jinja tojson 默认把非 ASCII 转成 \uXXXX 转义；先还原转义再断言错误原文确实进入模型输入。
+    decoded_user = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), user)
+    assert "题量不足 8<10" in decoded_user and "高危缺口 d04 未覆盖" in decoded_user
     assert "question_round" in user
+    assert "补充题" in system or "补题" in system

@@ -11,9 +11,37 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+# MinIO 客户端构造期网络调用的有界默认值：连接/读取 2 秒、最多重试 1 次。
+# 目的：配置了 MinIO 但服务不可达时快速显式回退本地，不允许默认 300s×5 次重试拖死启动/测试。
+DEFAULT_MINIO_CONNECT_TIMEOUT = 2.0
+DEFAULT_MINIO_READ_TIMEOUT = 2.0
+DEFAULT_MINIO_MAX_ATTEMPTS = 1
+
+
+def _bounded_http_client(
+    connect_timeout: float, read_timeout: float, max_attempts: int
+) -> "object":
+    """构造带显式超时与重试上限的 urllib3 PoolManager（供 Minio 客户端注入）。"""
+    import urllib3
+
+    retries = urllib3.Retry(
+        total=max_attempts,
+        connect=max_attempts,
+        read=max_attempts,
+        redirect=0,
+        status=0,
+        backoff_factor=0.0,
+        raise_on_status=False,
+    )
+    return urllib3.PoolManager(
+        timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout),
+        retries=retries,
+        maxsize=4,
+    )
 
 
 class ObjectStoreError(RuntimeError):
@@ -140,15 +168,37 @@ class MinioObjectStore:
         secret_key: str,
         bucket: str,
         secure: bool = False,
+        connect_timeout: float = DEFAULT_MINIO_CONNECT_TIMEOUT,
+        read_timeout: float = DEFAULT_MINIO_READ_TIMEOUT,
+        max_attempts: int = DEFAULT_MINIO_MAX_ATTEMPTS,
+        client: Any | None = None,
     ) -> None:
-        try:
-            from minio import Minio  # type: ignore[import-not-found]
-        except Exception as exc:  # noqa: BLE001
-            raise ObjectStoreError(
-                "MINIO_CLIENT_UNAVAILABLE",
-                f"未安装 minio 客户端，无法连接 MinIO: {type(exc).__name__}",
-            ) from exc
-        self._client = Minio(endpoint, access_key=access_key, secret_key=secret_key, secure=secure)
+        """构造 MinIO 客户端；``client`` 可注入假客户端用于隔离网络的单测。
+
+        非注入路径使用显式 connect/read timeout 与重试上限（默认 2s/2s/1 次），
+        避免 Minio 默认 300s 超时 + 5 次重试导致不可达时长时间阻塞。
+        """
+        if client is not None:
+            self._client = client
+        else:
+            try:
+                from minio import Minio  # type: ignore[import-not-found]
+            except Exception as exc:  # noqa: BLE001
+                raise ObjectStoreError(
+                    "MINIO_CLIENT_UNAVAILABLE",
+                    f"未安装 minio 客户端，无法连接 MinIO: {type(exc).__name__}",
+                ) from exc
+            if connect_timeout <= 0 or read_timeout <= 0:
+                raise ObjectStoreError("INVALID_MINIO_TIMEOUT", "MinIO connect/read 超时必须大于 0")
+            attempts = max(0, int(max_attempts))
+            self._http = _bounded_http_client(connect_timeout, read_timeout, attempts)
+            self._client = Minio(
+                endpoint,
+                access_key=access_key,
+                secret_key=secret_key,
+                secure=secure,
+                http_client=self._http,
+            )
         self.bucket = bucket
         self.fallback = False
         self.fallback_reason = ""
@@ -225,11 +275,15 @@ def build_object_store(
     minio_secret_key: str | None = None,
     minio_bucket: str = "recruit",
     minio_secure: bool = False,
+    connect_timeout: float = DEFAULT_MINIO_CONNECT_TIMEOUT,
+    read_timeout: float = DEFAULT_MINIO_READ_TIMEOUT,
+    max_attempts: int = DEFAULT_MINIO_MAX_ATTEMPTS,
 ) -> tuple[ObjectStore, ObjectStoreInfo]:
     """构造对象存储：配置齐全且客户端可用→MinIO；否则显式回退本地目录并记录原因。"""
     configured = bool(minio_endpoint and minio_access_key and minio_secret_key)
     if not configured:
-        reason = "未配置 MINIO_ENDPOINT / MINIO_ACCESS_KEY / MINIO_SECRET_KEY，使用本地文件回退（fallback）"
+        # 回退原因只描述缺失类别，不透出具体凭据类环境变量名（响应/日志可安全展示）。
+        reason = "未配置 MinIO 端点或凭据，使用本地文件回退（fallback）"
         logger.warning("object_store backend=local fallback=true reason=%s", reason)
         return LocalObjectStore(local_dir, fallback_reason=reason), ObjectStoreInfo(
             backend="local", fallback=True, fallback_reason=reason
@@ -241,6 +295,9 @@ def build_object_store(
             secret_key=minio_secret_key or "",
             bucket=minio_bucket,
             secure=minio_secure,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_attempts=max_attempts,
         )
         logger.info("object_store backend=minio fallback=false bucket=%s", minio_bucket)
         return store, ObjectStoreInfo(backend="minio", fallback=False)

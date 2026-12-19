@@ -41,6 +41,13 @@ EMBEDDING_DIM = 64
 DEFAULT_RRF_MAX_RESULTS = 10
 DEFAULT_TOP_K = 10
 _MISSING = object()
+# 种子题库 source 的统一规范标识（入库/测试/文档一致口径）
+SEED_SOURCE = "seed_bank"
+
+
+def normalize_job_family(value: Any) -> str:
+    """规范化岗位族标识：去首尾空白、转小写、空白与下划线统一为连字符（ai_agent → ai-agent）。"""
+    return re.sub(r"[\s_]+", "-", str(value or "").strip().lower()).strip("-")
 
 
 class KnowledgeError(RuntimeError):
@@ -274,6 +281,9 @@ def load_seed_questions(
             job_families = [job_families]
         if not isinstance(job_families, list):
             raise SeedBankError(f"种子题 {qid} tags.job_family 必须是数组")
+        # 统一规范化岗位族标识（下划线/空白→连字符、小写），保证种子题、过滤输入与命中元数据同口径。
+        job_families = [normalize_job_family(x) for x in job_families if normalize_job_family(x)]
+        tags = {**dict(tags), "job_family": list(job_families)}
         try:
             question = Question.model_validate(
                 {
@@ -460,8 +470,11 @@ def matches_filters(chunk: ChunkRecord, filters: Mapping[str, Any] | None) -> bo
             if chunk.question_id not in allowed:
                 return False
         elif key == "job_family":
-            # 岗位族为软过滤：记录未标注 job_family 也保留，避免误伤跨族题
-            if chunk.job_family and chunk.job_family not in allowed:
+            # 岗位族为软过滤：记录未标注 job_family 也保留，避免误伤跨族题；
+            # 比较前双方统一规范化（ai_agent 与 ai-agent 等价），其它族明确排除。
+            chunk_family = normalize_job_family(chunk.job_family)
+            allowed_families = {normalize_job_family(v) for v in allowed}
+            if chunk_family and chunk_family not in allowed_families:
                 return False
         elif key == "skills":
             tags = chunk.metadata.get("tags") or {}
@@ -923,7 +936,10 @@ class MilvusVectorStore:
             vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["question_id"])))
             clauses.append(f"question_id in [{vals}]")
         if filters.get("job_family"):
-            vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["job_family"])))
+            vals = ", ".join(
+                json.dumps(normalize_job_family(v), ensure_ascii=False)
+                for v in sorted({normalize_job_family(x) for x in _filter_values(filters["job_family"])})
+            )
             clauses.append(f'(job_family == "" or job_family in [{vals}])')
         return " and ".join(clauses) or 'chunk_id != ""'
 
@@ -1028,11 +1044,10 @@ class KnowledgeRetriever:
             except Exception as exc:  # noqa: BLE001 - 运行期降级必须可见且不阻断主线
                 reason = f"Milvus 检索失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
                 logger.warning("kb-search degraded=true reason=%s", reason)
-                fallback = self.local.search(
+                # RetrievalResult 为冻结结构，降级原因通过 local.search 入参一次性写入，不再二次赋值。
+                return self.local.search(
                     query, filters=filters, top_k=top_k, rag_cfg=cfg, degraded_reason=reason, backend="local_seed"
                 )
-                fallback.degraded_reason = reason
-                return fallback
         reason = self.info.fallback_reason or "主向量库未启用，使用本地种子适配器（显式降级）"
         logger.warning("kb-search degraded=true backend=local_seed reason=%s", reason)
         return self.local.search(

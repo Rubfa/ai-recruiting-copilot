@@ -86,14 +86,18 @@ class MockProvider:
 
     def __init__(self, model: str = "mock-deterministic-v1") -> None:
         self.model = model
+        # M0 契约：calls 必须是 int（调用次数）；M1 新增 requests 列表保存每次请求明细供断言，
+        # 两者保持同步递增（calls == len(requests)）。
         self.calls: int = 0
         self.calls_by_purpose: dict[str, int] = {}
+        self.requests: list[LLMRequest] = []
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         # 延迟导入避免模块循环（mock_engine 不需要 provider）
         from app.providers import mock_engine
 
         self.calls += 1
+        self.requests.append(request)
         self.calls_by_purpose[request.purpose] = self.calls_by_purpose.get(request.purpose, 0) + 1
         payload = mock_engine.respond(request.purpose, request.input_data or {})
         content = json.dumps(payload, ensure_ascii=False)

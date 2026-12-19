@@ -367,7 +367,7 @@ total           = min(100, base_100 + education_bonus)
 | `POST /api/resumes` | multipart 上传简历，`sha256` 幂等（首次 201、重复 200 `idempotent=true`） |
 | `POST /api/screenings` · `GET /api/screenings` · `GET /api/screenings/{application_id}` | 创建筛选（跑到 `hr_gate` 挂起）、列表、快照查询（支持 `run_version`） |
 | `GET /api/screenings/{application_id}/report` · `GET /api/screenings/{application_id}/events` | 匹配报告、事件序列（outbox / hr_decision / run_status / snapshot，非 SSE） |
-| `POST /api/decisions` · `GET /api/decisions` | HR 决策四值 + 非空理由（通过 / 待定 / 驳回 / 淘汰），与 CLI 同一 interrupt/resume 语义 |
+| `POST /api/decisions` · `GET /api/decisions` | HR 决策四值 + 非空理由（通过 / 待定 / 驳回 / 淘汰），与 CLI 同一 interrupt/resume 语义；硬门槛终态（`rejected_hard_gate` / `needs_manual_education`）再决策 → `409 SCREENING_NOT_ACTIONABLE`（无可执行 HR 决策）；旧版本/已决策只读终态（驳回后的旧版本 `rejected_by_hr` / 已淘汰 / 已完成）再决策 → `409 RUN_READ_ONLY`（M0 冻结码）；线程存在但不在可恢复 interrupt 点 → `409 SCREENING_NOT_ACTIONABLE` |
 | `GET /api/question-sets/{application_id}` · `GET /api/question-sets/{application_id}/export?format=json\|md` | 题单查询与导出 |
 | 错误信封 | `{"ok": false, "error": {"code", "message", "details"?}, "trace_id"}`，`X-Trace-ID` 透传 |
 

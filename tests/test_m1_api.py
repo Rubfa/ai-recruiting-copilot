@@ -79,7 +79,36 @@ def test_health_and_trace_envelope(env):
     assert body["data"]["status"] == "ok"
     assert body["data"]["llm_mode"] == "mock"
     text = resp.text.lower()
+    # P0-01：health 响应不得暴露 MINIO_* 环境变量名或任何敏感串/凭据原值
     assert "api_key" not in text and "secret" not in text
+    assert "minio_" not in text
+    for token in ("access_key", "password", "token", "credential"):
+        assert token not in text
+
+
+def test_object_store_meta_redacts_secret_env_names_and_values():
+    """P0-01：对象存储回退原因脱敏：凭据类环境变量名与值都不出现在响应摘要。"""
+    from types import SimpleNamespace
+
+    from app.api.app import _object_store_meta
+
+    meta = _object_store_meta(
+        SimpleNamespace(
+            backend="local",
+            fallback=True,
+            fallback_reason=(
+                "MINIO_SECRET_KEY=super-secret-token MINIO_ACCESS_KEY=ak-123456 "
+                "api_key=sk-live-abcdef123456 MINIO_ENDPOINT is not set"
+            ),
+        )
+    )
+    blob = json.dumps(meta, ensure_ascii=False)
+    assert "MINIO_SECRET_KEY" not in blob
+    assert "MINIO_ACCESS_KEY" not in blob
+    assert "super-secret-token" not in blob
+    assert "ak-123456" not in blob
+    assert "sk-live-abcdef123456" not in blob
+    assert "[redacted]" in blob
 
 
 def test_error_envelope_for_missing_job_and_validation(env):
@@ -302,8 +331,12 @@ def test_hard_gate_reject_has_no_question_set(env):
         "/api/decisions",
         json={"application_id": "app-hard-001", "decision": "通过", "reason": "尝试恢复"},
     )
+    # 硬门槛终态没有可执行的 HR 决策：API 层返回 SCREENING_NOT_ACTIONABLE（引擎层 RUN_READ_ONLY 不变）。
     assert dec.status_code == 409
-    assert dec.json()["error"]["code"] == "SCREENING_NOT_ACTIONABLE"
+    err = dec.json()["error"]
+    assert err["code"] == "SCREENING_NOT_ACTIONABLE"
+    assert "只读终态" in err["message"]
+    assert "rejected_hard_gate" in err["message"]
 
     listed = client.get("/api/screenings?application_id=app-hard-001")
     assert listed.status_code == 200
@@ -314,6 +347,59 @@ def test_hard_gate_reject_has_no_question_set(env):
     assert miss.status_code == 404 and miss.json()["error"]["code"] == "SCREENING_NOT_FOUND"
     miss_events = client.get("/api/screenings/never-existed/events")
     assert miss_events.status_code == 404
+
+
+def test_old_run_version_after_reject_stays_run_read_only(env):
+    """P0-03：驳回后旧版本线程只读保持 RUN_READ_ONLY；新版本 v2 正常可决策。"""
+    client, _ = env
+    job = _make_job(client)
+    up = _upload(client, "res-jd-ai-agent-01.md", job_id=job["job_id"])
+    assert up.status_code == 201
+    doc_id = up.json()["data"]["document"]["doc_id"]
+    first = _create_screening(client, job["job_id"], doc_id, app_id="app-rerun-001")
+    assert first["status"] == "awaiting_hr" and first["run_version"] == 1
+
+    rejected = client.post(
+        "/api/decisions",
+        json={
+            "application_id": "app-rerun-001",
+            "run_version": 1,
+            "decision": "驳回",
+            "reason": "证据不足，重跑匹配",
+            "rerun_from": "match_draft",
+        },
+    )
+    assert rejected.status_code == 200, rejected.text
+    v2 = rejected.json()["data"]
+    assert v2["run_version"] == 2
+    assert v2["status"] == "awaiting_hr" and v2["interrupted"] is True
+
+    old = client.post(
+        "/api/decisions",
+        json={
+            "application_id": "app-rerun-001",
+            "run_version": 1,
+            "decision": "通过",
+            "reason": "尝试修改旧版本终态",
+        },
+    )
+    assert old.status_code == 409, old.text
+    err = old.json()["error"]
+    assert err["code"] == "RUN_READ_ONLY"
+    assert "只读终态" in err["message"]
+
+    ok = client.post(
+        "/api/decisions",
+        json={
+            "application_id": "app-rerun-001",
+            "run_version": 2,
+            "decision": "通过",
+            "reason": "新版本复核通过",
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["data"]["status"] == "completed"
+    assert ok.json()["data"]["question_set"]["count"] >= 10
 
 
 def test_uploaded_markdown_parse_status_for_empty_file(env):
