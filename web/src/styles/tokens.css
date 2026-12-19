@@ -19,13 +19,13 @@
   --c-ink-600: #24365a;
   --c-on-dark: #e2e8f0;
   --c-on-dark-muted: #94a3b8;
-  --c-on-dark-faint: #64748b;
+  --c-on-dark-faint: #94a3b8;
 
   /* 文字层级（浅色背景） */
   --c-text: #0f172a;
   --c-text-secondary: #475569;
-  --c-text-muted: #64748b;
-  --c-text-faint: #94a3b8;
+  --c-text-muted: #5a6a82;
+  --c-text-faint: #5f7089;
 
   /* 边框 */
   --c-border: #e2e8f0;
@@ -57,7 +57,7 @@
   --c-info-border: #bae6fd;
 
   /* 渐变 */
-  --grad-brand: linear-gradient(135deg, #3b82f6 0%, #7c3aed 100%);
+  --grad-brand: linear-gradient(135deg, #2563eb 0%, #6d28d9 100%);
   --grad-topbar: linear-gradient(120deg, #0b1324 0%, #111c33 58%, #162442 100%);
   --grad-sidebar: linear-gradient(180deg, #0c1426 0%, #0a1120 100%);
   --grad-card-accent: linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%);

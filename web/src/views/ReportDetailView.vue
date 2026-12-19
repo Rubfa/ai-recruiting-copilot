@@ -158,10 +158,23 @@ const isHistorical = computed(
   () => activeRunVersion.value !== null && currentVersion.value !== activeRunVersion.value,
 )
 
+// 当前版本最近一次 HR 决策：用于区分 rejected_by_hr 在语义上的「驳回（历史只读）」与「淘汰（终局）」
+const latestCurrentDecision = computed(() => {
+  const rows = decisions.value
+    .filter((d) => Number(d.run_version) === Number(currentVersion.value))
+    .slice()
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')))
+  return rows.length ? rows[rows.length - 1]?.decision || '' : ''
+})
+
 const statusText = computed(() => {
   const status = view.value?.status || ''
-  if (isHistorical.value) return `历史版本只读 · ${runStatusLabel(status)}`
-  return runStatusLabel(status)
+  let label = runStatusLabel(status)
+  if (status === 'rejected_by_hr' && latestCurrentDecision.value === '淘汰') {
+    label = 'HR 已淘汰'
+  }
+  if (isHistorical.value) return `历史版本只读 · ${label}`
+  return label
 })
 
 const nonActionableReason = computed(() => {
@@ -174,8 +187,17 @@ const nonActionableReason = computed(() => {
   if (status === 'needs_manual_education') {
     return '学历待人工复核：该运行在 HR 决策前已暂停流转，当前没有可执行的 HR 决策。'
   }
-  if (status === 'rejected_by_hr' || isHistorical.value) {
-    return `该版本已被驳回，当前为只读历史版本；请切换到当前版本 v${activeRunVersion.value ?? '—'} 继续决策。`
+  if (status === 'rejected_by_hr') {
+    if (latestCurrentDecision.value === '淘汰') {
+      return '该运行已按 HR「淘汰」决策终止并写入决策历史，当前只读，不可重复提交。'
+    }
+    if (isHistorical.value) {
+      return `该版本已被驳回，当前为只读历史版本；请切换到当前版本 v${activeRunVersion.value ?? '—'} 继续决策。`
+    }
+    return '该版本已被驳回，当前为只读历史版本。'
+  }
+  if (isHistorical.value) {
+    return `当前为只读历史版本，请切换到当前版本 v${activeRunVersion.value ?? '—'} 查看或继续决策。`
   }
   if (status === 'completed') {
     return '该运行已完成 HR 终局决策（通过或淘汰），决策记录只读，不可重复提交。'
@@ -487,16 +509,22 @@ async function load(version?: number): Promise<void> {
     const queryVersion = parseVersion(route.query.run_version)
     const target = version ?? queryVersion ?? active
     currentVersion.value = target
-    const [viewData, reportData, decisionData] = await Promise.all([
+    const viewData =
       fallbackView && Number(fallbackView.run_version) === target
-        ? Promise.resolve(fallbackView)
-        : getScreening(applicationId.value, target),
-      getScreeningReport(applicationId.value, target).catch((err) => {
-        if (err instanceof ApiClientError && (err.status === 404 || err.code === 'REPORT_NOT_FOUND')) {
-          return null
-        }
-        throw err
-      }),
+        ? fallbackView
+        : await getScreening(applicationId.value, target)
+    // 硬门槛环节直接终结的运行没有匹配报告：跳过报告请求，避免无意义的 404 控制台噪音。
+    const skipReport =
+      viewData.status === 'rejected_hard_gate' || viewData.status === 'needs_manual_education'
+    const [reportData, decisionData] = await Promise.all([
+      skipReport
+        ? Promise.resolve(null)
+        : getScreeningReport(applicationId.value, target).catch((err) => {
+            if (err instanceof ApiClientError && (err.status === 404 || err.code === 'REPORT_NOT_FOUND')) {
+              return null
+            }
+            throw err
+          }),
       listDecisions(applicationId.value),
     ])
     view.value = viewData
@@ -676,6 +704,21 @@ onMounted(() => {
     >
       <el-button type="primary" @click="goReports">返回匹配报告列表</el-button>
     </StatePanel>
+
+    <section
+      v-else-if="!report && isHardGateBlocked"
+      class="card hard-gate-blocked"
+      data-testid="report-hard-gate-blocked"
+      role="status"
+    >
+      <p class="eyebrow">硬门槛拦截 · 无匹配报告</p>
+      <h2 class="blocked-title">本运行未通过硬门槛，不进入 11 维评分与 HR 决策</h2>
+      <p class="blocked-desc">
+        当前版本状态为「{{ statusText }}」。硬门槛在规则层直接给出结论，因此不会生成匹配报告，
+        也不提供通过 / 待定 / 驳回 / 淘汰按钮；如需人工复核学历等门槛条件，请查看筛选运行详情或重新配置岗位要求后再发起筛选。
+      </p>
+      <el-button type="primary" @click="goReports">返回匹配报告列表</el-button>
+    </section>
 
     <StatePanel v-else-if="error" variant="error" title="匹配报告加载失败" :description="error">
       <el-button :icon="Refresh" @click="refresh">重新加载</el-button>
@@ -1018,7 +1061,7 @@ onMounted(() => {
               variant="info"
               compact
               title="尚无 HR 决策记录"
-              description="在右侧提交通过 / 待定 / 驳回 / 淘汰后，记录会出现在这里并写入后端 decision_feedback。"
+              description="在右侧提交通过 / 待定 / 驳回 / 淘汰后，记录会出现在这里并写入后端 HR 决策历史（hr_decisions）。"
             />
           </section>
         </div>
@@ -1029,7 +1072,7 @@ onMounted(() => {
             <div class="card-header">
               <div>
                 <h2 id="decision-title" class="card-title">HR 决策</h2>
-                <p class="card-subtitle">四种决策均需填写非空理由；终局决策会写入 decision_feedback。</p>
+                <p class="card-subtitle">四种决策均需填写非空理由；记录写入后端 HR 决策历史（hr_decisions）。</p>
               </div>
               <StatusPill :status="view.status" :label="statusText" size="sm" />
             </div>
@@ -2324,6 +2367,32 @@ onMounted(() => {
   margin: 0;
   font-size: 11px;
   line-height: 1.6;
+}
+
+.hard-gate-blocked {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  max-width: 760px;
+  margin: var(--space-4) auto;
+  padding: var(--space-8);
+  border-left: 4px solid var(--c-warning);
+  background: var(--c-warning-soft);
+}
+
+.blocked-title {
+  margin: 0;
+  font-size: var(--text-xl);
+  line-height: 1.4;
+  color: var(--c-text);
+}
+
+.blocked-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--c-text-secondary);
 }
 
 @media (max-width: 1120px) {

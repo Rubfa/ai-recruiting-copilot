@@ -957,7 +957,7 @@ onMounted(() => {
 .align-right {
   text-align: right;
 }
-@media (max-width: 1180px) {
+@media (max-width: 1360px) {
   .history-head {
     display: none;
   }

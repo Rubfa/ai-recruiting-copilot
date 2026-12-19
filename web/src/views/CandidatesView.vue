@@ -192,7 +192,7 @@ async function refresh(): Promise<void> {
     rows.value = screeningsData.screenings || []
     // 列表读模型暂未带 11 维明细；逐条读取报告用于排行榜的维度/Flag 筛选（失败静默降级）。
     // 硬门槛拦截在规则层直接终结，没有匹配报告，跳过后端请求避免控制台无意义的 404。
-    const noReportStatuses = new Set(['rejected_hard_gate'])
+    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education'])
     const entries = await Promise.all(
       rows.value.map(async (row) => {
         if (noReportStatuses.has(String(row.status || ''))) {

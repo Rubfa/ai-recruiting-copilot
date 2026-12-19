@@ -1,0 +1,2 @@
+# E2E 隔离运行目录（Playwright 配置创建的临时 SQLite/checkpoint/objects，结束后自动清理）
+.e2e-run-*/
