@@ -1237,14 +1237,27 @@ class InterviewService:
         return self.build_view(row, state=row.get("state") if isinstance(row.get("state"), dict) else {}, report_row=report_row)
 
     async def get_report(self, interview_id: str) -> dict[str, Any]:
-        """读取终评报告（含 HR 字段）；不存在抛 404。"""
+        """读取终评报告（含 HR 字段）。
+
+        契约（D-M2-06，以报告是否已生成为界）：
+        - 面试不存在 → 404 INTERVIEW_NOT_FOUND；
+        - 面试存在但终评报告尚未生成（in_progress/aborted 等未结束）→ 409 REPORT_NOT_READY；
+        - awaiting_hr（报告已生成、待 HR 决策，hr_decision=null）与 completed → 200。
+        """
         self._require()
         assert self.store is not None
         iid = str(interview_id or "").strip()
+        interview = await self.store.get_interview(iid)
+        if interview is None:
+            raise InterviewNotFoundError(
+                f"面试不存在: {iid}", code="INTERVIEW_NOT_FOUND", http_status=404
+            )
         row = await self.store.get_interview_report(iid)
         if row is None:
-            raise InterviewNotFoundError(
-                f"终评报告尚未生成: {iid}", code="REPORT_NOT_FOUND", http_status=404
+            raise InterviewConflictError(
+                f"终评报告尚未生成（面试尚未结束）: {iid}",
+                code="REPORT_NOT_READY",
+                http_status=409,
             )
         return row
 

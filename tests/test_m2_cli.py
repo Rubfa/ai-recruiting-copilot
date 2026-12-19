@@ -162,3 +162,92 @@ def test_cli_interview_error_paths_and_exit_codes(tmp_path):
         "SELECT status FROM interviews WHERE interview_id=?", ("iv-cli-pending",)
     ).fetchone()["status"] == "awaiting_hr"
     con.close()
+
+
+def test_cli_interview_hr_reason_contract(tmp_path):
+    """F-P0-B：--hr-reason 无默认业务文案；仅通过允许省略，待定/淘汰缺失或空白 exit2 且不落终局。"""
+    asyncio.run(_seed(tmp_path))
+    con = sqlite3.connect(tmp_path / "recruit.sqlite")
+    con.row_factory = sqlite3.Row
+
+    def _state(iid: str) -> tuple[str, object, int]:
+        row = con.execute(
+            "SELECT status FROM interviews WHERE interview_id=?", (iid,)
+        ).fetchone()
+        rep = con.execute(
+            "SELECT hr_decision FROM interview_reports WHERE interview_id=?", (iid,)
+        ).fetchone()
+        fb = con.execute(
+            "SELECT COUNT(*) AS c FROM decision_feedback WHERE decision_id=?",
+            (f"interview:{iid}",),
+        ).fetchone()
+        return (str(row["status"]) if row else "", rep["hr_decision"] if rep else None, int(fb["c"]))
+
+    # 1) 淘汰缺 --hr-reason：exit 2 HR_REASON_REQUIRED，仍 awaiting_hr、无终局/反馈
+    proc = _run_cli(
+        "interview", "--data-dir", str(tmp_path), "--interview-id", "iv-cli-elim-noreason",
+        "--hr-decision", "淘汰", "--json",
+    )
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    body = _parse_json_stdout(proc.stdout)
+    assert body["ok"] is False and body["exit_code"] == 2
+    assert body["error"]["code"] == "HR_REASON_REQUIRED"
+    assert body["error"]["retryable"] is False
+    assert _state("iv-cli-elim-noreason") == ("awaiting_hr", None, 0)
+
+    # 2) 待定缺 --hr-reason：exit 2，不推进终局
+    proc = _run_cli(
+        "interview", "--data-dir", str(tmp_path), "--interview-id", "iv-cli-pending-noreason",
+        "--hr-decision", "待定", "--json",
+    )
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    assert _parse_json_stdout(proc.stdout)["error"]["code"] == "HR_REASON_REQUIRED"
+    assert _state("iv-cli-pending-noreason") == ("awaiting_hr", None, 0)
+
+    # 3) 待定空白 --hr-reason：exit 2，不推进终局
+    proc = _run_cli(
+        "interview", "--data-dir", str(tmp_path), "--interview-id", "iv-cli-pending-blank",
+        "--hr-decision", "待定", "--hr-reason", "   ", "--json",
+    )
+    assert proc.returncode == 2, proc.stderr + proc.stdout
+    assert _parse_json_stdout(proc.stdout)["error"]["code"] == "HR_REASON_REQUIRED"
+    assert _state("iv-cli-pending-blank") == ("awaiting_hr", None, 0)
+
+    # 4) 淘汰带非空理由：exit 0 正常完成并写 decision_feedback
+    proc = _run_cli(
+        "interview", "--data-dir", str(tmp_path), "--interview-id", "iv-cli-elim-reason",
+        "--hr-decision", "淘汰", "--hr-reason", "项目经历与岗位要求不匹配", "--json",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    body = _parse_json_stdout(proc.stdout)
+    assert body["status"] == "completed"
+    assert body["hr_decision"]["decision"] == "淘汰"
+    status, hr_dec, fb = _state("iv-cli-elim-reason")
+    assert (status, hr_dec, fb) == ("completed", "淘汰", 1)
+    fb_row = con.execute(
+        "SELECT decision, reason_text, operator FROM decision_feedback WHERE decision_id=?",
+        ("interview:iv-cli-elim-reason",),
+    ).fetchone()
+    assert fb_row["decision"] == "淘汰"
+    assert fb_row["reason_text"] == "项目经历与岗位要求不匹配"
+    assert fb_row["operator"] == "hr"
+
+    # 5) 通过缺省理由：按契约允许，exit 0 正常完成
+    proc = _run_cli(
+        "interview", "--data-dir", str(tmp_path), "--interview-id", "iv-cli-pass-noreason",
+        "--json",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    body = _parse_json_stdout(proc.stdout)
+    assert body["status"] == "completed"
+    assert body["hr_decision"]["decision"] == "通过"
+    status, hr_dec, fb = _state("iv-cli-pass-noreason")
+    assert (status, hr_dec, fb) == ("completed", "通过", 1)
+    fb_row = con.execute(
+        "SELECT decision, reason_text FROM decision_feedback WHERE decision_id=?",
+        ("interview:iv-cli-pass-noreason",),
+    ).fetchone()
+    assert fb_row["decision"] == "通过"
+    assert fb_row["reason_text"] == ""
+
+    con.close()

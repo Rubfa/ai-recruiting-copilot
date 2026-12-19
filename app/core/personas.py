@@ -28,6 +28,8 @@ PERSONA_IDS: tuple[str, ...] = (
     "structured_hiring_manager",
 )
 _PERSONA_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# 角色包版本必须是严格语义化版本 x.y.z（禁止前导零/预发布/空白/非字符串）
+_PERSONA_VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 # 场景二 5 个面试 Prompt 模板名（纳入 bundle:persona:<id> 的版本+sha256；不写入 config_items）
 INTERVIEW_PROMPT_NAMES: tuple[str, ...] = (
     "interview_answer_analyze",
@@ -199,8 +201,11 @@ def load_persona(
     version = manifest.get("version")
     if not isinstance(label, str) or not label.strip():
         raise PersonaError("PERSONA_MANIFEST_INVALID", f"{rel_dir} label 必须为非空字符串")
-    if not isinstance(version, str) or not version.strip():
-        raise PersonaError("PERSONA_MANIFEST_INVALID", f"{rel_dir} version 必须为非空字符串")
+    if not isinstance(version, str) or not _PERSONA_VERSION_RE.fullmatch(version):
+        raise PersonaError(
+            "PERSONA_MANIFEST_INVALID",
+            f"{rel_dir} version 必须为严格语义化版本 x.y.z（收到 {version!r}）",
+        )
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != set(_PERSONA_FILES):
         raise PersonaError(
@@ -231,7 +236,7 @@ def load_persona(
     return PersonaPackage(
         persona_id=persona_id,
         label=label.strip(),
-        version=version.strip(),
+        version=version,
         persona_md=texts["persona.md"],
         methodology_md=texts["methodology.md"],
         manifest=manifest,
@@ -327,6 +332,8 @@ def load_persona_from_bundle(bundle: Any) -> PersonaPackage:
     prompt_hash = p_val.get("prompt_hash")
     if not all(isinstance(x, str) and x.strip() for x in (persona_md, methodology_md, label, version, prompt_hash)):
         raise PersonaError("PERSONA_BUNDLE_INVALID", "persona 配置项字段缺失")
+    if not isinstance(version, str) or not _PERSONA_VERSION_RE.fullmatch(version):
+        raise PersonaError("PERSONA_BUNDLE_INVALID", "persona 配置项 version 必须为严格语义化版本 x.y.z")
     if not isinstance(manifest, dict) or manifest.get("persona_id") != pid:
         raise PersonaError("PERSONA_TAMPERED", "persona manifest 非法")
     if manifest.get("label") != label or manifest.get("version") != version:
@@ -344,7 +351,7 @@ def load_persona_from_bundle(bundle: Any) -> PersonaPackage:
     return PersonaPackage(
         persona_id=pid,
         label=label.strip(),
-        version=version.strip(),
+        version=version,
         persona_md=persona_md,
         methodology_md=methodology_md,
         manifest=dict(manifest),

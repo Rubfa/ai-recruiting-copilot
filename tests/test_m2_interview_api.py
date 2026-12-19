@@ -354,3 +354,98 @@ def test_interview_api_early_end_and_answer_idempotency(tmp_path):
         assert rep["report"]["interview_id"] == "iv-api-early"
         assert rep["report"]["unexamined_items"]
         assert any("未充分考察" in x for x in rep["report"]["unexamined_items"])
+
+
+def _assert_error_envelope(resp, *, status: int, code: str, trace_id: str | None = None) -> dict:
+    """统一错误信封：ok/data/error{code,message,retryable}/evidence_refs/meta/trace_id + X-Trace-ID。"""
+    assert resp.status_code == status, resp.text
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["data"] is None
+    assert body["error"]["code"] == code
+    assert isinstance(body["error"]["message"], str) and body["error"]["message"]
+    assert body["error"]["retryable"] is False
+    assert isinstance(body["evidence_refs"], list)
+    assert isinstance(body["meta"], dict)
+    assert isinstance(body["trace_id"], str) and body["trace_id"]
+    assert resp.headers.get("X-Trace-ID") == body["trace_id"]
+    if trace_id is not None:
+        assert body["trace_id"] == trace_id
+    return body
+
+
+def test_interview_report_status_contract(tmp_path):
+    """D-M2-06：不存在 404；报告未生成（in_progress/aborted）409 REPORT_NOT_READY；awaiting_hr/completed 200。"""
+    import asyncio
+
+    asyncio.run(_seed(tmp_path))
+    base = _settings(tmp_path)
+    application = create_app(base, provider=MockProvider(), registry=build_registry())
+    with TestClient(application) as client:
+        # 1) 面试不存在 → 404 INTERVIEW_NOT_FOUND（统一信封）
+        r_missing = client.get(
+            "/api/interviews/iv-report-missing/report",
+            headers={"X-Trace-ID": "trace-report-404"},
+        )
+        _assert_error_envelope(
+            r_missing, status=404, code="INTERVIEW_NOT_FOUND", trace_id="trace-report-404"
+        )
+
+        # 2) 刚创建（in_progress，报告未生成）→ 409 REPORT_NOT_READY
+        iid = "iv-api-report"
+        r_create = client.post(
+            "/api/interviews",
+            json={"application_id": APP_ID, "persona_id": "friendly_hr", "interview_id": iid},
+        )
+        assert r_create.status_code == 201, r_create.text
+        assert r_create.json()["data"]["status"] == "in_progress"
+        r_early = client.get(
+            f"/api/interviews/{iid}/report",
+            headers={"X-Trace-ID": "trace-report-inprogress"},
+        )
+        _assert_error_envelope(
+            r_early, status=409, code="REPORT_NOT_READY", trace_id="trace-report-inprogress"
+        )
+
+        # 3) 答 1 题后仍 in_progress → 409 REPORT_NOT_READY
+        r_ans = client.post(f"/api/interviews/{iid}/answers", json={"answer": ANSWERS[0]})
+        assert r_ans.status_code == 200, r_ans.text
+        assert r_ans.json()["data"]["status"] == "in_progress"
+        r_mid = client.get(f"/api/interviews/{iid}/report")
+        _assert_error_envelope(r_mid, status=409, code="REPORT_NOT_READY")
+
+        # 4) 提前结束 → awaiting_hr（报告已生成、未 HR 决策）→ 200，hr_decision=null
+        r_end = client.post(f"/api/interviews/{iid}/end")
+        assert r_end.status_code == 200, r_end.text
+        assert r_end.json()["data"]["status"] == "awaiting_hr"
+        r_awaiting = client.get(f"/api/interviews/{iid}/report")
+        assert r_awaiting.status_code == 200, r_awaiting.text
+        body_wait = r_awaiting.json()
+        assert body_wait["ok"] is True and body_wait["error"] is None
+        assert body_wait["data"]["interview_id"] == iid
+        assert body_wait["data"]["hr_decision"] is None
+        assert body_wait["data"]["report"]["interview_id"] == iid
+        assert body_wait["data"]["persona_snapshot"]["prompt_hash"] == persona_prompt_hash("friendly_hr")
+
+        # 5) HR 通过 → completed → 200，报告与 HR 决策一致
+        r_hr = client.post(
+            f"/api/interviews/{iid}/hr-decision",
+            json={"decision": "通过", "reason": "综合达标"},
+        )
+        assert r_hr.status_code == 200, r_hr.text
+        assert r_hr.json()["data"]["status"] == "completed"
+        r_done = client.get(f"/api/interviews/{iid}/report")
+        assert r_done.status_code == 200, r_done.text
+        body_done = r_done.json()
+        assert body_done["ok"] is True
+        assert body_done["data"]["hr_decision"] == "通过"
+        assert body_done["data"]["hr_reason"] == "综合达标"
+        assert body_done["data"]["report"]["interview_id"] == iid
+
+        # 6) 面试存在但报告缺失（如 aborted 未结束）→ 409 REPORT_NOT_READY
+        con = sqlite3.connect(tmp_path / "recruit.sqlite")
+        con.execute("DELETE FROM interview_reports WHERE interview_id=?", (iid,))
+        con.commit()
+        con.close()
+        r_aborted = client.get(f"/api/interviews/{iid}/report")
+        _assert_error_envelope(r_aborted, status=409, code="REPORT_NOT_READY")

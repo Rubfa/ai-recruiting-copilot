@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -165,6 +166,129 @@ def test_manifest_fields_and_whitelist_validated(tmp_path: Path) -> None:
     with pytest.raises(PersonaError) as ei2:
         load_persona_assets(root2)
     assert ei2.value.code == "PERSONA_WHITELIST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    [
+        "abc",
+        "1.0",
+        "01.0.0",
+        "1.0.0-test",
+        "",
+        "   ",
+        " 1.0.0",
+        "1.0.0 ",
+        "1.0.0.0",
+        "v1.0.0",
+        None,
+        1,
+    ],
+)
+def test_persona_manifest_version_strict_semver_rejected(tmp_path: Path, bad_version: Any) -> None:
+    """F-P0-A：角色包 version 必须是严格 x.y.z semver，任何非法形态 fail-closed。"""
+    root = _copy_config(tmp_path)
+    path = root / "personas" / "friendly_hr" / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = bad_version
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PersonaError) as ei:
+        load_persona("friendly_hr", root)
+    assert ei.value.code == "PERSONA_MANIFEST_INVALID"
+    # 错误信息不泄露配置根绝对路径
+    assert str(root) not in ei.value.message
+
+
+def test_persona_manifest_version_valid_semver_accepted(tmp_path: Path) -> None:
+    """合法严格 semver 1.0.0 仍可加载，且版本号原样透传（不 strip 篡改空白）。"""
+    root = _copy_config(tmp_path)
+    path = root / "personas" / "friendly_hr" / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = "1.0.0"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    pkg = load_persona("friendly_hr", root)
+    assert pkg.version == "1.0.0"
+
+
+def test_persona_manifest_version_accepts_nonzero_strict_semver(tmp_path: Path) -> None:
+    """严格 semver 允许正常多段数字版本（如 2.10.3）。"""
+    root = _copy_config(tmp_path)
+    path = root / "personas" / "strict_tech_director" / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = "2.10.3"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    pkg = load_persona("strict_tech_director", root)
+    assert pkg.version == "2.10.3"
+
+
+def test_invalid_sync_bad_persona_version(tmp_path: Path) -> None:
+    """F-P0-A：config-sync --with-personas 遇到坏版本 exit 1，config_items/config_snapshots 零变化。"""
+    db = tmp_path / "badver.sqlite"
+    # 先合法同步一次，形成可对比的基线库
+    first = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "config_sync.py"),
+            "--root",
+            str(CONFIG_SRC),
+            "--db",
+            str(db),
+            "--with-personas",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(REPO_ROOT),
+        timeout=60,
+    )
+    assert first.returncode == 0, first.stderr + first.stdout
+
+    def _snapshot() -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+        con = sqlite3.connect(db)
+        try:
+            items = con.execute(
+                "SELECT kind, logical_key, version, is_current, sha256 FROM config_items "
+                "ORDER BY kind, logical_key, version"
+            ).fetchall()
+            snaps = con.execute(
+                "SELECT snapshot_id, bundle_hash FROM config_snapshots ORDER BY snapshot_id"
+            ).fetchall()
+            return items, snaps
+        finally:
+            con.close()
+
+    items_before, snaps_before = _snapshot()
+    assert items_before and snaps_before
+
+    root = _copy_config(tmp_path / "bad")
+    path = root / "personas" / "friendly_hr" / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = "1.0"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "config_sync.py"),
+            "--root",
+            str(root),
+            "--db",
+            str(db),
+            "--with-personas",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(REPO_ROOT),
+        timeout=60,
+    )
+    assert bad.returncode == 1, bad.stderr + bad.stdout
+    payload = json.loads(bad.stdout)
+    assert payload["ok"] is False
+    assert "PERSONA_MANIFEST_INVALID" in payload["error"] or "version" in payload["error"]
+    assert str(root) not in payload["error"]
+    assert _snapshot() == (items_before, snaps_before)
 
 
 def test_core_missing_fails_closed(tmp_path: Path) -> None:

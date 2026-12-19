@@ -648,9 +648,12 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
         exit_code = _INTERVIEW_EXIT_OK
         if final_status == "awaiting_hr":
             reason = str(args.hr_reason or "").strip()
-            if args.hr_decision == "淘汰" and not reason:
+            # 仅「通过」允许空理由；待定/淘汰缺失或空白统一输入错误（写库前拒绝）
+            if args.hr_decision in ("待定", "淘汰") and not reason:
                 raise InterviewValidationError(
-                    "淘汰必须填写非空理由", code="HR_REASON_REQUIRED", http_status=422
+                    f"{args.hr_decision}必须填写非空理由（--hr-reason 不可为空）",
+                    code="HR_REASON_REQUIRED",
+                    http_status=422,
                 )
             hr_res = await svc.submit_hr_decision(
                 interview_id,
@@ -816,7 +819,11 @@ def _build_parser() -> argparse.ArgumentParser:
     iv.add_argument("--answers-file", default=None, help="回答脚本文 JSON 文件（字符串数组或 {answer, early_end} 对象数组）")
     iv.add_argument("--answers-json", default=None, help="回答脚本 JSON 字符串（与 --answers-file 二选一）")
     iv.add_argument("--hr-decision", default="通过", choices=("通过", "待定", "淘汰"), help="HR 终局决策（默认 通过）")
-    iv.add_argument("--hr-reason", default="CLI: 面试完成，综合达标", help="HR 决策理由")
+    iv.add_argument(
+        "--hr-reason",
+        default=None,
+        help="HR 决策理由（通过允许省略；待定/淘汰必填，缺失或空白退出码 2 + HR_REASON_REQUIRED）",
+    )
     iv.add_argument("--hr-operator", default="hr", help="HR 操作人标识")
     iv.add_argument("--total-turns-max", type=int, default=None, help="覆盖最大轮次（默认取 config/interview.yaml 的 12）")
     iv.add_argument("--data-dir", default=None, help="SQLite 数据目录（须已有已锁版题单，除非使用 --question-set-id）")
