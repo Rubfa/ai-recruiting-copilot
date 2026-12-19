@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 招聘助手 MVP · LangGraph 流程图与架构图</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Segoe UI","PingFang SC","Microsoft YaHei",-apple-system,sans-serif;background:#f3f5fb;color:#0f172a;line-height:1.65;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1240px;margin:0 auto}
+  .hero{background:radial-gradient(900px 380px at 12% -10%, rgba(59,130,246,.38), transparent 60%),radial-gradient(800px 360px at 88% 0%, rgba(168,85,247,.32), transparent 62%),linear-gradient(135deg,#080f22 0%,#111a3a 55%,#2b1055 100%);color:#fff;padding:58px 24px 52px}
+  .eyebrow{display:inline-block;border:1px solid rgba(147,197,253,.35);background:rgba(59,130,246,.14);color:#bfdbfe;font-size:12px;letter-spacing:.12em;padding:5px 13px;border-radius:999px}
+  h1{font-size:40px;line-height:1.25;margin:16px 0 12px;font-weight:800;letter-spacing:-.5px}
+  h1 em{font-style:normal;background:linear-gradient(90deg,#60a5fa,#a78bfa,#34d399);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lead{max-width:950px;color:#cbd5e1;font-size:15px;margin:0 0 18px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px}
+  .chip{border:1px solid rgba(148,163,184,.35);background:rgba(15,23,42,.45);color:#e2e8f0;font-size:12px;padding:5px 11px;border-radius:999px}
+  nav.toc{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid #e2e8f0}
+  nav.toc .wrap{display:flex;gap:4px;overflow-x:auto;padding:9px 16px}
+  nav a{color:#475569;font-size:13px;text-decoration:none;padding:6px 11px;border-radius:8px;white-space:nowrap}
+  nav a:hover{background:#eef2ff;color:#3730a3}
+  section{padding:26px 16px 2px;scroll-margin-top:56px}
+  .card{background:#fff;border:1px solid #e2e8f0;border-radius:18px;padding:26px 26px 22px;margin:0 0 22px;box-shadow:0 8px 30px rgba(15,23,42,.05)}
+  .sechead{display:flex;gap:14px;align-items:center}
+  .num{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#3b82f6,#7c3aed);color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:15px;flex:none}
+  .sechead h2{margin:0;font-size:22px;line-height:1.3}
+  .sub{color:#64748b;font-size:13.5px;margin:6px 0 16px}
+  svg.diagram{width:100%;height:auto;display:block;background:#fbfcff;border:1px solid #e2e8f0;border-radius:14px}
+  .sv-t{font:600 12.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#0f172a}
+  .sv-s{font:10.4px "Segoe UI","Microsoft YaHei",sans-serif;fill:#475569}
+  .sv-m{font:9.6px Consolas,"Courier New",monospace;fill:#64748b}
+  .sv-l{font:500 10.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#475569}
+  .sv-n{font:600 9.6px "Segoe UI","Microsoft YaHei",sans-serif;fill:#64748b}
+  .sv-e{fill:none;stroke:#64748b;stroke-width:1.4;stroke-linejoin:round}
+  .box-b{fill:#eff6ff;stroke:#60a5fa;stroke-width:1.6}
+  .box-l{fill:#f5f3ff;stroke:#a78bfa;stroke-width:1.6}
+  .box-g{fill:#ecfdf5;stroke:#34d399;stroke-width:1.6}
+  .box-h{fill:#fff7ed;stroke:#fb923c;stroke-width:1.6}
+  .box-s{fill:#f8fafc;stroke:#94a3b8;stroke-width:1.6}
+  .box-y{fill:#fffbeb;stroke:#fbbf24;stroke-width:1.6}
+  .legend{display:flex;flex-wrap:wrap;gap:15px;margin:11px 2px 0;font-size:12px;color:#475569}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:1px;border:1px solid rgba(15,23,42,.08)}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:14px}
+  .mini{border:1px solid #e2e8f0;border-radius:12px;padding:13px 14px;background:#fcfdff}
+  .mini b{display:block;font-size:13.5px;margin-bottom:4px}
+  .mini p{margin:0;font-size:12.5px;color:#475569}
+  .mini.orange{border-left:4px solid #fb923c}
+  .mini.red{border-left:4px solid #ef4444}
+  .mini.green{border-left:4px solid #34d399}
+  .mini.purple{border-left:4px solid #a78bfa}
+  .mini.blue{border-left:4px solid #60a5fa}
+  .mini.yellow{border-left:4px solid #fbbf24}
+  .callout{background:#f0f9ff;border:1px solid #bae6fd;border-left:4px solid #38bdf8;border-radius:12px;padding:12px 15px;font-size:13px;color:#0c4a6e;margin-top:14px}
+  .callout.warn{background:#fffbeb;border-color:#fde68a;border-left-color:#f59e0b;color:#78350f}
+  .tablewrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:14px}
+  th{text-align:left;background:#f8fafc;color:#334155;font-weight:600}
+  th,td{border:1px solid #e2e8f0;padding:9px 11px;vertical-align:top}
+  code{font-family:"JetBrains Mono",Consolas,monospace;font-size:12px;background:#eef2ff;color:#3730a3;padding:1px 5px;border-radius:5px}
+  .roles{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
+  .role{border:1px solid #e2e8f0;border-radius:14px;padding:16px;background:linear-gradient(180deg,#fcfdff,#f8fafc)}
+  .role h4{margin:0 0 6px;font-size:15px}
+  .role .tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;margin-bottom:8px}
+  .role p{margin:4px 0;font-size:12.5px;color:#475569}
+  .role .thread{font-family:Consolas,monospace;font-size:11.5px;background:#eef2ff;color:#3730a3;padding:4px 8px;border-radius:6px;display:inline-block;margin-top:8px}
+  .badge{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .badge.ok{background:#dcfce7;color:#166534}
+  .badge.wait{background:#fef3c7;color:#92400e}
+  .badge.done{background:#e0e7ff;color:#3730a3}
+  footer{text-align:center;color:#94a3b8;font-size:12px;padding:16px 16px 38px;line-height:1.9}
+  @media(max-width:900px){.grid4{grid-template-columns:repeat(2,1fr)}.grid3,.roles{grid-template-columns:1fr}h1{font-size:30px}}
+  @media(max-width:560px){.grid4{grid-template-columns:1fr}.card{padding:18px 15px}}
+</style>
+</head>
+<body>
+
+<!-- HERO -->
+<header class="hero">
+  <div class="wrap">
+    <span class="eyebrow">AI 招聘助手 MVP · 流程图与架构图 · LangGraph 版 · 2026-12-19</span>
+    <h1>一套 <em>LangGraph</em> 双图编排<br>两个场景闭环，证据全程可追溯</h1>
+    <p class="lead">场景一用确定性 <b>Scene1Graph</b> 把「JD + 简历 → 11 维可解释匹配报告 → 锁版题单」跑成一条可审计流水线；场景二用 <b>InterviewGraph</b> 在锁版题单内做有界追问，每个角色一份独立 Profile、一场面试一个独立 thread。LLM 只做受约束的判断与生成，分数、阈值、预算、校验全部由代码算。</p>
+    <div class="chips">
+      <span class="chip">LangGraph 编排</span>
+      <span class="chip">1 Agent Runtime + 多 Skill + RAG</span>
+      <span class="chip">11 维 × 100 分</span>
+      <span class="chip">证据逐字回验</span>
+      <span class="chip">三级配置缓存</span>
+      <span class="chip">3 天 MVP</span>
+    </div>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="wrap">
+    <a href="#arch">01 总体架构</a>
+    <a href="#scene1">02 场景一流程图</a>
+    <a href="#scene2">03 场景二流程图</a>
+    <a href="#persona">04 多角色与 PUA 机制</a>
+    <a href="#decisions">05 关键口径</a>
+  </div>
+</nav>
+
+<!-- 01 ARCH -->
+<section id="arch">
+  <div class="wrap">
+    <div class="card">
+      <div class="sechead"><span class="num">01</span><h2>系统总体架构：LangGraph 是唯一的流程控制者</h2></div>
+      <p class="sub">自上而下六层：入口 → LangGraph 编排 → Skill 能力层 → RAG/模型 → 数据与治理。编排、判断、存储各司其职。</p>
+
+      <svg class="diagram" viewBox="0 0 1200 700" role="img" aria-label="系统总体架构图">
+        <defs>
+          <marker id="arA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+          </marker>
+        </defs>
+
+        <!-- Entry layer -->
+        <rect class="box-b" x="36" y="14" width="352" height="74" rx="12"/>
+        <text class="sv-t" x="56" y="39">飞书 Bot（正式入口）</text>
+        <text class="sv-s" x="56" y="57">事件回调 · 验签 · 3s ACK · 异步下载 · 卡片回执</text>
+        <text class="sv-m" x="56" y="74">im.message.receive_v1 → 统一 ingest 契约</text>
+
+        <rect class="box-b" x="424" y="14" width="352" height="74" rx="12"/>
+        <text class="sv-t" x="444" y="39">Web 工作台 / 上传（兜底必达）</text>
+        <text class="sv-s" x="444" y="57">JD / 简历上传 · 候选人排行 · 匹配报告</text>
+        <text class="sv-s" x="444" y="74">面试间（SSE）· 报告 · HR 决策按钮</text>
+
+        <rect class="box-b" x="812" y="14" width="352" height="74" rx="12"/>
+        <text class="sv-t" x="832" y="39">演示脚本 / CLI</text>
+        <text class="sv-s" x="832" y="57">seed_demo · 离线 Mock 模式</text>
+        <text class="sv-s" x="832" y="74">金标集回归 · 可复现录制</text>
+
+        <line x1="600" y1="88" x2="600" y2="112" class="sv-e" marker-end="url(#arA)"/>
+        <text class="sv-l" x="612" y="104">事件回调 / HTTP / CLI（统一入口契约）</text>
+
+        <!-- Orchestration layer -->
+        <rect x="36" y="116" width="1128" height="214" rx="14" fill="#fafaff" stroke="#c4b5fd" stroke-width="1.4"/>
+        <text class="sv-t" x="58" y="142">LangGraph 编排层（Python）· 唯一流程控制者</text>
+        <text class="sv-m" x="1142" y="141" text-anchor="end">StateGraph · 条件边 · Checkpointer(SqliteSaver) · interrupt()/Command(resume)</text>
+
+        <rect class="box-b" x="56" y="156" width="524" height="132" rx="11"/>
+        <text class="sv-t" x="72" y="180">场景一 Scene1Graph（确定性 StateGraph）</text>
+        <text class="sv-m" x="72" y="198">thread_id = screen:{application_id}:v{run_version}</text>
+        <text class="sv-s" x="72" y="216">固定顺序节点：解析 → 硬筛 → 11 维初评 → 证据回验 → 聚合 → 蓝军复核</text>
+        <text class="sv-s" x="72" y="234">→ HR 门 → 出题 → 校验 → 锁定 → 持久化（12 主节点 + 4 辅助/分支）</text>
+        <text class="sv-s" x="72" y="252">条件边：证据修复 ≤1 ｜ 蓝军复评 ≤1 ｜ 定向补题 ≤2</text>
+        <text class="sv-s" x="72" y="272">HR 门 = interrupt()；恢复 = Command(resume={decision, reason})</text>
+
+        <rect class="box-l" x="604" y="156" width="540" height="132" rx="11"/>
+        <text class="sv-t" x="620" y="180">场景二 InterviewGraph（每角色 Profile 编译 · 单场单 thread）</text>
+        <text class="sv-m" x="620" y="198">thread_id = interview:{interview_id}（独立 Checkpoint / 历史 / memory）</text>
+        <text class="sv-s" x="620" y="216">节点：init → await_answer(interrupt) → analyze → plan → validate</text>
+        <text class="sv-s" x="620" y="234">→ compose_reply → update_state → evaluate → should_end?</text>
+        <text class="sv-s" x="620" y="252">人设只进 compose_reply；analyze / plan / validate / evaluate 不读人设</text>
+        <text class="sv-s" x="620" y="272">条件边：validate 失败 → fallback；should_end=false → 回 await_answer</text>
+
+        <text class="sv-s" x="58" y="314">Checkpointer(SqliteSaver) 只存图恢复状态（thread_id / checkpoint_id）；业务事实以 SQLite 业务表为唯一真源</text>
+        <text class="sv-s" x="1142" y="314" text-anchor="end">运行时配置：RuntimeConfigCache（L1·L2·L3）冻结快照</text>
+
+        <line x1="600" y1="330" x2="600" y2="350" class="sv-e" marker-end="url(#arA)"/>
+        <text class="sv-l" x="612" y="344">只通过统一 Skill 协议调用（{ok, data, error, evidence_refs, meta}；不传控制流）</text>
+
+        <!-- Capability layer -->
+        <rect x="36" y="354" width="1128" height="108" rx="14" fill="#fffdf7" stroke="#fcd34d" stroke-width="1.4"/>
+        <text class="sv-t" x="58" y="378">能力层 · Skill Registry（可校验 / 可版本化 / 可复用；LLM 只做受约束判断）</text>
+
+        <rect class="box-b" x="56" y="386" width="524" height="64" rx="9"/>
+        <text class="sv-s" x="70" y="403"><tspan font-weight="600" fill="#0f172a">场景一 4 Skill：</tspan>ingest-parse · extract-profile · match-score · question-gen</text>
+        <text class="sv-s" x="70" y="420">+ kb-search 共享检索；HR 门是 LangGraph interrupt 节点，不是 Skill</text>
+        <text class="sv-m" x="70" y="437">每个 Skill = manifest + JSON Schema + 超时/预算/版本，只按固定顺序调用</text>
+
+        <rect class="box-l" x="604" y="386" width="540" height="64" rx="9"/>
+        <text class="sv-s" x="618" y="403"><tspan font-weight="600" fill="#0f172a">场景二 Interview Skills：</tspan>analyze_answer · plan_turn · validate_turn_plan</text>
+        <text class="sv-s" x="618" y="420">compose_reply（唯一读人设）· evaluate_answer · aggregate_dimensions · final_report</text>
+        <text class="sv-m" x="618" y="437">validate_turn_plan / aggregate_dimensions 是纯代码；其余 LLM Skill 输出受 schema 约束</text>
+
+        <line x1="600" y1="462" x2="600" y2="482" class="sv-e" marker-end="url(#arA)"/>
+        <text class="sv-l" x="612" y="475">检索 / 生成 / Embedding / Rerank / 外部参考</text>
+
+        <!-- RAG & Model layer -->
+        <rect x="36" y="486" width="1128" height="94" rx="14" fill="#f8fbff" stroke="#bae6fd" stroke-width="1.4"/>
+        <text class="sv-t" x="58" y="509">RAG · 模型层（只召回 + 引用，不产生结论，不参与评分）</text>
+        <text class="sv-m" x="1142" y="508" text-anchor="end">面试鸭 MCP：只读参考，默认关闭</text>
+
+        <rect class="box-s" x="56" y="520" width="255" height="48" rx="9"/>
+        <text class="sv-s" x="70" y="540"><tspan font-weight="600" fill="#0f172a">LLM Provider</tspan></text>
+        <text class="sv-s" x="70" y="557">OpenAI 兼容（DeepSeek 等）+ Mock 兜底</text>
+
+        <rect class="box-s" x="323" y="520" width="255" height="48" rx="9"/>
+        <text class="sv-s" x="337" y="540"><tspan font-weight="600" fill="#0f172a">Embedding / Rerank</tspan></text>
+        <text class="sv-s" x="337" y="557">BGE-M3 稠密+稀疏 · BGE-Reranker-Large</text>
+
+        <rect class="box-s" x="590" y="520" width="255" height="48" rx="9"/>
+        <text class="sv-s" x="604" y="540"><tspan font-weight="600" fill="#0f172a">Milvus 2.x</tspan></text>
+        <text class="sv-s" x="604" y="557">题库 / 知识 / 证据：hybrid_search + RRF</text>
+
+        <rect class="box-s" x="857" y="520" width="287" height="48" rx="9"/>
+        <text class="sv-s" x="871" y="540"><tspan font-weight="600" fill="#0f172a">MinIO + 面试鸭参考</tspan></text>
+        <text class="sv-s" x="871" y="557">原件/解析件不可变；面试鸭只取标题/标签/链接</text>
+
+        <line x1="600" y1="582" x2="600" y2="602" class="sv-e" marker-end="url(#arA)"/>
+        <text class="sv-l" x="612" y="596">事实 / 证据 / 审计落库</text>
+
+        <!-- Data layer -->
+        <rect x="36" y="606" width="1128" height="80" rx="14" fill="#fbfbfd" stroke="#cbd5e1" stroke-width="1.4"/>
+        <text class="sv-t" x="58" y="629">数据与治理层（业务真源，不进配置缓存）</text>
+        <text class="sv-s" x="58" y="650">SQLite 真源：jobs / candidates / evidence_spans / match_reports / hr_decisions / question_sets / questions / interviews / interview_messages / interview_reports / decision_feedback / step_runs</text>
+        <text class="sv-s" x="58" y="669">配置权威：config_items + config_snapshots（YAML 仅 seed）｜ 缓存：L1 进程 LRU → L2 Redis（默认路线 · 可显式降级）→ L3 SQLite ｜ 治理：PII 脱敏 · 注入隔离 · 审计可回放</text>
+      </svg>
+
+      <div class="legend">
+        <span><span class="dot" style="background:#eff6ff;border-color:#60a5fa"></span>入口 / 服务节点</span>
+        <span><span class="dot" style="background:#f5f3ff;border-color:#a78bfa"></span>LLM 节点（schema / 预算约束）</span>
+        <span><span class="dot" style="background:#ecfdf5;border-color:#34d399"></span>确定性代码节点</span>
+        <span><span class="dot" style="background:#fff7ed;border-color:#fb923c"></span>人工节点（interrupt）</span>
+        <span><span class="dot" style="background:#f8fafc;border-color:#94a3b8"></span>存储 / 外部能力</span>
+      </div>
+
+      <div class="grid3">
+        <div class="mini blue"><b>编排归 LangGraph</b><p>两张 StateGraph 管节点顺序、条件边、循环上限、Checkpointer 与人工 interrupt；LLM 不决定流程走向。</p></div>
+        <div class="mini green"><b>判断归代码</b><p>11 维加权求和、学历加分、75/60/45 分级、证据子串回验、追问预算、题单校验都在确定性节点里完成。</p></div>
+        <div class="mini purple"><b>数据分三层</b><p>业务真源 SQLite；向量/对象 MinIO + Milvus；配置三级缓存（L3 仍是 SQLite 唯一权威，Redis 只做 L2 加速）。</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 02 SCENE1 -->
+<section id="scene1">
+  <div class="wrap">
+    <div class="card">
+      <div class="sechead"><span class="num">02</span><h2>场景一 LangGraph 流程图：Scene1Graph</h2></div>
+      <p class="sub">12 个主节点 + 4 个辅助/分支节点（rejected_hard_gate / needs_manual_education / repair_evidence / question_supplement）、3 条有上限的条件回退边、1 个人工 interrupt 门。入口：飞书 Bot / Web 上传 / 演示脚本（统一 ingest 契约，sha256 幂等）。</p>
+
+      <svg class="diagram" viewBox="0 0 1200 452" role="img" aria-label="场景一 LangGraph 流程图">
+        <defs>
+          <marker id="arB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+          </marker>
+        </defs>
+
+        <text class="sv-l" x="30" y="20">入口：飞书 Bot / Web 上传 / 演示脚本（统一 ingest 契约，sha256 幂等）</text>
+
+        <!-- Row 1 y=46..134 -->
+        <rect class="box-b" x="30" y="46" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="46" y="68">① ingest_parse</text>
+        <text class="sv-n" x="276" y="67" text-anchor="end">代码</text>
+        <text class="sv-s" x="46" y="88">上传/回调 → MinIO 原件 → sha256 幂等</text>
+        <text class="sv-s" x="46" y="104">PDF/DOCX → Markdown（VLM 图片回填）</text>
+        <text class="sv-s" x="46" y="120">扫描件/加密件明确报错，不静默失败</text>
+
+        <rect class="box-l" x="316" y="46" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="332" y="68">② extract_profile</text>
+        <text class="sv-n" x="562" y="67" text-anchor="end">LLM</text>
+        <text class="sv-s" x="332" y="88">简历 → ResumeProfile；JD → JobSpec</text>
+        <text class="sv-s" x="332" y="104">must-have / nice-to-have 明确抽取</text>
+        <text class="sv-s" x="332" y="120">字段级 evidence span；schema 校验</text>
+
+        <rect class="box-g" x="602" y="46" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="618" y="68">③ hard_filter</text>
+        <text class="sv-n" x="848" y="67" text-anchor="end">代码</text>
+        <text class="sv-s" x="618" y="88">degree_rank &lt; JD.min_degree → rejected_hard_gate</text>
+        <text class="sv-s" x="618" y="104">缺学历 → needs_manual_education 转人工</text>
+        <text class="sv-s" x="618" y="120">注入清洗 + PII 脱敏后送评分</text>
+
+        <rect class="box-l" x="888" y="46" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="904" y="68">④ match_draft</text>
+        <text class="sv-n" x="1134" y="67" text-anchor="end">LLM</text>
+        <text class="sv-s" x="904" y="88">11 维逐维 0–10 + 原文引用 + gap</text>
+        <text class="sv-s" x="904" y="104">置信度 + 维度分；不输出总分</text>
+        <text class="sv-s" x="904" y="120">无人设；prompt/config 版本冻结</text>
+
+        <!-- Row 2 y=186..274 -->
+        <rect class="box-g" x="30" y="186" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="46" y="208">⑤ evidence_verify</text>
+        <text class="sv-n" x="276" y="207" text-anchor="end">代码</text>
+        <text class="sv-s" x="46" y="228">quote 子串回验（空白规范化）</text>
+        <text class="sv-s" x="46" y="244">未命中 → repair_evidence ≤1</text>
+        <text class="sv-s" x="46" y="260">仍失败按维度类型降级（不编造）</text>
+
+        <rect class="box-g" x="316" y="186" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="332" y="208">⑥ aggregate_score</text>
+        <text class="sv-n" x="562" y="207" text-anchor="end">代码</text>
+        <text class="sv-s" x="332" y="228">base = Σ(score×weight) / 10</text>
+        <text class="sv-s" x="332" y="244">+ 学历加分（硕士 +2 / 博士 +5）</text>
+        <text class="sv-s" x="332" y="260">总分/分级 75·60·45 只由代码算</text>
+
+        <rect class="box-l" x="602" y="186" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="618" y="208">⑦ blue_team_reflect</text>
+        <text class="sv-n" x="848" y="207" text-anchor="end">LLM</text>
+        <text class="sv-s" x="618" y="228">蓝军：过誉 / 证据缺口 / 硬条件</text>
+        <text class="sv-s" x="618" y="244">均分差 &gt;1.5(≈15/100) → 复评 ≤1</text>
+        <text class="sv-s" x="618" y="260">仍分歧 → 转 HR 人工确认门</text>
+
+        <rect class="box-h" x="888" y="186" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="904" y="208">⑧ hr_gate</text>
+        <text class="sv-n" x="1134" y="207" text-anchor="end">人工</text>
+        <text class="sv-s" x="904" y="228">通过/待定/驳回/淘汰 + 非空理由</text>
+        <text class="sv-s" x="904" y="244">写 hr_decisions + decision_feedback</text>
+        <text class="sv-s" x="904" y="260">驳回可选 rerun_from；改判留审计</text>
+
+        <!-- Row 3 y=326..414 -->
+        <rect class="box-l" x="30" y="326" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="46" y="348">⑨ question_gen</text>
+        <text class="sv-n" x="276" y="347" text-anchor="end">RAG + LLM</text>
+        <text class="sv-s" x="46" y="368">must-have × 简历缺口 → 覆盖清单</text>
+        <text class="sv-s" x="46" y="384">逐条检索题库 / 知识 / 题单参考</text>
+        <text class="sv-s" x="46" y="400">面试鸭只取标题/标签/链接，禁搬题</text>
+
+        <rect class="box-g" x="316" y="326" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="332" y="348">⑩ question_validate</text>
+        <text class="sv-n" x="562" y="347" text-anchor="end">代码</text>
+        <text class="sv-s" x="332" y="368">≥10 题 · must-have 覆盖 100%</text>
+        <text class="sv-s" x="332" y="384">难度分档 · 考察点/评分锚点齐全</text>
+        <text class="sv-s" x="332" y="400">去重 + 引用校验；未过 → 补题</text>
+
+        <rect class="box-g" x="602" y="326" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="618" y="348">⑪ lock_question_set</text>
+        <text class="sv-n" x="848" y="347" text-anchor="end">代码</text>
+        <text class="sv-s" x="618" y="368">status=locked；题目/锚点冻结</text>
+        <text class="sv-s" x="618" y="384">question_set_id + version</text>
+        <text class="sv-s" x="618" y="400">绑定 config_snapshot，交场景二</text>
+
+        <rect class="box-b" x="888" y="326" width="258" height="88" rx="11"/>
+        <text class="sv-t" x="904" y="348">⑫ persist_and_notify</text>
+        <text class="sv-n" x="1134" y="347" text-anchor="end">代码</text>
+        <text class="sv-s" x="904" y="368">写业务表 + step_runs 审计</text>
+        <text class="sv-s" x="904" y="384">SSE 进度 + 飞书回执卡片</text>
+        <text class="sv-s" x="904" y="400">→ END（场景二由此接题单）</text>
+
+        <!-- Row arrows -->
+        <line x1="288" y1="90" x2="316" y2="90" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="574" y1="90" x2="602" y2="90" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="860" y1="90" x2="888" y2="90" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="288" y1="230" x2="316" y2="230" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="574" y1="230" x2="602" y2="230" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="860" y1="230" x2="888" y2="230" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="288" y1="370" x2="316" y2="370" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="574" y1="370" x2="602" y2="370" class="sv-e" marker-end="url(#arB)"/>
+        <line x1="860" y1="370" x2="888" y2="370" class="sv-e" marker-end="url(#arB)"/>
+
+        <!-- Snake arrows -->
+        <polyline points="1017,134 1017,160 159,160 159,186" class="sv-e" marker-end="url(#arB)"/>
+        <polyline points="1017,274 1017,300 159,300 159,326" class="sv-e" marker-end="url(#arB)"/>
+
+        <text class="sv-m" x="30" y="440">thread_id = screen:{application_id}:v{run_version} · Checkpointer(SqliteSaver) 保存图状态 · 业务真源写 SQLite 业务表 · HR 门恢复用 Command(resume)</text>
+      </svg>
+
+      <div class="legend">
+        <span><span class="dot" style="background:#eff6ff;border-color:#60a5fa"></span>入口 / 出站</span>
+        <span><span class="dot" style="background:#f5f3ff;border-color:#a78bfa"></span>LLM 节点（schema 约束）</span>
+        <span><span class="dot" style="background:#ecfdf5;border-color:#34d399"></span>代码校验 / 聚合</span>
+        <span><span class="dot" style="background:#fff7ed;border-color:#fb923c"></span>人工 interrupt 门</span>
+      </div>
+
+      <p class="sub" style="margin-top:18px;margin-bottom:6px"><b>Scene1Graph 的条件边与回退（对应代码中的有上限循环）</b></p>
+      <div class="grid4">
+        <div class="mini orange"><b>证据修复 repair_evidence · ≤1</b><p>⑤ 回验未命中 → 重跑一次，Prompt 只允许引用原文片段；仍失败则核心维记 <code>insufficient_evidence</code> 转人工，可选成果维 0 分、引用为空。</p></div>
+        <div class="mini yellow"><b>蓝军复评 · ≤1</b><p>⑦ 蓝军复核与初评分差 &gt; 1.5（10 分制均分差，等价 100 分制 15 分；或任一维差 ≥2）→ 复评一次；复评后仍分歧 → 转 HR 确认门，由人裁决，不让模型互相说服。</p></div>
+        <div class="mini red"><b>定向补题 question_supplement · ≤2 轮</b><p>⑩ 校验不过 → 只针对未覆盖 must-have / 高危 gap 补题；≥2 轮仍不过 → 题单 unqualified，不发布、不交场景二。</p></div>
+        <div class="mini green"><b>HR 门 interrupt() · 人工</b><p>⑧ hr_gate 触发 interrupt()，图挂起等 <code>Command(resume={decision, reason, rerun_from})</code>；decision ∈ 通过|待定|驳回|淘汰，reason 必填非空；通过→question_gen；待定→节点内循环 interrupt 挂起（<code>awaiting_hr</code>）；驳回→新版本 <code>screen:{application_id}:v{run_version}</code>，<code>rerun_from</code> 默认 match_draft（只重跑评分）/ 可选 extract_profile（解析抽取错误），材料问题走重新上传；淘汰→留痕结束；恢复后写 <code>hr_decisions</code>。</p></div>
+      </div>
+
+      <div class="callout">场景一只有一个入口、一条固定主链：LLM 只在 ②④⑦⑨ 四个受约束节点里工作；分数、门槛、预算、校验、锁版全部由代码节点决定。HR 是唯一能改变推进结论的人。</div>
+      <p class="sub" style="margin-top:12px"><b>补充口径（第二轮复核冻结）：</b>① C 的三路条件边按 <code>degree_rank ≥/&lt; JobSpec.min_degree</code> 与 <code>unknown</code> 分支：通过→match_draft；低于→<code>rejected_hard_gate</code>→persist_and_notify；unknown→<code>needs_manual_education</code>→persist_and_notify。② 驳回/重新评估递增 <code>run_version</code>（唯一约束 (application_id, run_version) + 乐观锁），新 thread 带 <code>:v{run_version}</code>、写 <code>parent_run_id</code>。③ <b>两种挂起</b>：<code>hr_gate 待定</code>=图内循环 interrupt（awaiting_hr，报告页可「通过/驳回/淘汰/人工核实」resume 当前 thread）；<code>needs_manual_education</code>/<code>rejected_hard_gate</code>=落库 END 终态（详情页「人工核实/改判学历」→ 新 run_version 从 hard_filter 重跑，旧运行只读）。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 03 SCENE2 -->
+<section id="scene2">
+  <div class="wrap">
+    <div class="card">
+      <div class="sechead"><span class="num">03</span><h2>场景二 LangGraph 流程图：InterviewGraph</h2></div>
+      <p class="sub">承接场景一锁版题单与匹配报告，不重新出题。一场面试 = 一份角色 Profile + 一个独立 thread；图在 <code>await_answer</code> 与 <code>hr_decide</code> 两处 <code>interrupt()</code>，恢复靠 Checkpointer。</p>
+
+      <svg class="diagram" viewBox="0 0 1200 470" role="img" aria-label="场景二 LangGraph 流程图">
+        <defs>
+          <marker id="arC" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+          </marker>
+          <marker id="arD" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#f59e0b"/>
+          </marker>
+        </defs>
+
+        <!-- Row 1: y=46..134, cols x=30,258,486,714,942 w=210 -->
+        <rect class="box-b" x="30" y="46" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="44" y="67">① 输入（场景一产出）</text>
+        <text class="sv-s" x="44" y="86">锁版题单 + 匹配报告 + 画像</text>
+        <text class="sv-s" x="44" y="102">选角：HR 或岗位默认角色</text>
+        <text class="sv-s" x="44" y="118">只读 · 不重新出题 / 不改题单</text>
+
+        <rect class="box-g" x="258" y="46" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="272" y="67">② init_interview</text>
+        <text class="sv-n" x="456" y="66" text-anchor="end">代码</text>
+        <text class="sv-s" x="272" y="86">白名单选角 + 渲染 persona bundle</text>
+        <text class="sv-s" x="272" y="102">锁 persona_id/version/prompt_hash</text>
+        <text class="sv-s" x="272" y="118">thread_id = interview:{id}</text>
+
+        <rect class="box-h" x="486" y="46" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="500" y="67">③ await_answer</text>
+        <text class="sv-n" x="684" y="66" text-anchor="end">interrupt</text>
+        <text class="sv-s" x="500" y="86">interrupt() 等候选人回答</text>
+        <text class="sv-s" x="500" y="102">Command(resume=answer) 恢复</text>
+        <text class="sv-s" x="500" y="118">挂起不耗 token · 可回放</text>
+
+        <rect class="box-l" x="714" y="46" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="728" y="67">④ analyze_answer</text>
+        <text class="sv-n" x="912" y="66" text-anchor="end">LLM</text>
+        <text class="sv-s" x="728" y="86">无人设 · 要点 / 证据 / 矛盾</text>
+        <text class="sv-s" x="728" y="102">追问信号：claim 待核实</text>
+        <text class="sv-s" x="728" y="118">引用回答原话，供后续回验</text>
+
+        <rect class="box-l" x="942" y="46" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="956" y="67">⑤ plan_turn</text>
+        <text class="sv-n" x="1140" y="66" text-anchor="end">LLM</text>
+        <text class="sv-s" x="956" y="86">无人设 · 动作白名单 + 理由</text>
+        <text class="sv-s" x="956" y="102">ask / follow_up / probe / transition</text>
+        <text class="sv-s" x="956" y="118">受追问预算与整场轮次上限约束</text>
+
+        <!-- Row 2: y=186..274, snake right-to-left -->
+        <rect class="box-g" x="942" y="186" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="956" y="207">⑥ validate_turn_plan</text>
+        <text class="sv-n" x="1140" y="206" text-anchor="end">代码</text>
+        <text class="sv-s" x="956" y="226">题号合法 / 追问预算 / 覆盖</text>
+        <text class="sv-s" x="956" y="242">禁提前结束 / 禁重复问</text>
+        <text class="sv-s" x="956" y="258">非法 → fallback 确定性方案</text>
+
+        <rect class="box-l" x="714" y="186" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="728" y="207">⑦ compose_reply</text>
+        <text class="sv-n" x="912" y="206" text-anchor="end">LLM</text>
+        <text class="sv-s" x="728" y="226">唯一读人设：角色风格块</text>
+        <text class="sv-s" x="728" y="242">口吻 / 语气 / 鼓励 / 收尾</text>
+        <text class="sv-s" x="728" y="258">只改写表达，不产生评分</text>
+
+        <rect class="box-g" x="486" y="186" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="500" y="207">⑧ update_state</text>
+        <text class="sv-n" x="684" y="206" text-anchor="end">代码</text>
+        <text class="sv-s" x="500" y="226">写 interview_messages / memory</text>
+        <text class="sv-s" x="500" y="242">扣追问/轮次预算 · 轮次 +1</text>
+        <text class="sv-s" x="500" y="258">LangGraph Checkpoint 落盘</text>
+
+        <rect class="box-l" x="258" y="186" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="272" y="207">⑨ evaluate_answer</text>
+        <text class="sv-n" x="456" y="206" text-anchor="end">LLM</text>
+        <text class="sv-s" x="272" y="226">无人设 · 逐题 5/3/1 锚点评分</text>
+        <text class="sv-s" x="272" y="242">引用回答原话；代码回验引用</text>
+        <text class="sv-s" x="272" y="258">覆盖度 / 待核实项写回状态</text>
+
+        <rect class="box-y" x="30" y="186" width="210" height="88" rx="11"/>
+        <text class="sv-t" x="44" y="207">should_end?（条件边）</text>
+        <text class="sv-n" x="228" y="206" text-anchor="end">条件边</text>
+        <text class="sv-s" x="44" y="226">题单问完 / 追问到上限</text>
+        <text class="sv-s" x="44" y="242">整场轮次用尽 / 已结束？</text>
+        <text class="sv-s" x="44" y="258">否 → 回 await_answer 下一轮</text>
+
+        <!-- Row 3: y=336..420 -->
+        <rect class="box-g" x="30" y="336" width="270" height="84" rx="11"/>
+        <text class="sv-t" x="46" y="358">⑩ aggregate_dimensions</text>
+        <text class="sv-s" x="46" y="376">代码 · 确定性：逐题分 → 维度分 → 总分</text>
+        <text class="sv-s" x="46" y="392">不由 LLM 求和；无证据项标注 gap</text>
+        <text class="sv-s" x="46" y="408">与简历匹配报告分列，不混算</text>
+
+        <rect class="box-l" x="340" y="336" width="270" height="84" rx="11"/>
+        <text class="sv-t" x="356" y="358">⑪ final_report</text>
+        <text class="sv-s" x="356" y="376">LLM 汇总 · 不读人设：优势 / 风险 / 建议</text>
+        <text class="sv-s" x="356" y="392">逐条绑定 evidence + 回答原话引用</text>
+        <text class="sv-s" x="356" y="408">无证据 → 标「未充分考察」，不编</text>
+
+        <rect class="box-h" x="650" y="336" width="270" height="84" rx="11"/>
+        <text class="sv-t" x="666" y="358">⑫ hr_decide</text>
+        <text class="sv-s" x="666" y="376">人工 interrupt()：通过/待定/淘汰</text>
+        <text class="sv-s" x="666" y="392">理由非空；写 hr_decisions</text>
+        <text class="sv-s" x="666" y="408">decision_feedback 回流校准（不改 rubric）</text>
+
+        <rect class="box-s" x="960" y="344" width="150" height="68" rx="12"/>
+        <text class="sv-t" x="1035" y="371" text-anchor="middle">END</text>
+        <text class="sv-s" x="1035" y="389" text-anchor="middle">报告已交付</text>
+        <text class="sv-s" x="1035" y="403" text-anchor="middle">HR 决策已落库</text>
+
+        <!-- Row1 arrows -->
+        <line x1="240" y1="90" x2="258" y2="90" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="468" y1="90" x2="486" y2="90" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="696" y1="90" x2="714" y2="90" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="924" y1="90" x2="942" y2="90" class="sv-e" marker-end="url(#arC)"/>
+        <!-- Row1 c5 -> Row2 c5 -->
+        <line x1="1047" y1="134" x2="1047" y2="186" class="sv-e" marker-end="url(#arC)"/>
+        <!-- Row2 arrows right to left -->
+        <line x1="942" y1="230" x2="924" y2="230" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="714" y1="230" x2="696" y2="230" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="486" y1="230" x2="468" y2="230" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="258" y1="230" x2="240" y2="230" class="sv-e" marker-end="url(#arC)"/>
+        <!-- Decision -> Row3 aggregate -->
+        <polyline points="135,274 135,306 165,306 165,336" class="sv-e" marker-end="url(#arC)"/>
+        <text class="sv-l" x="176" y="300">是（结束）</text>
+        <!-- Row3 arrows -->
+        <line x1="300" y1="378" x2="340" y2="378" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="610" y1="378" x2="650" y2="378" class="sv-e" marker-end="url(#arC)"/>
+        <line x1="920" y1="378" x2="960" y2="378" class="sv-e" marker-end="url(#arC)"/>
+        <!-- Continue loop -->
+        <path d="M30,230 L14,230 L14,26 L591,26 L591,46" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arD)"/>
+        <text class="sv-l" x="260" y="18" fill="#b45309">should_end=false（继续）：回到 ③ await_answer；should_end=true → ⑩ aggregate_dimensions（共 12 节点 = 11 主 + fallback_plan）</text>
+
+        <text class="sv-m" x="30" y="448">thread_id = interview:{interview_id} · 一角色一 Profile（共享节点实现）· 每场独立 Checkpoint / 历史 / memory · 判断类节点不读人设</text>
+      </svg>
+
+      <div class="legend">
+        <span><span class="dot" style="background:#eff6ff;border-color:#60a5fa"></span>场景一输入（只读）</span>
+        <span><span class="dot" style="background:#ecfdf5;border-color:#34d399"></span>确定性代码节点</span>
+        <span><span class="dot" style="background:#f5f3ff;border-color:#a78bfa"></span>LLM 节点</span>
+        <span><span class="dot" style="background:#fff7ed;border-color:#fb923c"></span>interrupt（等回答 / 等 HR）</span>
+        <span><span class="dot" style="background:#fffbeb;border-color:#fbbf24"></span>条件边判定</span>
+        <span><span class="dot" style="background:#64748b"></span>实线 = 顺序边 ｜ 橙色虚线 = 条件回边</span>
+      </div>
+
+      <p class="sub" style="margin-top:18px;margin-bottom:6px"><b>四条硬边界（讨论稿口径，待拍板项见 05 节）</b></p>
+      <div class="grid4">
+        <div class="mini blue"><b>输入 = 锁版题单</b><p>题目、考察点、评分锚点全部来自场景一锁定后的 QuestionSet；不重新生成题目，不改变题单版本；锁版后新增题走"退回场景一重出"。</p></div>
+        <div class="mini yellow"><b>追问 = 有预算</b><p>每题追问默认 ≤2 次（可配 1–2 次），到上限代码强制 <code>transition</code> 进入下一题；整场总轮次上限可配（默认 12 轮）。</p></div>
+        <div class="mini orange"><b>缺口 = 回场景一</b><p>面试中发现题单缺口 → 不临时加题；题单 unqualified 或需新版本 → 回场景一出新版本 QuestionSet，旧结论不污染。</p></div>
+        <div class="mini green"><b>评分 = 代码聚合</b><p>LLM 按题单锚点给逐题分 + 回答原话引用；代码回验引用并聚合维度分与总分；AI 不自动淘汰，HR 决策留理由。</p></div>
+      </div>
+
+      <div class="callout">为什么不是"多个 Agent 同场"：多 Agent 共享上下文会互相污染判断；本设计用 <b>独立 Profile + 独立 thread</b> 达到"不同人格"，同一时刻每个会话只有一位面试官，判断类节点完全不读人设。人格只影响"怎么说"，不影响"怎么判"。</div>
+      <p class="sub" style="margin-top:12px"><b>选项 A 的公平性代价（冻结）：</b>3 个角色在同题单同答案下的 <code>plan_turn</code> 动作序列、追问次数、评分尺度<b>完全一致</b>，差异只允许出现在开场、追问措辞、澄清、收尾模板、鼓励语；Demo 主动说明“动作一致是刻意公平性设计”，不再承诺“追问深度随角色变化”。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 04 PERSONA -->
+<section id="persona">
+  <div class="wrap">
+    <div class="card">
+      <div class="sechead"><span class="num">04</span><h2>多角色机制：一个角色一份 Profile，一场面试一个 thread</h2></div>
+      <p class="sub">参考 PUA skill 的真实做法（不是为每个角色新建 Agent，而是"核心契约 + 角色素材包 + 会话锁定"），落到 LangGraph 的图编译与 thread 隔离上。</p>
+
+      <div class="grid4">
+        <div class="mini blue"><b>① 白名单选角</b><p>3 个已注册角色：<code>strict_tech_director</code> / <code>friendly_hr</code> / <code>structured_hiring_manager</code>。未知角色直接拒绝，不读任意文件路径。</p></div>
+        <div class="mini green"><b>② 确定性装配（不调 LLM）</b><p><code>renderInterviewPrompt(core, persona)</code> = core + persona.md + methodology.md + 锁定声明 → 生成 <code>prompt_hash</code>；写入 <code>interviews.persona_id / version / prompt_hash / personaLocked</code>。</p></div>
+        <div class="mini purple"><b>③ 一场一线程</b><p>HR 为候选人选一位面试官 → <code>thread_id = interview:{interview_id}</code>；独立 Checkpoint、独立消息历史、独立 memory；同题单开 3 场 = 3 个 thread（三份独立演示）。</p></div>
+        <div class="mini orange"><b>④ 判断节点不读人设</b><p><code>analyze_answer / plan_turn / validate_turn_plan / evaluate_answer</code> 不注入人格；只有 <code>compose_reply</code> 读人设风格块。换角/重开 → 新 thread，不继承旧角色历史。</p></div>
+      </div>
+
+      <div class="roles">
+        <div class="role">
+          <span class="tag">STRICT · 严厉技术总监</span>
+          <h4>strict_tech_director</h4>
+          <p><b>口吻：</b>直接、追问细节、不接受空话</p>
+          <p><b>表达模板：</b>开场单刀直入；追问句短促、要求具体指标与底层原理；收尾给简短结论</p>
+          <p><b>适用：</b>技术深挖 / 项目复盘</p>
+          <span class="thread">thread_id = interview:{id_1}</span>
+        </div>
+        <div class="role">
+          <span class="tag">FRIENDLY · 亲切 HR</span>
+          <h4>friendly_hr</h4>
+          <p><b>口吻：</b>鼓励、解释清楚、节奏温和</p>
+          <p><b>表达模板：</b>开场让候选人放松；追问用澄清式、给台阶；收尾致谢并反馈</p>
+          <p><b>适用：</b>初面 / 行为面 / 动机稳定性</p>
+          <span class="thread">thread_id = interview:{id_2}</span>
+        </div>
+        <div class="role">
+          <span class="tag">STRUCTURED · 结构化用人经理</span>
+          <h4>structured_hiring_manager</h4>
+          <p><b>口吻：</b>流程清晰、逐项对齐评分维度</p>
+          <p><b>表达模板：</b>开场说明流程；追问按维度格式化；收尾总结下一步</p>
+          <p><b>适用：</b>终面 / 综合评估 / 业务面</p>
+          <span class="thread">thread_id = interview:{id_3}</span>
+        </div>
+      </div>
+
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>PUA 插件（@michengai/dsh-pua v1.0.5）</th><th>本项目 E 方案（LangGraph 落地）</th></tr></thead>
+          <tbody>
+            <tr><td>只注册 <b>一个</b> systemPrompt.section，动态渲染当前角色（<code>lib/index.js:39–55</code>）；不为角色新建 Agent</td><td>只维护 <b>一套</b> InterviewGraph 节点实现，按角色 Profile 编译/缓存（<code>app/agent/graph_profile.py</code>），不为角色复制流程代码</td></tr>
+            <tr><td>核心 <code>SKILL.md</code> + display/methodology + <code>flavors.md</code> 对应章节 + <code>methodology-{flavor}.md</code>（<code>lib/content.js:28–45</code>）</td><td><code>config/interview_core.md</code>（不变核心契约）+ <code>persona.md</code> + <code>methodology.md</code>；角色只能改表达方式，不能改 rubric/预算/红线</td></tr>
+            <tr><td><code>FLAVORS</code> 白名单 + <code>resolveFlavor()</code>：只认 id/别名，用户输入不能构造素材路径</td><td>persona registry 白名单 + 校验；未知角色直接拒绝；初始化锁定 <code>persona_id / version</code></td></tr>
+            <tr><td><code>state.flavorLocked</code> + 会话日志回放；同一会话只有一个角色</td><td><code>interviews.persona_* / personaLocked</code> + 快照落库；同一 <code>thread_id</code> 只有一个角色，中途不得换角</td></tr>
+            <tr><td>子会话默认不继承风味（<code>subagents: false</code>）</td><td>判断类 Skills 与辅助调用不读 persona；人格只注入 <code>compose_reply</code></td></tr>
+            <tr><td><code>DISABLED_PROMPT</code>：切换/关闭角色后不沿用历史消息与父会话角色要求</td><td>换角色 / 重开 → 新 <code>thread_id</code>，不继承旧角色的消息历史、memory 与 Checkpoint</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">LangGraph 的角色隔离边界：<b>代码（节点实现）共享，Prompt 编译产物隔离，运行态（thread / Checkpoint / memory）隔离，评分口径共享（同一 11 维 rubric）。</b> 这样"扮演不同角色"不需要多 Agent 同场，也不会产生上下污染。</div>
+    </div>
+  </div>
+</section>
+
+<!-- 05 DECISIONS -->
+<section id="decisions">
+  <div class="wrap">
+    <div class="card">
+      <div class="sechead"><span class="num">05</span><h2>关键口径与待拍板项</h2></div>
+      <p class="sub">截至 2026-12-19 的方案状态。"已拍板/已定稿"仅指方案讨论结论；代码尚未开始，所有运行验收项均为「未验收」。</p>
+
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>主题</th><th>定稿口径</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr><td>编排框架</td><td><b>LangGraph</b>（<code>StateGraph</code> + <code>SqliteSaver</code> Checkpointer + <code>interrupt()</code>/<code>Command(resume)</code>）；两张图：<code>Scene1Graph</code> / <code>InterviewGraph</code>；YAML 只做配置资产，不再写流程</td><td><span class="badge done">已定稿 · ADR-001</span></td></tr>
+            <tr><td>评分体系</td><td>11 维"简历—JD 匹配版"（权重合计 100：核心技能 18 / 技能深度 12 / 项目相关度 14 / 项目成果 12 / 年限职级 9 / 职责协作 8 / 领域背景 8 / 论文专利开源 5 / 资质认证 3 / 教育专业 3 / 成长敏锐度 8）；LLM 只给维度分 + 原文引用 + gap；<code>base_100 = Σ(score×weight)/10</code>；分级 75 / 60 / 45</td><td><span class="badge wait">建议稿 · Q3 待确认</span></td></tr>
+            <tr><td>学历政策</td><td><b>B 方案</b>：门槛由 <code>JD.min_degree</code> 驱动（<code>degree_rank &lt; JD.min_degree</code> 代码直接淘汰，唯一例外；3 个金标 JD 均要求本科及以上，单测另含 <code>JD.min_degree=associate</code> 用例）；硕士 +2 / 博士 +5（100 分制单列 <code>education_bonus</code>）；缺学历信息 → 转人工；院校 / 第一学历 / 学习方式不加分</td><td><span class="badge ok">已拍板 · Q6</span></td></tr>
+            <tr><td>防幻觉</td><td>LLM 每评分必须带原文引用 → 代码做子串回验 → 未命中修复 ≤1 次 → 仍失败：核心能力维记 <code>insufficient_evidence</code> 转人工；可选成果维（论文/专利/开源/资质）无证据直接 0 分、引用为空；不编造</td><td><span class="badge ok">已对齐</span></td></tr>
+            <tr><td>Mock 边界与负例</td><td><b>P0</b>：MockProvider 只替代 LLM 调用，解析 / <code>evidence_verify</code> / 聚合 / validator 始终是真实代码；允许确定性模板但字段与 <code>quote</code> 必须取自当次 <code>parsed_text</code>，禁止与输入无关的静态 fixture；契约测试必含负例——把 <code>quote</code> 改成原文不存在的字符串，回验必须判未命中并走 <code>repair_evidence</code>/降级</td><td><span class="badge ok">已冻结 · R-08</span></td></tr>
+            <tr><td>异步与外部调用幂等</td><td>全链路 async（<code>ainvoke</code>/<code>astream</code> + <code>AsyncSqliteSaver</code> + <code>aiosqlite</code>）；Checkpointer 与业务表分库首选，业务库 WAL + <code>busy_timeout</code>；<code>interrupt()</code> 前零业务副作用；通知走 <code>outbox</code> + 幂等键，LLM 重放不重复调用；验收真实模拟「kill → resume」，通知只发一次、LLM 次数不翻倍</td><td><span class="badge ok">已冻结 · R-09</span></td></tr>
+            <tr><td>接口对账清单</td><td>旧项目复用前按固定模板逐项填「模块/来源路径 · 函数签名与 IO schema · 依赖与 Python 3.12 兼容 · 同步/异步风格 · 外部资源 · 适配工时 vs 重写工时」；<b>适配更贵就重写</b>；知识库候选已定位（<code>course-rag</code> / <code>rag_project</code>），飞书源码待补</td><td><span class="badge ok">已冻结 · R-10</span></td></tr>
+            <tr><td>多角色人设</td><td><b>E 方案</b>：一角色一 Agent Profile（<code>core + persona.md + methodology.md</code>）+ 一场面试一独立会话；白名单选角、初始化锁 <code>persona_id/version/prompt_hash</code>、换角开新会话不继承历史；人格只进 <code>compose_reply</code>，分析/规划/校验/评估不读人设</td><td><span class="badge ok">已拍板 · Q7</span></td></tr>
+            <tr><td>题库参考</td><td><b>面试鸭 A 方案</b>：只做 Mod-05 出题的可选只读参考源（官方搜索 / MCP 只取标题、标签、难度、链接作为参考方向），不取题解、不搬题库内容；默认关闭；自研题库 + 种子题兜底；出题结果带 <code>source_question_id / source_question_url</code></td><td><span class="badge ok">已拍板 · Q8</span></td></tr>
+            <tr><td>配置缓存</td><td>三级缓存：L1 进程内 LRU（冻结对象，TTL 180s+jitter）→ L2 Redis（默认路线；不可用显式 NullCache 降级，JSON 30 天+jitter）→ L3 SQLite 唯一权威（<code>config_items</code> + <code>config_snapshots</code>）；YAML 仅 seed；每场运行冻结 ConfigSnapshot；Redis 只加速，不碰业务真源</td><td><span class="badge done">设计定稿 · 待建</span></td></tr>
+            <tr><td>仍待拍板</td><td>Q1 场景一固定 4 Skill 流水线；Q2 HR 人工门默认 1 道（可选扩展第 2 道题单发布确认）；Q3 11 维权重与阈值；Q4 锁版后是否允许加题；Q5 RAG 首发题库与种子题；知识库旧项目已定位（course-rag / rag_project），飞书源码与链接、LLM API Key、题库文件仍待提供</td><td><span class="badge wait">待拍板</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn"><b>验收边界：</b>本页是给评审用的方案与流程图（设计稿），不是交付完成声明。代码尚未开工；文中节点、接口、阈值、预算均为待实现口径，落地后以 <code>tests</code> / <code>step_runs</code> / 评测报告为准。</div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  AI 招聘助手 MVP · LangGraph 流程图与架构图 · 方案稿 v5 · 2026-12-19<br>
+  依据：ADR-001 / MODULE_DESIGN.md / PROJECT_PLAN.md / config-cache-architecture.html · 本页为离线单文件，无外部依赖
+</footer>
+
+</body>
+</html>

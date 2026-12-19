@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>运行时配置缓存 · 三级缓存架构（L1 · L2 · L3）｜AI 招聘助手 MVP</title>
+<style>
+  :root{
+    --bg:#f4f6fb; --panel:#ffffff; --ink:#0f172a; --ink2:#334155; --muted:#64748b;
+    --line:#e2e8f0; --brand:#2563eb; --violet:#7c3aed; --amber:#d97706;
+    --green:#059669; --red:#dc2626;
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0; background:var(--bg); color:var(--ink); line-height:1.68;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1180px; margin:0 auto; padding:0 24px;}
+  a{color:var(--brand); text-decoration:none;}
+  a:hover{text-decoration:underline;}
+
+  .hero{
+    background:
+      radial-gradient(900px 420px at 12% 0%, rgba(37,99,235,.42), transparent 60%),
+      radial-gradient(700px 380px at 92% 12%, rgba(124,58,237,.36), transparent 62%),
+      linear-gradient(180deg,#0b1220 0%,#0f172a 100%);
+    color:#e2e8f0; padding:46px 0 36px;
+  }
+  .eyebrow{
+    display:inline-block; font-size:11px; letter-spacing:2px; font-weight:700;
+    color:#93c5fd; border:1px solid rgba(147,197,253,.35); border-radius:999px;
+    padding:6px 14px; background:rgba(37,99,235,.12); margin-bottom:16px;
+  }
+  .hero h1{font-size:38px; line-height:1.24; margin:0 0 10px; letter-spacing:-.5px; font-weight:800; color:#f8fafc;}
+  .hero h1 em{font-style:normal; background:linear-gradient(90deg,#93c5fd,#c4b5fd); -webkit-background-clip:text; background-clip:text; color:transparent;}
+  .hero p.lead{margin:0 0 16px; max-width:900px; color:#cbd5e1; font-size:15px;}
+  .chips{display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 4px;}
+  .chip{
+    font-size:12.5px; color:#cbd5e1; border:1px solid rgba(148,163,184,.32);
+    background:rgba(15,23,42,.5); padding:5px 12px; border-radius:999px; white-space:nowrap;
+  }
+
+  .nav{position:sticky; top:0; z-index:50; background:rgba(255,255,255,.92); backdrop-filter:blur(12px); border-bottom:1px solid var(--line);}
+  .nav-in{max-width:1320px; margin:0 auto; padding:0 16px; display:flex; flex-wrap:wrap; gap:0 2px; justify-content:center;}
+  .nav a{
+    text-decoration:none; font-size:12.5px; font-weight:600; color:var(--ink2);
+    padding:12px 10px; white-space:nowrap; border-bottom:2px solid transparent;
+  }
+  .nav a:hover{color:var(--brand); border-bottom-color:#bfdbfe;}
+  [id]{scroll-margin-top:86px;}
+
+  .section{
+    background:var(--panel); border:1px solid var(--line); border-radius:20px;
+    padding:32px 36px; margin:24px 0; box-shadow:0 12px 34px rgba(15,23,42,.045);
+  }
+  .sec-head{display:flex; gap:14px; align-items:flex-start; margin-bottom:18px;}
+  .sec-no{
+    flex:0 0 auto; width:42px; height:42px; border-radius:12px; display:grid; place-items:center;
+    background:linear-gradient(135deg,#2563eb,#7c3aed); color:#fff; font-weight:800; font-size:14px;
+    box-shadow:0 8px 18px rgba(37,99,235,.25);
+  }
+  .sec-head h2{margin:0; font-size:24px; letter-spacing:-.2px; font-weight:800; line-height:1.35;}
+  .sec-head .sub{margin:4px 0 0; color:var(--muted); font-size:13px;}
+  h3{font-size:17px; font-weight:800; margin:24px 0 9px; color:var(--ink);}
+  h3:first-of-type{margin-top:8px;}
+  h4{font-size:14px; font-weight:800; margin:16px 0 7px; color:var(--ink);}
+  p{margin:8px 0; font-size:14px; color:var(--ink2);}
+  ul,ol{margin:7px 0 7px 20px; padding:0; font-size:13.5px; color:var(--ink2);}
+  li{margin:4px 0;}
+  .small{font-size:12.5px;}
+  .muted{color:var(--muted);}
+  code{
+    font-family:"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px;
+    background:#f1f5f9; border:1px solid #e2e8f0; border-radius:5px; padding:1px 5px; color:#0f172a;
+  }
+  .badge{display:inline-block; font-size:11px; font-weight:700; padding:2px 9px; border-radius:999px; white-space:nowrap; vertical-align:1px;}
+  .b-ok{background:#dcfce7; color:#166534; border:1px solid #86efac;}
+  .b-warn{background:#fef3c7; color:#92400e; border:1px solid #fcd34d;}
+  .b-info{background:#dbeafe; color:#1e40af; border:1px solid #93c5fd;}
+  .b-hold{background:#f1f5f9; color:#475569; border:1px solid #cbd5e1;}
+  .b-err{background:#fee2e2; color:#991b1b; border:1px solid #fca5a5;}
+
+  .callout{
+    border-left:4px solid var(--brand); background:#eff6ff; border-radius:10px;
+    padding:12px 16px; margin:14px 0; font-size:13.5px; color:#1e3a8a;
+  }
+  .callout.ok{border-left-color:#16a34a; background:#f0fdf4; color:#14532d;}
+  .callout.warn{border-left-color:#d97706; background:#fffbeb; color:#78350f;}
+  .callout.err{border-left-color:#dc2626; background:#fef2f2; color:#7f1d1d;}
+  .callout b{font-weight:800;}
+
+  .summary{
+    background:linear-gradient(180deg,#f8fbff,#eff6ff); border:1px solid #bfdbfe;
+    border-left:5px solid var(--brand); border-radius:14px; padding:16px 20px; margin:18px 0 14px;
+  }
+  .summary .lab{font-size:11.5px; font-weight:800; letter-spacing:1.6px; color:#1d4ed8; text-transform:uppercase;}
+  .summary p{margin:6px 0 0; font-size:14.2px; color:#1e3a8a; line-height:1.75;}
+  .params{display:grid; grid-template-columns:repeat(5,1fr); gap:10px; margin:12px 0 0;}
+  .param{border:1px solid var(--line); border-radius:12px; padding:10px 12px; background:#fff;}
+  .param b{display:block; font-size:13px; color:var(--ink); font-weight:800;}
+  .param span{display:block; font-size:11.5px; color:var(--muted); margin-top:2px; line-height:1.5; font-family:"JetBrains Mono","Cascadia Code",Consolas,monospace;}
+
+  .tbl-wrap{overflow-x:auto; border:1px solid var(--line); border-radius:14px; margin:12px 0;}
+  table{border-collapse:collapse; width:100%; font-size:13px;}
+  th{
+    text-align:left; background:#f8fafc; color:var(--ink2); font-weight:700; font-size:12.5px;
+    padding:11px 14px; border-bottom:1px solid var(--line); white-space:nowrap;
+  }
+  td{padding:11px 14px; border-bottom:1px solid #eef2f7; vertical-align:top; color:var(--ink2);}
+  tr:last-child td{border-bottom:none;}
+  td b{color:var(--ink);}
+
+  .grid2{display:grid; grid-template-columns:1fr 1fr; gap:14px;}
+  .grid3{display:grid; grid-template-columns:repeat(3,1fr); gap:12px;}
+  .card{border:1px solid var(--line); border-radius:14px; padding:14px 16px; background:#fff;}
+  .card.soft{background:#f8fafc;}
+  .card h4{margin:0 0 6px; font-size:13.8px; font-weight:800; color:var(--ink); display:flex; align-items:center; gap:8px;}
+  .card p{margin:4px 0; font-size:12.8px; color:var(--ink2);}
+  .card ul{margin:6px 0 0 18px; font-size:12.8px;}
+  .dot{width:8px; height:8px; border-radius:50%; display:inline-block; flex:0 0 auto;}
+
+  pre.code{
+    background:#0b1220; color:#dbeafe; border-radius:14px; padding:15px 18px;
+    font-family:"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px; line-height:1.65;
+    overflow-x:auto; margin:12px 0; border:1px solid #1e293b;
+  }
+  pre.code .c{color:#94a3b8;}
+  pre.code .k{color:#93c5fd;}
+  .formula{
+    background:#f8fafc; border:1px solid var(--line); border-left:4px solid var(--violet);
+    border-radius:10px; padding:11px 15px; font-size:13px; color:var(--ink2); margin:10px 0;
+  }
+
+  /* flow lanes */
+  .lane{
+    display:flex; align-items:stretch; gap:8px; flex-wrap:wrap; margin:12px 0;
+  }
+  .fbox{
+    flex:1 1 150px; min-width:140px; border:1px solid var(--line); border-radius:12px;
+    padding:10px 12px; background:#fff;
+  }
+  .fbox .t{font-size:12.6px; font-weight:800; color:var(--ink); line-height:1.45;}
+  .fbox .d{font-size:11.5px; color:var(--muted); line-height:1.55; margin-top:3px;}
+  .fbox.read{border-top:3px solid #2563eb; background:#f8fbff;}
+  .fbox.llm{border-top:3px solid #7c3aed; background:#faf8ff;}
+  .fbox.code{border-top:3px solid #d97706; background:#fffdf7;}
+  .fbox.ok{border-top:3px solid #059669; background:#f7fefb;}
+  .fbox.warn{border-top:3px solid #dc2626; background:#fffafa;}
+  .farr{display:flex; align-items:center; font-size:18px; color:#64748b; flex:0 0 auto; font-weight:700; padding:0 1px;}
+  .farr small{font-size:10px; color:var(--muted); font-weight:500; margin-left:2px;}
+  .lane-note{font-size:12px; color:var(--muted); margin:2px 0 10px;}
+
+  .tl{display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:12px 0;}
+  .tl .step{border:1px solid var(--line); border-radius:14px; padding:13px 14px; background:#fff;}
+  .tl .step .sn{font-size:11px; font-weight:800; letter-spacing:1px; color:var(--brand);}
+  .tl .step b{display:block; font-size:13.4px; margin:3px 0 3px;}
+  .tl .step span{display:block; font-size:12px; color:var(--muted); line-height:1.55;}
+
+  .dec{display:grid; grid-template-columns:1fr; gap:10px;}
+  .dec .item{display:grid; grid-template-columns:34px 1fr; gap:10px; border:1px solid var(--line); border-radius:12px; padding:11px 14px; background:#fff;}
+  .dec .num{width:28px; height:28px; border-radius:9px; background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; display:grid; place-items:center; font-size:12px; font-weight:800;}
+  .dec .item h4{margin:0 0 2px; font-size:13.4px;}
+  .dec .item p{margin:0; font-size:12.6px; color:var(--ink2);}
+
+  .memory{
+    background:#0f172a; color:#e2e8f0; border-radius:16px; padding:16px 20px; margin:24px 0 4px;
+    font-size:13.2px; line-height:1.75;
+  }
+  .memory b{color:#93c5fd;}
+  .memory .lab{display:block; font-size:11px; letter-spacing:2px; color:#94a3b8; font-weight:700; margin-bottom:4px;}
+
+  .doc-list{display:grid; grid-template-columns:1fr 1fr; gap:12px;}
+  .doc-item{border:1px solid var(--line); border-radius:12px; padding:12px 14px; background:#fff;}
+  .doc-item a{font-weight:800; font-size:13.6px;}
+  .doc-item p{margin:3px 0 0; font-size:12.3px; color:var(--muted);}
+
+  footer.doc{
+    max-width:1180px; margin:0 auto; padding:8px 24px 32px; color:var(--muted);
+    font-size:12px; display:flex; flex-wrap:wrap; gap:6px 14px; justify-content:space-between;
+  }
+
+  @media (max-width:980px){
+    .params{grid-template-columns:repeat(2,1fr);}
+    .grid2,.grid3,.tl,.doc-list{grid-template-columns:1fr 1fr;}
+    .section{padding:22px 18px;}
+    .hero h1{font-size:30px;}
+    .lane{flex-direction:column;}
+    .farr{transform:rotate(90deg); align-self:center;}
+  }
+  @media (max-width:640px){
+    .grid2,.grid3,.tl,.doc-list,.params{grid-template-columns:1fr;}
+    .nav-in{justify-content:flex-start; flex-wrap:nowrap; overflow-x:auto;}
+    [id]{scroll-margin-top:68px;}
+  }
+  @media print{
+    .nav{display:none;} body{background:#fff;}
+    .section{box-shadow:none; break-inside:avoid;}
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">AI 招聘助手 MVP · 架构设计文档 v1.0 · 设计稿（未实施 · 未验收）</div>
+    <h1>运行时配置缓存 · <em>三级缓存架构</em>（L1 · L2 · L3）</h1>
+    <p class="lead">进程内 LRU → Redis → SQLite ｜ 面向「读多写少」的运行时配置分层读缓存设计。配置只有一处权威，缓存只做加速；改配置先落库再失效，运行中的任务永远消费自己冻结的那一份快照。</p>
+    <div class="chips">
+      <span class="chip">配置专用 · 不碰业务真源</span>
+      <span class="chip">SQLite 唯一权威 · YAML 只做 seed</span>
+      <span class="chip">Redis 仅作 L2 · 默认路线 / 显式降级</span>
+      <span class="chip">运行开始冻结快照</span>
+      <span class="chip">最迟约 3.6 分钟收敛</span>
+      <span class="chip">2026-12-19</span>
+    </div>
+  </div>
+</header>
+
+<nav class="nav" aria-label="本页目录">
+  <div class="nav-in">
+    <a href="#bg">01 背景与目标</a>
+    <a href="#arch">02 总体架构</a>
+    <a href="#tiers">03 三级缓存结构</a>
+    <a href="#objects">04 缓存对象清单</a>
+    <a href="#read">05 读路径详解</a>
+    <a href="#write">06 写路径与失效</a>
+    <a href="#decisions">07 关键设计决策</a>
+    <a href="#failures">08 故障场景与自愈</a>
+    <a href="#tests">09 测试与可观测性</a>
+    <a href="#tradeoffs">10 注意事项与取舍</a>
+  </div>
+</nav>
+
+<div class="wrap">
+
+  <div class="section" id="summary" style="padding:26px 36px;">
+    <div class="summary" style="margin:0;">
+      <span class="lab">一句话总结</span>
+      <p>招聘助手在运行时频繁读取 rubric、Prompt、人设包、编排配置、Skill manifest 与全局设置。这些<strong>配置</strong>统一走三级读缓存：<strong>L1 进程内 LRU</strong>（冻结结构体，TTL 3 分钟 + 抖动）→ <strong>L2 Redis</strong>（JSON，TTL 30 天 + 抖动）→ <strong>L3 SQLite</strong>（唯一权威）。<strong>读</strong>逐级回源、命中即回填上层；<strong>写</strong>先写 SQLite，再同删 L1 与 L2 及依赖 bundle，不发消息总线；多实例靠短 TTL 收敛，<strong>最迟约 3.6 分钟</strong>。业务真源（面试会话、题单锁状态、评分证据、HR 决策）绝不进缓存。</p>
+    </div>
+    <div class="params">
+      <div class="param"><b>L1 · 本地</b><span>LRU 2048 · 冻结快照 · 3min+jitter</span></div>
+      <div class="param"><b>L2 · Redis</b><span>JSON 字节 · 30 天+jitter · 默认路线；不可用显式 NullCache</span></div>
+      <div class="param"><b>L3 · SQLite</b><span>唯一权威 · 追加版本 · 可回滚</span></div>
+      <div class="param"><b>收敛上界</b><span>L1 TTL 180s × 1.2 = 216s</span></div>
+      <div class="param"><b>抖动</b><span>0 ~ 20% 随机偏移</span></div>
+    </div>
+    <p class="small muted" style="margin:10px 0 0;">边界声明：本页是配置读取的架构设计稿（2026-12-19），代码尚未开始，所有运行类主张均为「未验收」；Redis 仅做配置 L2，不做业务存储、不用作消息队列、不存密钥。L2 Redis 为默认路线；无 <code>REDIS_URL</code> 或 Redis 不可用时必须显式 <code>NullCache</code>（日志 <code>l2=disabled</code>），降级与失效测试保留，不静默假装启用。</p>
+  </div>
+
+  <section class="section" id="bg">
+    <div class="sec-head">
+      <div class="sec-no">01</div>
+      <div>
+        <h2>背景与目标</h2>
+        <p class="sub">先说清为什么需要缓存，以及它「不做什么」——这决定了后面每一层怎么分。</p>
+      </div>
+    </div>
+
+    <h3>1.1 它到底解决了什么问题</h3>
+    <p>场景一的每次匹配要读 <code>rubric/match_11d</code>、多个 Prompt 模板、评分与生成配置；场景二每一轮要读面试核心契约、<code>persona/&lt;id&gt;</code> 包、回合 Prompt、技能 manifest 与全局设置。若每次调用都直接解析 YAML / Jinja 模板再读 SQLite：</p>
+    <ul>
+      <li><strong>重复解析成本</strong>：同一份 rubric / prompt / persona 在一天内被成百上千次读取，解析、渲染校验、反序列化都是重复劳动；</li>
+      <li><strong>首 token 延迟</strong>：一次面试单轮就涉及 persona、core、多个 prompt、settings，读盘与解析叠在 LLM 调用之前；</li>
+      <li><strong>多进程与重启</strong>：后续拆 worker 或滚动重启后，每个进程都要重新预热；纯进程内缓存会在重启后集中回源；</li>
+      <li><strong>配置一致性</strong>：一次运行跨多个步骤（匹配 → 出题 → 面试），若中途读到了不同版本的配置，报告与题单的「口径」就会不一致。</li>
+    </ul>
+
+    <h3>1.2 核心目标</h3>
+    <div class="grid2">
+      <div class="card soft">
+        <h4><span class="dot" style="background:#2563eb;"></span>快（延迟）</h4>
+        <p>配置读取命中 L1 时零序列化、微秒级返回，不阻塞模型调用；高频配置一次组装成 bundle，一次请求只读一个 key。</p>
+      </div>
+      <div class="card soft">
+        <h4><span class="dot" style="background:#7c3aed;"></span>准（口径）</h4>
+        <p>SQLite <code>config_items</code> 是唯一权威；每场 / 每次运行开始时冻结一份 <code>ConfigSnapshot</code>（版本集合 + hash），运行中不换口径；新运行才读新版本。</p>
+      </div>
+      <div class="card soft">
+        <h4><span class="dot" style="background:#059669;"></span>省（降级）</h4>
+        <p>Redis 仅作 L2 加速，未配置或故障时自动退回「L1 → SQLite」，业务可运行；L1 miss 的并发回源做 single-flight 合并。</p>
+      </div>
+      <div class="card soft">
+        <h4><span class="dot" style="background:#d97706;"></span>清（边界）</h4>
+        <p>缓存只服务<strong>配置</strong>：不缓存业务真源、不缓存 PII、不缓存密钥、不缓存运行结果；配置变更只走 CLI，运行中的任务不受影响。</p>
+      </div>
+    </div>
+
+    <h3>1.3 历史演进（我们要落到哪一阶段）</h3>
+    <div class="tl">
+      <div class="step">
+        <div class="sn">STAGE 01 · 保底</div>
+        <b>每次直接读 YAML / SQLite</b>
+        <span>最简单、零依赖；但重复解析多、重启/多进程无共享；只适合最早期单进程。</span>
+      </div>
+      <div class="step">
+        <div class="sn">STAGE 02 · 单机快</div>
+        <b>进程内 LRU</b>
+        <span>3 分钟 TTL；同进程复用、零序列化；进程退出即丢，多 worker 不一致窗口难控。</span>
+      </div>
+      <div class="step">
+        <div class="sn">STAGE 03 · 共享稳</div>
+        <b>进程内 + Redis L2</b>
+        <span>L2 存 JSON、30 天 TTL；跨 worker / 重启复用；Redis 仅加速，权威仍在 SQLite。</span>
+      </div>
+      <div class="step">
+        <div class="sn">STAGE 04 · 当前定稿</div>
+        <b>三级 + 快照冻结</b>
+        <span>白名单缓存对象、bundle 聚合、TTL 抖动、运行开始冻结 <code>ConfigSnapshot</code>，轮次内不被换配置。</span>
+      </div>
+    </div>
+    <p class="small muted">本页落点在 STAGE 04；STAGE 01/02 是降级路径（未配置 Redis 时 L2 关闭，等价于 L1 + SQLite）。</p>
+  </section>
+
+  <section class="section" id="arch">
+    <div class="sec-head">
+      <div class="sec-no">02</div>
+      <div>
+        <h2>总体架构</h2>
+        <p class="sub">读：自上而下逐级回源；写：先库后删 + 失效联动；所有业务读配置都只经过一个 Facade。</p>
+      </div>
+    </div>
+
+    <h3>2.1 读路径（逐级回源，命中即回填）</h3>
+    <div class="lane">
+      <div class="fbox read"><div class="t">调用方</div><div class="d">场景一 Pipeline · 场景二 InterviewAgent · 评测/飞轮 · <code>PromptLoader</code></div></div>
+      <div class="farr">→</div>
+      <div class="fbox read"><div class="t">L1 · 进程内 LRU</div><div class="d">冻结结构体 · 2048 · TTL 3min+jitter<br>命中 → 原路返回</div></div>
+      <div class="farr">→<small>miss</small></div>
+      <div class="fbox read"><div class="t">L2 · Redis（默认路线 · 可显式降级）</div><div class="d">JSON 字节 · 30 天+jitter<br>命中 → 回填 L1 → 返回</div></div>
+      <div class="farr">→<small>miss</small></div>
+      <div class="fbox code"><div class="t">L3 · SQLite（唯一权威）</div><div class="d"><code>config_items</code> 当前版本读取<br>重建 bundle → 回填 L2 + L1</div></div>
+    </div>
+    <p class="lane-note">只要上层命中，就不再访问下层；未命中则向下回源，并把结果回填到所有经过的上层。读取入口统一是 <code>RuntimeConfigCache.get_bundle()</code> / <code>get_object()</code>。</p>
+
+    <h3>2.2 写路径（先写库，后删缓存）</h3>
+    <div class="lane">
+      <div class="fbox code"><div class="t">配置源</div><div class="d"><code>config/rubrics/*.yaml</code><br><code>config/personas/*</code> · <code>prompts/*.jinja2</code><br><code>config/interview_core.md</code> · <code>config/skills/</code> · <code>config/settings.yaml</code></div></div>
+      <div class="farr">→</div>
+      <div class="fbox ok"><div class="t">① <code>config-sync</code> 校验</div><div class="d">Pydantic schema + sha256 + 变更检测<br>非法 YAML 直接失败，不落库</div></div>
+      <div class="farr">→</div>
+      <div class="fbox code"><div class="t">② 写 SQLite 新版本</div><div class="d">追加版本行 → 原子切 <code>is_current</code><br>写 <code>config_snapshots</code> 审计不在此步</div></div>
+      <div class="farr">→</div>
+      <div class="fbox warn"><div class="t">③ 失效 L1 + L2</div><div class="d">删本进程 L1 与 Redis 对应 key<br>+ 所有依赖 bundle；失败重试/报错</div></div>
+    </div>
+    <p class="lane-note">不双写、不加分布式锁、不引入消息总线；其它实例的 L1 靠 TTL（≤3.6 分钟）自然过期。改配置不影响正在运行的任务——它们握着自己的快照。</p>
+
+    <h3>2.3 三条入口，各自读什么</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>入口</th><th>读哪些配置</th><th>读法</th><th>冻结位置</th></tr></thead>
+        <tbody>
+          <tr><td><b>场景一 Scene1Graph</b></td><td>rubric 11 维、抽取 / 评分 / 蓝军 / 出题 Prompt、Skill manifest（图结构在代码中，不进配置缓存）</td><td>启动一次运行：<code style="white-space:nowrap">get_bundle("scene1")</code>，整段流程只消费快照</td><td><code>match_reports.config_snapshot</code> → <code>config_snapshots</code></td></tr>
+          <tr><td><b>场景二 InterviewAgent</b></td><td>面试核心契约、所选 <code>persona/&lt;id&gt;</code>、回合 Prompt、settings</td><td>一场面试初始化：<code style="white-space:nowrap">get_bundle("persona:&lt;id&gt;")</code>；之后每轮沿用，不重读</td><td><code>interviews.config_snapshot</code> → <code>config_snapshots</code></td></tr>
+          <tr><td><b>配置 / 评测脚本</b></td><td>评测基准用到的 rubric / prompt 版本；<code>config-sync</code> 只写配置表</td><td>显式走同一 Facade 或 <code>config-sync</code> CLI</td><td><code>step_runs</code> / 评测报告</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout warn"><b>强一致状态直读，不进缓存：</b>HR 决策、题单锁定状态、面试会话状态、候选人档案、证据片段、分数与报告一律直接从 SQLite 业务表读取（或从当前运行的快照内存对象读），配置缓存绝不参与权限、状态与结果判定。</div>
+  </section>
+
+  <section class="section" id="tiers">
+    <div class="sec-head">
+      <div class="sec-no">03</div>
+      <div>
+        <h2>三级缓存结构</h2>
+        <p class="sub">L1 快、L2 久、L3 准：一层只做一件事，任何一层失效都能降级而不丢正确性。</p>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>层级</th><th>实现</th><th>值形态</th><th>容量 / 过期</th><th>定位</th></tr></thead>
+        <tbody>
+          <tr><td><b>L1 · 进程内 LRU</b></td><td><code>OrderedDict</code> + <code>threading.RLock</code>；进程退出即清空</td><td><b>冻结结构体</b>（只读 dataclass / <code>MappingProxyType</code>），零序列化</td><td>maxsize 2048；TTL 180s + 0–20% jitter</td><td>最快路径；单进程每次读配置的默认命中层</td></tr>
+          <tr><td><b>L2 · Redis 7</b></td><td><code>redis-py</code>；同步客户端，连接/读超时 200ms / 300ms</td><td><b>JSON 字节</b>（UTF-8），带 schema 版本号与 bundle hash</td><td>TTL 2592000s（30 天）+ jitter；key 前缀 <code>recruit:cfg:v1:</code></td><td>跨 worker、重启后复用；防 SQLite 抖动；仅作读缓存</td></tr>
+          <tr><td><b>L3 · SQLite</b></td><td>SQLAlchemy / sqlite3；<code>config_items</code> + <code>config_snapshots</code></td><td>JSON 文本 + <code>sha256</code> + <code>version</code>；表内追加版本行</td><td>永久保留，按版本追加；<code>is_current</code> 标记当前生效</td><td><b>唯一权威</b>；YAML 只是 seed 输入，回滚/回放都以此为准</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h4><span class="dot" style="background:#2563eb;"></span>细节一：TTL 抖动（jitter）</h4>
+        <p>L1、L2 的过期时间统一加 <code>0 ~ 20%</code> 随机偏移：<code>ttl = base × (1 + random() × 0.2)</code>。避免同一时刻多个 worker 的同一批配置同时过期、一起打回 SQLite（缓存雪崩）。</p>
+        <p>L1 最长存活 = 180s × 1.2 = <b>216 秒（3.6 分钟）</b>，因此「跨实例一致上界」就是 3.6 分钟。</p>
+      </div>
+      <div class="card">
+        <h4><span class="dot" style="background:#7c3aed;"></span>细节二：空值负缓存</h4>
+        <p>缺失的可选配置在 L1 记 <code>MISS</code> 哨兵、在 L2 存 <code>{"__empty__": true}</code>，TTL <b>30 秒</b>，避免「不存在的 persona / 可选 skill」反复打 L3。写入同 key 时主动清掉负缓存。</p>
+        <p>必需配置（rubric、core、当前 persona）缺失时<b>不缓存、直接 fail closed</b>（抛出 <code>ConfigNotFound</code>），错误要在启动/调用点立刻暴露，而不是被缓存成「空配置」跑下去。</p>
+      </div>
+    </div>
+
+    <h3>3.1 SQLite 两张表（配置真源）</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>表</th><th>关键字段</th><th>约束 / 说明</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>config_items</code></td>
+            <td><code>kind</code> · <code>logical_key</code> · <code>version</code> · <code>value_json</code> · <code>sha256</code> · <code>schema_version</code> · <code>is_current</code> · <code>updated_at</code></td>
+            <td>主键 <code>(kind, logical_key, version)</code>；<code>is_current=1</code> 部分唯一索引保证每个逻辑对象只有一个当前版本；可回滚为把旧行置回 current。</td>
+          </tr>
+          <tr>
+            <td><code>config_snapshots</code></td>
+            <td><code>snapshot_id</code> · <code>scope</code>（match / interview / eval）· <code>ref_id</code> · <code>versions_json</code> · <code>bundle_hash</code> · <code>created_at</code></td>
+            <td>一次运行冻结的配置版本集合；只插入、不更新；用于报告回放与评测复现。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="objects">
+    <div class="sec-head">
+      <div class="sec-no">04</div>
+      <div>
+        <h2>缓存对象清单</h2>
+        <p class="sub">白名单：只有登记在 Provider 里的 kind 才能进缓存，调用方不能传任意表名 / 任意 SQL。</p>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>缓存对象（key 示例）</th><th>kind · 来源</th><th>内容</th><th>L1 / L2 TTL</th></tr></thead>
+        <tbody>
+          <tr><td><code>rubric:match_11d</code></td><td><code>rubric</code> · <code>config/rubrics/match_11d.yaml</code></td><td>11 维权重与锚点、阈值、学历加分、反思阈值</td><td>3min / 30d</td></tr>
+          <tr><td><code>core:interview</code></td><td><code>core</code> · <code>config/interview_core.md</code></td><td>面试核心不变量（锁题单、证据回验、预算、红线）</td><td>3min / 30d</td></tr>
+          <tr><td><code>persona:strict_tech_director</code></td><td><code>persona</code> · <code>config/personas/&lt;id&gt;/</code></td><td>manifest + persona.md + methodology.md 编译结果</td><td>3min / 30d</td></tr>
+          <tr><td><code>prompt:match_score:3</code></td><td><code>prompt</code> · <code>prompts/&lt;name&gt;.jinja2</code></td><td>front-matter（版本 / 模型 / 变更记录）+ 模板正文 + render hash</td><td>3min / 30d</td></tr>
+          <tr><td><code>skill:question-gen</code></td><td><code>skill</code> · <code>config/skills/&lt;key&gt;/manifest.yaml</code></td><td>Skill manifest：版本 / 超时 / schema / 权限 / 限额</td><td>3min / 30d</td></tr>
+          <tr><td><code>settings:global</code></td><td><code>settings</code> · <code>config/settings.yaml</code></td><td>非密钥运行开关：模型路由名、重试次数、追问默认预算、功能开关</td><td>3min / 30d</td></tr>
+          <tr><td><code>bundle:scene1</code></td><td>聚合 key（由多个 kind 版本组装）</td><td>match_11d + 引用的 prompts + skills 版本集 + bundle_hash（图结构为代码，不进缓存）</td><td>3min / 30d</td></tr>
+          <tr><td><code>bundle:persona:&lt;id&gt;</code></td><td>聚合 key（由多个 kind 版本组装）</td><td>core:interview + persona/&lt;id&gt; + 面试 prompts + settings 版本集 + bundle_hash</td><td>3min / 30d</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>4.1 绝不进缓存的对象</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>类别</th><th>例子</th><th>为什么</th></tr></thead>
+        <tbody>
+          <tr><td><b>业务真源 / 运行结果</b></td><td>jobs、candidates、match_reports、hr_decisions、question_sets / questions、interviews、interview_messages、interview_reports、decision_feedback、step_runs</td><td>要求强一致、可审计、有生命周期；缓存会让「锁版不可改」「HR 改判即时生效」失真。</td></tr>
+          <tr><td><b>会话与运行态</b></td><td>interviews.state_json、当前题号、追问计数、未完成轮</td><td>随每一轮变化，写多读多；正确性依赖事务，不靠缓存。</td></tr>
+          <tr><td><b>密钥与凭证</b></td><td><code>LLM_API_KEY</code>、<code>FEISHU_APP_SECRET</code>、<code>MINIO_SECRET_KEY</code> 等</td><td>只从 <code>.env</code> / 环境变量读取；不进 config_items、不进 Redis、不进日志（日志统一 redact）。</td></tr>
+          <tr><td><b>PII / 候选人数据</b></td><td>简历原文、联系方式、评分证据片段</td><td>数据保护与最小暴露；RAG 检索结果与 LLM 输出同样不进配置缓存。</td></tr>
+          <tr><td><b>Skill 执行产物</b></td><td>脚本 stdout、临时文件、中间结果</td><td>属于 <code>step_runs</code> 与对象存储，不属于配置。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="read">
+    <div class="sec-head">
+      <div class="sec-no">05</div>
+      <div>
+        <h2>读路径详解</h2>
+        <p class="sub">所有配置读取都经过同一个 Facade：先查 L1，逐级回源，回填上层，最后冻结成快照交给调用方。</p>
+      </div>
+    </div>
+
+    <h3>5.1 入口与分流</h3>
+    <ul>
+      <li><strong>业务侧读配置</strong>：场景一启动时调 <code>get_bundle("scene1")</code>；场景二初始化时调 <code>get_bundle("persona:&lt;id&gt;")</code>；评测脚本按目标版本读；<code>PromptLoader</code> 只从传入的配置快照渲染，不再自己读盘。</li>
+      <li><strong>强一致状态直读</strong>：HR 决策后读回最新决策、题单状态、面试会话、候选人信息 → 直接业务表查询，<strong>不经过</strong> <code>RuntimeConfigCache</code>。</li>
+      <li><strong>启动自检</strong>：服务启动时校验必需配置（rubric / core / 默认 persona / 场景 prompts）存在且 schema 合法，缺失直接启动失败并打印 key；不把缺失当默认值继续跑。</li>
+    </ul>
+
+    <h3>5.2 逐级查找时序（L1 → L2 → L3 → 回填）</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>命中层</th><th>发生了什么</th><th>回填动作</th><th>返回</th></tr></thead>
+        <tbody>
+          <tr><td><b>L1 命中</b></td><td>直接返回冻结对象；记录 <code>source=l1</code></td><td>无</td><td>同一份只读对象（调用方不得修改）</td></tr>
+          <tr><td><b>L2 命中</b></td><td>反序列化 JSON → 校验 schema / 反序列化为冻结对象</td><td>写回 L1（TTL 180s+jitter）</td><td><code>source=redis</code></td></tr>
+          <tr><td><b>L3 命中</b></td><td>从 <code>config_items</code> 读当前版本 → 组装 bundle → 计算 <code>bundle_hash</code></td><td>先写 L2（TTL 30d+jitter），再写 L1</td><td><code>source=sqlite</code>；返回 <code>ConfigSnapshot</code></td></tr>
+          <tr><td><b>三层皆无</b></td><td>必需配置：抛 <code>ConfigNotFound</code>，调用方 fail closed；可选配置：记 30s 负缓存</td><td>必需项不记负缓存；可选项写 <code>MISS</code> 哨兵</td><td>结构化错误 / <code>None</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>5.3 伪代码</h3>
+<pre class="code"><span class="c"># 读路径：L1 → L2 → L3，命中即回填上层；L1 层做 single-flight 合并</span>
+<span class="k">def</span> get_bundle(self, bundle_key: str) -&gt; ConfigSnapshot:
+    hit = self._l1.get(bundle_key)
+    <span class="k">if</span> hit <span class="k">is not</span> None:
+        self._emit(source=<span class="c">"l1"</span>, key=bundle_key); <span class="k">return</span> hit
+
+    <span class="k">with</span> self._singleflight(bundle_key):          <span class="c"># 同 key 并发只回源一次</span>
+        hit = self._l1.get(bundle_key)
+        <span class="k">if</span> hit <span class="k">is not</span> None:
+            <span class="k">return</span> hit
+        raw, source = None, <span class="c">"l3"</span>
+        <span class="k">if</span> self._l2.enabled:
+            raw = self._l2.get(self._l2_key(bundle_key))
+            <span class="k">if</span> raw <span class="k">is not</span> None: source = <span class="c">"l2"</span>
+        <span class="k">if</span> raw <span class="k">is</span> None:
+            raw = self._l3.load_bundle(bundle_key)   <span class="c"># SQLite：唯一权威</span>
+            <span class="k">if</span> raw <span class="k">is</span> None:
+                <span class="k">raise</span> ConfigNotFound(bundle_key)       <span class="c"># 必需配置 fail closed</span>
+            self._l2.set(self._l2_key(bundle_key), raw, ttl=self._ttl_l2())
+        snap = self._decode_freeze(raw)               <span class="c"># 冻结为只读结构体 + 校验 schema</span>
+        self._l1.put(bundle_key, snap, ttl=self._ttl_l1())
+        self._emit(source=source, key=bundle_key, snapshot_id=snap.snapshot_id)
+        <span class="k">return</span> snap
+
+<span class="k">def</span> _ttl_l1(self) -&gt; float:
+    <span class="k">return</span> 180 * (1 + random.random() * 0.2)      <span class="c"># 180s ~ 216s</span>
+
+<span class="k">def</span> _ttl_l2(self) -&gt; float:
+    <span class="k">return</span> 30 * 24 * 3600 * (1 + random.random() * 0.2)  <span class="c"># 30d + jitter</span>
+</pre>
+    <p class="small muted">实现期细节：L1 用 <code>OrderedDict</code> + <code>RLock</code>（get 时 move_to_end；超 maxsize 淘汰最旧）；single-flight 用在途 key → <code>threading.Event</code> 表，等待者拿结果或异常；L2 反序列化失败视为 miss 并删 key。</p>
+
+    <h3>5.4 运行快照冻结（防「半新半旧」配置）</h3>
+    <ol>
+      <li>每场面试 / 每次匹配开始，调用 <code>get_bundle(...)</code> 得到 <code>ConfigSnapshot</code>：含 <code>versions</code>（每个 kind 的 version）、<code>bundle_hash</code>（各子版本与 sha256 的稳定哈希）、冻结后的配置对象。</li>
+      <li>在事务内插入一行 <code>config_snapshots</code>，并把 <code>snapshot_id / bundle_hash</code> 写进 <code>interviews.config_snapshot</code> 或 <code>match_reports.config_snapshot</code>。</li>
+      <li>此后该运行的全部 Prompt 渲染、评分权重、追问预算、人设风格只从这份内存快照读；<strong>不再次调用缓存</strong>，因此不会出现「评分用新 rubric、题单用旧版本」的混合口径。</li>
+      <li>运行中修改配置只影响下一次新运行；要重跑就生成新快照，旧报告仍可用 <code>config_snapshots</code> 回放当时的配置版本。</li>
+    </ol>
+    <div class="callout"><b>为什么 bundle 要带 hash：</b>单独缓存 rubric、prompt、persona 没问题，但一次场景要同时用它们。把一组依赖版本聚合成一个 <code>bundle_key</code> 并计算 <code>bundle_hash</code>，等价于把「配置组合」也当成了值缓存；任一子项变化都会换 bundle，杜绝混版本。</div>
+  </section>
+
+  <section class="section" id="write">
+    <div class="sec-head">
+      <div class="sec-no">06</div>
+      <div>
+        <h2>写路径与缓存失效</h2>
+        <p class="sub">Cache-Aside：先写唯一权威，再让缓存失效；不双写、不加分布式锁，靠「主动失效 + 短 TTL」兜底。</p>
+      </div>
+    </div>
+
+    <h3>6.1 一次配置变更的完整过程</h3>
+    <div class="lane">
+      <div class="fbox code"><div class="t">① 读 YAML + 校验</div><div class="d">schema 校验 + 计算 <code>sha256</code>；与当前 active 相同则跳过（幂等）。</div></div>
+      <div class="farr">→</div>
+      <div class="fbox ok"><div class="t">② 追加版本</div><div class="d">事务内插入 <code>config_items</code> 新 <code>version</code>、把旧行 <code>is_current=0</code>、新行 <code>is_current=1</code>。</div></div>
+      <div class="farr">→</div>
+      <div class="fbox warn"><div class="t">③ 失效 L1 + L2 + bundle</div><div class="d">删除本进程 L1 对应 key、Redis 对应 key 与受影响 bundle；不遍历业务表。</div></div>
+      <div class="farr">→</div>
+      <div class="fbox code"><div class="t">④ 回读确认</div><div class="d">确认 L2 已无旧 key；失败重试 ≤3 次，最终失败则命令非零退出并打印待删 key。</div></div>
+    </div>
+    <p class="lane-note"><code>make config-sync</code>（= <code>python scripts/config_sync.py</code>）是配置变更的唯一入口；不支持 Web 直接改配置（M0–M2 范围）。</p>
+
+    <h3>6.2 失效联动表</h3>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>变更对象</th><th>主动失效的 key</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>rubric/match_11d</code></td><td><code>rubric:match_11d</code> + <code>bundle:scene1</code></td><td>阈值 / 权重变更只影响新运行；已落库报告保留旧 <code>config_snapshot</code>。</td></tr>
+          <tr><td><code>core/interview</code></td><td><code>core:interview</code> + 所有 <code>bundle:persona:*</code></td><td>面试核心不变量变更，所有面试人设包都要重建。</td></tr>
+          <tr><td><code>persona/&lt;id&gt;</code></td><td><code>persona:&lt;id&gt;</code> + <code>bundle:persona:&lt;id&gt;</code></td><td>人设变更只对「新面试」生效；已开场的面试握着自己那场的快照。</td></tr>
+          <tr><td><code>prompt/&lt;name&gt;</code></td><td><code>prompt:&lt;name&gt;:&lt;version&gt;</code> + 所有引用该 prompt 的 bundle</td><td>Prompt 版本化：新版本新 key；旧运行仍可按快照回放旧版。</td></tr>
+          <tr><td><code>skill/&lt;key&gt;</code></td><td><code>skill:&lt;key&gt;</code> + 引用它的 bundle</td><td>Skill manifest 的 schema / 预算 / 权限变更。</td></tr>
+          <tr><td><code>settings/global</code></td><td><code>settings:global</code> + 全部 bundle</td><td>全局开关（模型路由、重试次数、默认追问预算等）。</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>6.3 跨实例一致性</h3>
+    <ul>
+      <li><strong>本实例</strong>：<code>config-sync</code> 在提交后立刻删除本进程 L1 与 Redis L2，下一次读拿到新版本；</li>
+      <li><strong>其它实例</strong>：不推消息、不广播；它们的 L1 在 TTL（180–216s）内自然过期，过期后从 L2（已被删）回源 SQLite 取新版本；</li>
+      <li><strong>运行中的任务</strong>：继续使用已冻结的快照，不因配置变更而换口径；</li>
+      <li><strong>最坏收敛上界</strong>：L1 剩余 TTL ≤ 216s ≈ 3.6 分钟；</li>
+      <li><strong>立即生效</strong>：如果某配置要求立即生效（如关闭某功能），使用 <code>config-sync --purge-l2</code> 清空 L2 前缀并重启/重启 worker 清 L1；MVP 不走更复杂的总线广播。</li>
+    </ul>
+
+    <h3>6.4 安全细节</h3>
+    <ul>
+      <li>配置日志与缓存快照统一脱敏：字段名命中 <code>api_key / secret / token / password / encrypt_key</code> 一律替换为 <code>[redacted]</code>，整体日志截断 4096 字符；</li>
+      <li><code>.env</code> 里的密钥不写入 <code>config_items</code>、不写入 Redis、不写入 <code>config_snapshots</code>；<code>settings.yaml</code> 只允许非密钥配置（模型路由名而非 key、超时与开关）；</li>
+      <li>Redis key 前缀固定 <code>recruit:cfg:v1:</code>，清空缓存只允许 <code>SCAN</code> + 按前缀删除，不执行 <code>FLUSHALL</code>（避免影响同 Redis 的其它用途）。</li>
+    </ul>
+  </section>
+
+  <section class="section" id="decisions">
+    <div class="sec-head">
+      <div class="sec-no">07</div>
+      <div>
+        <h2>关键设计决策</h2>
+        <p class="sub">每一条决策都对应一个具体的失败场景；换方案前先看它当初在防什么。</p>
+      </div>
+    </div>
+    <div class="dec">
+      <div class="item"><div class="num">01</div><div><h4>为什么是三级，而不是两级</h4><p>L1 解决单进程高频读（零序列化、微秒级）；L2 解决多 worker / 重启后的共享命中（跨进程、TTL 长）；L3 是唯一权威。只有两级时：L1+SQLite 多 worker 各自回源、重启冷启动；L1+Redis 则配置改完若 Redis 丢数据就没有权威可回源。三级各司其职。</p></div></div>
+      <div class="item"><div class="num">02</div><div><h4>L1 存冻结结构体，L2 存 JSON 字节</h4><p>L1 追求最快路径，直接存解码并冻结后的 Python 对象，省去重复反序列化；L2 面向跨进程共享与长期保存，存 JSON 文本（UTF-8 字节）可读、可校验 hash、可被其它语言/进程复用，结构升级时靠 schema 版本号识别。</p></div></div>
+      <div class="item"><div class="num">03</div><div><h4>只缓存白名单快照，不缓存整表 Entity</h4><p>缓存对象来自固定 kind registry（rubric / core / persona / prompt / skill / settings + 两个 bundle：bundle:scene1 / bundle:persona:&lt;id&gt;）；不把 ORM Entity 原样塞进缓存、不缓存业务表、不允许任意 SQL 查询作为缓存值。这样避免把 PII、会变的业务字段、以及大字段混进缓存。</p></div></div>
+      <div class="item"><div class="num">04</div><div><h4>所有 TTL 加 0–20% 抖动</h4><p>集中式 TTL 配置容易被同一时刻触发的批量写/批量重启打爆：所有 key 同时过期 → 同时回源 SQLite。jitter 让过期时间分散，L1 最长 216 秒；TTL 常量只在 <code>RuntimeConfigCache</code> 计算，不在调用点硬编码。</p></div></div>
+      <div class="item"><div class="num">05</div><div><h4>负缓存只给可选配置，必需配置 fail closed</h4><p>可选配置缺失（如某可选 skill / 未设的覆盖项）缓存 30 秒空值，防止反复查库；必需配置缺失（rubric、面试核心契约、被选中的 persona）直接抛 <code>ConfigNotFound</code> 并拒绝运行，不带默认值硬跑——错配置要在最早的位置暴露。</p></div></div>
+      <div class="item"><div class="num">06</div><div><h4>L1 层 single-flight 合并回源</h4><p>并发请求同一 bundle 时，只让一个线程回源（L2/L3），其余线程等它的结果；避免缓存击穿时 N 个请求同时查库/解 JSON。跨进程不加分布式锁：多进程最坏各回源一次，SQLite 本地读足够承受。</p></div></div>
+      <div class="item"><div class="num">07</div><div><h4>先写 SQLite，再失效缓存；不双写、不加锁</h4><p>Cache-Aside 顺序：读时按需回填，写时先提交数据库再删缓存。数据库是唯一真相，缓存删失败最多导致短期读到旧版本（由 TTL 兜底）；反过来「先删缓存再写库」会在写库失败时丢缓存，且并发读可能把旧值回填。</p></div></div>
+      <div class="item"><div class="num">08</div><div><h4>Bundle 聚合 + bundle_hash：杜绝半新半旧</h4><p>一次场景需要 rubric + prompt + persona + skill 多个配置。把它们聚合成一个 bundle key 并记录各子项的 version + sha256 计算 bundle_hash，任何子项版本变化都会产生新 bundle；运行冻结的 <code>ConfigSnapshot</code> 保证整段流程口径一致，而不是每一步各自读当前值。</p></div></div>
+      <div class="item"><div class="num">09</div><div><h4>配置缓存不参与权限、状态与结果判定</h4><p>HR 决策、题单锁状态、面试会话、候选人数据必须强一致，直读业务表；配置缓存只用于「读得频繁、改得少、版本化」的静态/半静态配置。可信业务入口走缓存；公开/受限入口不依赖缓存做安全裁剪。</p></div></div>
+      <div class="item"><div class="num">10</div><div><h4>缓存值只读约定</h4><p><code>get_bundle</code> 返回的冻结结构体不允许调用方原地修改（MappingProxyType / frozen dataclass，修改抛错）；需要异步或延迟使用时由调用方显式 <code>copy()</code>。否则一个调用方改了返回对象，会污染整个 L1 的所有后续调用方。</p></div></div>
+      <div class="item"><div class="num">11</div><div><h4>key 版本化，结构升级自然淘汰</h4><p>L2 前缀带 <code>v1</code>，bundle 或配置对象结构变化时升 <code>v2</code>，旧 key 不再命中、等 TTL 自然回收；不需要线上跑迁移脚本改缓存。L2 key 统一前缀 <code>recruit:cfg:v1:</code>，业务 key 形如 <code>bundle:scene1</code> / <code>bundle:persona:&lt;id&gt;</code>；结构升级时整体升前缀版本（v2），旧 key 不再命中。</p></div></div>
+    </div>
+  </section>
+
+  <section class="section" id="failures">
+    <div class="sec-head">
+      <div class="sec-no">08</div>
+      <div>
+        <h2>故障场景与自愈行为</h2>
+        <p class="sub">每一层都假设自己会坏：不阻断主流程，或者明确失败，不静默带病运行。</p>
+      </div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>故障 / 场景</th><th>行为</th><th>是否阻断</th><th>恢复方式</th></tr></thead>
+        <tbody>
+          <tr><td><b>未配置 <code>REDIS_URL</code></b></td><td>启动时 L2 = NullCache（<b>不会</b>静默假装已启用）；读 L1 → L3，写只删 L1</td><td>否</td><td>保持 L1+SQLite 运行；后续配置 Redis 即启用 L2</td></tr>
+          <tr><td><b>Redis 连接失败 / 读超时</b></td><td>L1 命中不受影响；L1 miss 时直接回源 SQLite（跳过 L2）并记录一次 warn；连接超时 200ms 后熔断 30 秒，期间不再等待 Redis</td><td>否</td><td>熔断到期自动半开重试；Redis 恢复后 L1 过期回源会重新回填 L2</td></tr>
+          <tr><td><b>Redis 写失败</b></td><td>记 error，不影响本次返回结果与 SQLite 提交；下次读未命中时按需回填</td><td>否</td><td>下次读自动重试写入；可手动清前缀</td></tr>
+          <tr><td><b>Redis 中 JSON 损坏 / 结构不兼容</b></td><td>反序列化失败或 schema 版本不匹配 → 视为 miss，删除该 key，回源 L3 重建并回填</td><td>否</td><td>自动重建</td></tr>
+          <tr><td><b>L1 命中但类型异常</b></td><td>记 error，驱逐该 key 视为 miss，继续 L2 → L3</td><td>否</td><td>自动重建</td></tr>
+          <tr><td><b>SQLite 配置表不可用</b></td><td>L1 / L2 命中仍可读；三层全 miss 时抛 <code>ConfigUnavailable</code>，任务失败并标记 retryable</td><td>是（fail closed）</td><td>恢复 SQLite 文件/连接后重试；不拿过期默认值继续</td></tr>
+          <tr><td><b>配置缺失（未 seed / 错 key）</b></td><td>必需项：抛 <code>ConfigNotFound</code>，启动自检或调用点立即报错；可选项：30s 负缓存</td><td>是</td><td>执行 <code>make seed / config-sync</code>；负缓存 30s 自动过期</td></tr>
+          <tr><td><b><code>config-sync</code> 写库成功但删 L2 失败</b></td><td>删除重试 ≤3 次；仍失败则命令非零退出并列出待删 key，不静默成功</td><td>命令失败</td><td>修复 Redis 后重跑 <code>config-sync</code> 或 <code>config-sync --purge-l2</code>；L2 key 过期上界 30 天，必须处理</td></tr>
+          <tr><td><b>并发 <code>config-sync</code></b></td><td>SQLite 事务串行提交；以最后提交的版本为 current；每次提交后各自失效缓存</td><td>否</td><td>配置变更低频，按串行执行；冲突时后提交者生效并留痕</td></tr>
+          <tr><td><b>并发读同 key</b></td><td>L1 层 single-flight 合并；等待线程复用首个回源结果</td><td>否</td><td>自动</td></tr>
+          <tr><td><b>反复查不存在的可选 key</b></td><td>负缓存 30s 拦截，避免持续穿透到 SQLite</td><td>否</td><td>到期自动重查；写入时主动清空</td></tr>
+          <tr><td><b>某实例 L1 仍是旧版本</b></td><td>该实例继续用旧 L1 直到 TTL 到期（≤216s）；之后回源取新版本；已运行任务始终用旧快照</td><td>否</td><td>短 TTL 自愈；需要立刻生效则重启实例 / purge</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="tests">
+    <div class="sec-head">
+      <div class="sec-no">09</div>
+      <div>
+        <h2>测试与可观测性</h2>
+        <p class="sub">缓存最容易「看起来对、其实读到了旧值或串了进程」；用测试和结构化日志把它变成可验证的东西。</p>
+      </div>
+    </div>
+
+    <h3>9.1 单元测试清单（待实现）</h3>
+    <div class="grid2">
+      <div class="card soft">
+        <h4>读路径与回填</h4>
+        <ul>
+          <li><code>test_l1_hit_skips_l2_l3</code>：预置 L1，断言 L2/L3 未被调用、返回同一冻结对象；</li>
+          <li><code>test_l2_hit_backfills_l1</code>：清空 L1、预置 L2，首次读 source=redis，二次读命中 L1；</li>
+          <li><code>test_l3_hit_backfills_l2_and_l1</code>：三层清空后读 source=sqlite，并断言 L2、L1 均被回填；</li>
+          <li><code>test_singleflight_same_key_loads_once</code>：多线程并发同 key，L3 只被调用一次；</li>
+          <li><code>test_negative_cache_short_ttl_and_clear_on_write</code>：缺失可选项 30s 内不查 L3；写入后立刻可读。</li>
+        </ul>
+      </div>
+      <div class="card soft">
+        <h4>写路径、失效与边界</h4>
+        <ul>
+          <li><code>test_invalidation_clears_l1_l2_and_bundle</code>：改 rubric 后 L1、L2 旧 key 与 <code>bundle:scene1</code> 均失效；</li>
+          <li><code>test_bundle_hash_changes_when_any_dep_changes</code>：任一子项版本变化 → bundle_hash 变化；</li>
+          <li><code>test_jitter_bounds</code>：注入固定随机源，断言 <code>180 ≤ ttl_l1 ≤ 216</code>、30d 同理；</li>
+          <li><code>test_redis_down_degrades_to_sqlite</code>：假 Redis 抛连接错误 → L1 miss 时回源 SQLite 成功且有 warn；</li>
+          <li><code>test_readonly_snapshot_rejects_mutation</code>：改冻结对象抛错；<code>test_redact_secrets_in_log</code>：密钥字段被 <code>[redacted]</code>；</li>
+          <li><code>test_critical_state_never_cached</code>：断言 <code>hr_decisions / question_sets / interviews</code> 不在配置 registry 中。</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3>9.2 可观测性</h3>
+    <div class="grid2">
+      <div class="card">
+        <h4>结构化日志（示例）</h4>
+<pre class="code" style="margin:8px 0 0;">event=config.read  kind=bundle stage=scene1
+source=l3  version={"rubric":"v3","prompt.match_score":"v2"}
+bundle_hash=ab12…  latency_ms=1.8  ttl_s=204.6
+
+event=config.invalidate kind=rubric logical_key=match_11d
+keys=["rubric:match_11d","bundle:scene1"]
+l1_deleted=1 l2_deleted=1 ok=true
+
+event=config.sync  kind=persona logical_key=strict_tech_director
+old_version=2 new_version=3 sha256=9c41… result=ok</pre>
+      </div>
+      <div class="card">
+        <h4>需要暴露的指标 / 列表</h4>
+        <ul>
+          <li>命中率：<code>config_cache_hits_total{source=l1|l2}</code> 与 <code>config_cache_misses_total</code>；</li>
+          <li>回源耗时与失败：<code>config_load_seconds{source}</code>、<code>config_cache_errors_total</code>；</li>
+          <li>失效与同步：<code>config_invalidations_total</code>、<code>config_sync_failures_total</code>；</li>
+          <li>每次读都记录 <code>source</code>、<code>kind</code>、<code>key</code>、<code>version/bundle_hash</code>、<code>latency_ms</code>；</li>
+          <li>敏感字段脱敏后才允许写日志；不打印候选人内容与完整 Prompt 正文（只打印名称与版本）。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout ok"><b>本模块验收信号（未验收）：</b>L1/L2/L3 三级命中与回填测试全绿；改 rubric / persona / prompt 后 <code>config-sync</code> 能失效对应 L1/L2 与 bundle；未配置 Redis 时全流程可跑且日志明确 L2 关闭；重跑同一快照得到相同 <code>bundle_hash</code> 与版本集合。</div>
+  </section>
+
+  <section class="section" id="tradeoffs">
+    <div class="sec-head">
+      <div class="sec-no">10</div>
+      <div>
+        <h2>注意事项与已知取舍</h2>
+        <p class="sub">没有免费的架构：这些就是三级缓存换来的代价与边界，写清楚，避免被追问时才补。</p>
+      </div>
+    </div>
+    <ol class="q-list">
+      <li><b>最终一致，不是强一致</b>：非本实例的 L1 最迟约 3.6 分钟感知到配置变更。对招聘助手的配置（rubric / prompt / 人设 / 编排配置）这是可接受的；运行中的任务根本不受影响（用冻结快照），新任务在收敛窗口内可能短暂用旧配置。</li>
+      <li><b>Redis 只是加速层，清空不丢数据</b>：Redis 是配置 L2，不是业务存储；清空 <code>recruit:cfg:v1:*</code> 只影响延迟（下一次回源 SQLite），不会丢任何业务数据；不把会话、记忆、队列放 Redis。</li>
+      <li><b>L2 失效失败是真实风险</b>：若 <code>config-sync</code> 写库成功但删 L2 失败且不处理，旧配置可能存活至 L2 TTL（30 天）。因此 <code>config-sync</code> 必须做删除重试（≤3）+ 回读确认 + 失败非零退出；同时保留 <code>--purge-l2</code> 兜底命令。生产上若引入多实例，可后续加 Redis pub/sub 或版本号前缀，但 MVP 不引入。</li>
+      <li><b>L1 重启即空</b>：每次发布/重启首波请求会回源 L2/SQLite（L2 若在则大多命中 L2，重放任然比逐请求回源快）；预热可选做启动时加载默认 bundle。</li>
+      <li><b>MVP 控制面是 CLI，不是后台</b>：配置变更只走 <code>make config-sync</code> / seed；不提供在线编辑页、不提供 Pub/Sub 推送、不做按租户覆盖配置。3 天先跑通、可复现；控制面 UI 留作 P2。</li>
+      <li><b>代码成本约 0.75 人天，拆在已有里程碑内</b>：M0 落 <code>config_items / config_snapshots</code> schema、<code>RuntimeConfigCache</code> 骨架与 <code>config-sync</code>；M1 接 rubric / prompt / scene1 bundle；M2 接 persona / core bundle；测试随对应模块补齐。</li>
+      <li><b>Redis 是可选的</b>：无 <code>REDIS_URL</code> 时 <code>NullCache</code> 显式关闭 L2（日志写明 <code>l2=enabled|disabled</code>），L1 → SQLite 全流程可演示；有 Redis 时才获得跨进程共享，二者行为差异必须有测试覆盖。</li>
+      <li><b>与《飞书平台》架构文档的关系</b>：章节结构（背景与目标 → 总体架构 → 三级结构 → 缓存对象清单 → 读路径 → 写路径与失效 → 设计决策 → 故障场景 → 测试与可观测 → 注意事项与取舍 + 记忆锚点）参照其《运行时配置缓存 · 三级缓存架构》的写法；<strong>缓存对象、策略与边界完全按招聘助手本项目重写</strong>，没有照搬其 Agent / Skill 缓存清单；本项目新增了 bundle 快照冻结与「配置变更 CLI + 失败可验证」的约束。</li>
+    </ol>
+
+    <div class="memory">
+      <span class="lab">记忆锚点</span>
+      <b>L1 快</b>（冻结结构体）、<b>L2 久</b>（JSON 30 天）、<b>L3 准</b>（SQLite 唯一权威）；读是逐级回源自下而上回填，写是「先库后删」；一致性靠「短 TTL + 主动失效」兜底；运行靠「bundle 快照」锁定口径；业务真源与密钥永不进缓存。
+    </div>
+  </section>
+
+  <section class="section" id="related">
+    <div class="sec-head">
+      <div class="sec-no">附</div>
+      <div>
+        <h2>与项目其它文档的关系</h2>
+        <p class="sub">本页只讲「配置缓存」这一个主题的架构；全局方案、模块与交付清单在以下文档。</p>
+      </div>
+    </div>
+    <div class="doc-list">
+      <div class="doc-item"><a href="MODULE_DESIGN.md">MODULE_DESIGN.md</a><p>11 个模块的设计、数据契约与验收信号；Mod-08（工程底座）/ Mod-11（配置部署）与本页配套。</p></div>
+      <div class="doc-item"><a href="langgraph-architecture.html">langgraph-architecture.html</a><p>评审版流程图与架构图（LangGraph v5）：总体架构、Scene1Graph / InterviewGraph、多角色与 PUA 机制、关键口径。</p></div>
+      <div class="doc-item"><a href="PROJECT_PLAN.md">PROJECT_PLAN.md</a><p>项目总计划：范围、技术栈、数据模型、里程碑与风险。</p></div>
+      <div class="doc-item"><a href="../README.md">README.md</a><p>仓库门面（方案版 v0.1）：定位、架构总览、快速开始、评测与限制。</p></div>
+    </div>
+  </section>
+
+</div>
+
+<footer class="doc">
+  <span>AI 招聘助手 MVP · 运行时配置缓存 · 三级缓存架构 v1.0（设计稿 · 未实施 · 未验收）· 2026-12-19</span>
+  <span>写法参照飞书平台架构文档结构；内容按本项目重写。运行前请先完成 M0 配置层实现与测试。</span>
+</footer>
+
+</body>
+</html>
