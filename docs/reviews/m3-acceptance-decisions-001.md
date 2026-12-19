@@ -37,6 +37,17 @@
 3. lead-2 独立复跑门禁（G-1、全量、m0_contract 322、m1_contract ≥86、m2_contract ≥63、m3_contract、unit ≥391、integration ≥75、e2e ≥18、redis 9、coverage 七目录不跌破行 86.98%/分支 72.67%、validate_golden --strict、check_docs_consistency、中文注释/manifest JSON/密钥/绝对路径/卫生扫描、`npm ci`+`npm run build` 与 Playwright E2E/截图验证），全绿后提交并打 annotated tag `m3-candidate`，把基线 sha 告知 evaluator。
 4. evaluator 按 [m3-acceptance-eval-plan-001.md](m3-acceptance-eval-plan-001.md) 执行完整复评，落盘 `docs/reviews/m3-review-001.md`；P0 零容忍，P1 登记，P2 记录；P0 全部通过后由 lead-2 复核并写 `m3-signoff-001.md`。
 
+## M3 候选-1 复评裁决（2026-12-20，review-001 之后）
+
+- 依据：[m3-review-001.md](m3-review-001.md)（162 行；候选-1 `6eb3fb3` == tag `m3-candidate`；P0 通过 33/38，未通过 **P0-M3-14 / 15 / 16（局部）/ 18 / 19**；硬门槛全绿）。报告已由 lead-2 归档为 commit `7199943`。
+- 裁决：**不通过，不签收 M3**；退回 coder 修复 4 项后由 lead-2 复跑门禁、打 `m3-candidate-2`，evaluator 对 delta + 4 项阻塞点 + 抽样回归做窄复评并落盘 `docs/reviews/m3-review-002.md`。
+- **R-M3-01（P0-M3-14/15 修复口径）**：M0 签收契约「`hr_gate` interrupt 前业务库零写入」（`tests/test_graph.py:99-106`、`:213`、`:543` 等）**不得修改/放宽**；图内 `hr_gate` 保持零业务写入。awaiting_hr 运行投影由 **API 持久化层**在 `POST /api/screenings` 与 `POST /api/decisions` 拿到 interrupted-at-hr_gate 结果后，通过服务层助手幂等 `upsert_run(status=awaiting_hr, ...)` 落 `screening_runs`（含驳回新版本 v2）。验收断言：未提交任何 HR 决策前，`GET /api/screenings?application_id=...`、`GET /api/screenings/{id}` 与 `screening_runs` 可查到该 awaiting_hr 行，排行可见；同一 `(application_id, run_version)` 仅一行；M0 322 计数与既有断言全部不变。
+- **R-M3-02（P0-M3-18 `decision_feedback` 统一口径）**：**待定（hold）不写 `decision_feedback`**（挂起态、非终局反馈，与 `app/engine/interview_service.py:1201` 一致）；**通过、驳回、淘汰写 `decision_feedback`**（`decision_id` 取 `hr_decisions.decision_id`，`reason_text=reason`，`operator` 透传请求 operator，`reason_code` 分别为 `HR_PASS`/`HR_REJECT`/`HR_ELIMINATE`，`feedback_id` 确定性幂等；驳回按当前旧版本 run_version 写 1 行）。在 `app/engine/graph.py` hr_gate 业务真源层落库，补 `m3_contract` + `integration` DB 断言。
+- **R-M3-03（P0-M3-19 修复口径）**：`web/src/views/ReportDetailView.vue` 的 `load()` 不得清空 409 错误；`SCREENING_NOT_ACTIONABLE` / `RUN_READ_ONLY` 以中文可读错误（`role="alert"`/`aria-live`）+ toast 展示并保持到下一次用户操作/切换；补 Playwright 回归（两个错误码）。
+- **R-M3-04（P0-M3-16 口径）**：不降级、不豁免；无注入命中时必须在「Flag 与注入信号」卡片显示明确中文「未检测到提示词注入信号。」（或等价清晰文案），保留正例 alert；补浏览器断言。
+- **P1 处理**：P1-01（services 覆盖率偏低）、P1-02（流式回复先显示 fallback 全文再 SSE 重放导致视觉回跳）登记为已知 P1，**不阻塞**候选-2 复评，不要求本轮修复；其余 P2 记录在案（前端通过理由必填比后端更严，后续 README/提示口径对齐）。
+- 候选-2 范围仅限本记录 4 项 P0 修复 + 必要回归测试 + README 口径微调（反馈口径/E2E 计数），不得顺手重构无关模块。
+
 ## 未验收声明
 
 - 截至本记录落盘：M3 代码（task-11）实施中，**未验收**；`m3-candidate` tag 尚未创建；前端构建、Playwright E2E、截图、覆盖率、独立探针均未在 M3 候选上运行。
