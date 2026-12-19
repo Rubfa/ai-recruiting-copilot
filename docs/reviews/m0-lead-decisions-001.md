@@ -101,6 +101,21 @@ evaluator 对照 m0-acceptance-eval-plan-001.md 后提出 4 项差异，Lead 全
 
 - 授权状态更新（2026-12-19 18:16 用户确认）：仓库初始化（`git init`）与 Python 3.12 环境由 Lead 自行解决；Docker 启动按用户要求执行；旧项目候选已定位；M0 代码开工仍待「接口对账清单」与 coder 启动。
 
+## 第四轮执行状态与 M0 放行（2026-12-19 18:42 追加）
+
+- 环境已就绪（Lead 执行，证据为实际命令输出）：
+  - git 仓库在 `D:\PythonProject\AI_ meeting` 初始化（`main`，基线提交 `ffa3f5f`，19 个文件）；`.gitignore` 增补 `.tmp_learn/`、`.idea/`。
+  - `.venv` 切至 **Python 3.12.11**（uv 重建）；已安装并可 import：langgraph 1.3.5、langgraph-checkpoint-sqlite 3.2.0、aiosqlite 0.22.1、pydantic 2.14.4、PyYAML 6.0.5、pytest 9.2.0、fastapi 0.168.3、uvicorn 0.58.0、httpx 0.29.0、python-multipart 0.0.37、jinja2 3.1.6、python-docx 1.2.0、pymupdf 2.3、numpy 2.5.5、beautifulsoup4 4.15.0。
+  - Docker Desktop 已启动，`docker info` 通过，daemon 29.1.3。
+- 旧项目对账：coder 已按模板产出 `docs/reviews/m0-interface-reconciliation-001.md`（95 行）；知识库候选 `course-rag` 唯一采纳复用为 `utils/markdown_util.py::MarkdownTableLinearizer.process`（适配，依赖 bs4），`rag_project` 仅快照比对不作第二来源；其余全部重写或不引入（MinerU/torch/transformers 全量不安装、HyDE/商品名/MCP 检索不引入）；飞书未定位 → 自研 Bot 适配层。
+- Lead 裁定（2026-12-19 18:42）：
+  1. 批准安装 `beautifulsoup4 4.15.0` 并复用 `MarkdownTableLinearizer`；如适配成本超预期改判重写。
+  2. **M0 正式放行**，coder 开始实现：骨架/pyproject/最小入口 → domain 契约 → config 待拍板默认值 + 纯函数 → SkillRegistry + MockProvider（R-08）→ fixtures/golden → Mock 演示 + pytest。
+  3. 3.12 验证口径：接受「旧重型栈 dry-run + 主 `.venv` Python 3.12.11 实际运行 pytest/import」，不装 mineru/torch/transformers 全量；旧项目真实安装/import 保持未验收声明。
+  4. DB/checkpointer 约定：业务库 `data/recruit.sqlite`（env `DATABASE_URL`）；checkpointer `data/checkpoints.sqlite`（env `CHECKPOINT_DB_PATH`）独立分库；两库均 WAL + busy_timeout；`data/` gitignore。
+  5. M0 不启动/不接入 Milvus、MinIO、pymilvus、真实 LLM；走 SQLite + 本地存储占位 + NullCache(l2=disabled) + ConfigSnapshot；Docker/Milvus Spike 留到 M1/M3。
+  6. coder 不碰 docs/*.html、docs/PROJECT_PLAN.md、docs/reviews/**（自己的对账清单除外）。
+
 ## 未验收声明
 
-本文件仅作 Lead 裁决与契约冻结记录，不构成任何运行验收；仓库当前仍为 0 代码，所有 M0 交付物与运行项均为“未验收”。
+本文件仅作 Lead 裁决与契约冻结记录，不构成任何运行验收；截至本追加时仓库尚无 app 代码，M0 代码、pytest、演示命令与所有运行项仍为“未验收”。
