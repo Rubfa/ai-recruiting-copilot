@@ -1,0 +1,2 @@
+# 金标夹具包含刻意构造的混合换行（CRLF + 裸 LF）与原始字节证据，禁止 Git 自动换行改写。
+tests/fixtures/golden/** -text
