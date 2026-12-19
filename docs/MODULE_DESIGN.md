@@ -364,7 +364,7 @@ flowchart LR
 - **目录（目标）**：`app/{main.py, api/, core/, engine/, skills/, agent/, providers/, domain/, services/, db/}`、`config/`、`prompts/`、`web/`、`scripts/`、`tests/`、`docs/`、`.env.example`、`docker-compose.yml`、`Makefile`、`pyproject.toml`（按当前模块方案结构）。
 - **环境与部署**
   - `.env.example` 列出：`LLM_MODE(mock|real) / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL`；`FEISHU_*`；`MIANSHIYA_ENABLED`；`MINIO_*`；`MILVUS_URI / MILVUS_COLLECTION`；`SQLITE_PATH`；`REDIS_URL`（可选；配置 L2 缓存，留空则 L2 关闭并在启动日志显式记录）；`BGE_M3_MODEL_PATH`；`BGE_RERANKER_PATH`；`EMBEDDING_DEVICE` 等；`.env` 不入库，`.gitignore` 排除 `.env / data / .venv`；
-  - `docker-compose.yml`：Milvus standalone（2.4.x）+ etcd + MinIO + `redis:7-alpine`（仅作配置 L2 缓存，默认启用、可用 profile 关闭并显式降级；固定版本、独立卷、独立 bucket/collection，不碰旧数据）；
+  - `docker-compose.yml`：Milvus 单容器（`milvusdb/milvus:v2.6.7`，嵌入式 etcd + 本地卷 `milvus_data`；原 3 服务 compose 因依赖镜像拉取失败改为单容器，应用走 REST v2 适配器）+ MinIO（`bitnamilegacy/minio:latest`，主机端口 `19000/19001`，bucket `recruiting`；官方 `minio/minio` 镜像拉取失败时不再使用）+ `redis:7-alpine`（仅作配置 L2 缓存：配置 `REDIS_URL` 时启用，未配置时回退 `NullCache` 并显式记录 disabled；固定版本、独立卷、独立 bucket/collection，不碰旧数据）；
   - `Makefile`：`make install / up / down / seed / config-sync / dev / test / eval`；
   - `scripts/seed_demo.py` 一键初始化示例 JD、简历、种子题与演示数据；`scripts/smoke_e2e.py` 冒烟；
   - 启动口径：`docker compose up -d` + `make dev`；无 Key 自动走 Mock 并显式标识。
