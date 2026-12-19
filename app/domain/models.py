@@ -251,6 +251,7 @@ class MatchReport(BaseModel):
     flags: list[str] = Field(default_factory=list)
     injection_hits: list[str] = Field(default_factory=list)
     prompt_version: str = ""
+    prompt_hash: str = ""
     model: str = ""
     mode: str = "mock"
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
@@ -307,6 +308,10 @@ class QuestionSet(BaseModel):
     coverage_json: dict[str, Any] = Field(default_factory=dict)
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
     hash: str = ""
+    prompt_version: str = ""
+    prompt_hash: str = ""
+    model: str = ""
+    mode: str = "mock"
 
 
 # --------------------------------------------------------------------------- #
@@ -416,6 +421,7 @@ class SkillMeta(BaseModel):
     skill: str = ""
     skill_version: str = ""
     prompt_version: str = ""
+    prompt_hash: str = ""
     model: str = "mock"
     mode: str = "mock"
     latency_ms: float = 0.0

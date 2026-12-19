@@ -6,7 +6,7 @@
   "scenario": "scenario1",
   "description": "按 validator 错误定向补题（最多 2 轮；复用 question-gen 处理器）",
   "handler": "_question_gen",
-  "prompt_version": "supplement-questions@v0.1",
+  "prompt_version": "question-supplement@v0.1",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 4096,

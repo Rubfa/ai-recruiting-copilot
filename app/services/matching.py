@@ -330,6 +330,7 @@ def build_match_report(
     injection_hits: list[str] | None = None,
     config_snapshot: dict[str, Any] | None = None,
     prompt_version: str = "",
+    prompt_hash: str = "",
     model: str = "mock",
     mode: str = "mock",
 ) -> MatchReport:
@@ -359,6 +360,7 @@ def build_match_report(
         flags=flags,
         injection_hits=list(injection_hits or []),
         prompt_version=prompt_version,
+        prompt_hash=prompt_hash,
         model=model,
         mode=mode,
         config_snapshot=dict(config_snapshot or {}),

@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS step_runs (
     cost REAL NOT NULL DEFAULT 0 CHECK (cost >= 0),
     trace_id TEXT NOT NULL,
     prompt_version TEXT NOT NULL DEFAULT '',
+    prompt_hash TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT 'mock' CHECK (mode IN ('mock','real')),
     created_at TEXT NOT NULL
 );
@@ -421,6 +422,9 @@ def _ensure_columns_sync(conn: sqlite3.Connection) -> None:
         "hr_decisions": [
             ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
         ],
+        "step_runs": [
+            ("prompt_hash", "TEXT NOT NULL DEFAULT ''"),
+        ],
     }
     for table, cols in additions.items():
         rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -443,6 +447,9 @@ async def _ensure_columns_async(conn: aiosqlite.Connection) -> None:
         ],
         "hr_decisions": [
             ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+        ],
+        "step_runs": [
+            ("prompt_hash", "TEXT NOT NULL DEFAULT ''"),
         ],
     }
     for table, cols in additions.items():
@@ -1093,6 +1100,77 @@ class BusinessStore:
             d["question_set"] = json.loads(d.pop("question_set_json"))
             out.append(d)
         return out
+
+    async def record_step_run(self, record: dict[str, Any]) -> None:
+        """幂等写入节点级审计行（同一 step_run_id 重放/resume 时覆盖为最新一次执行结果）。"""
+        await self._conn.execute(
+            """
+            INSERT INTO step_runs (
+                step_run_id, application_id, run_version, interview_id, thread_id, node, skill,
+                input_hash, output_json, error, latency_ms, tokens, cost, trace_id,
+                prompt_version, prompt_hash, mode, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(step_run_id) DO UPDATE SET
+                application_id = excluded.application_id,
+                run_version = excluded.run_version,
+                interview_id = excluded.interview_id,
+                thread_id = excluded.thread_id,
+                node = excluded.node,
+                skill = excluded.skill,
+                input_hash = excluded.input_hash,
+                output_json = excluded.output_json,
+                error = excluded.error,
+                latency_ms = excluded.latency_ms,
+                tokens = excluded.tokens,
+                cost = excluded.cost,
+                trace_id = excluded.trace_id,
+                prompt_version = excluded.prompt_version,
+                prompt_hash = excluded.prompt_hash,
+                mode = excluded.mode,
+                created_at = excluded.created_at
+            """,
+            (
+                str(record["step_run_id"]),
+                str(record.get("application_id") or ""),
+                int(record.get("run_version") or 1),
+                str(record.get("interview_id") or ""),
+                str(record.get("thread_id") or ""),
+                str(record.get("node") or ""),
+                str(record.get("skill") or ""),
+                str(record.get("input_hash") or ""),
+                str(record.get("output_json") or "{}"),
+                str(record.get("error") or ""),
+                float(record.get("latency_ms") or 0.0),
+                int(record.get("tokens") or 0),
+                float(record.get("cost") or 0.0),
+                str(record.get("trace_id") or ""),
+                str(record.get("prompt_version") or ""),
+                str(record.get("prompt_hash") or ""),
+                str(record.get("mode") or "mock"),
+                str(record.get("created_at") or utc_now_iso()),
+            ),
+        )
+        await self._conn.commit()
+
+    async def list_step_runs(
+        self, *, thread_id: str | None = None, application_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """查询节点级审计行（按 thread_id / application_id 过滤，按创建时间与节点排序）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if thread_id is not None:
+            clauses.append("thread_id=?")
+            params.append(thread_id)
+        if application_id is not None:
+            clauses.append("application_id=?")
+            params.append(application_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cur = await self._conn.execute(
+            f"SELECT * FROM step_runs{where} ORDER BY created_at, node",  # noqa: S608 - 固定白名单条件
+            params,
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
 
     async def table_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}

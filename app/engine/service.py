@@ -24,6 +24,7 @@ from app.core.settings import Settings
 from app.domain.enums import RunStatus
 from app.domain.models import JobSpec
 from app.engine.graph import EngineDeps, build_screening_graph
+from app.engine.step_recorder import step_trace_scope
 from app.providers.llm import LLMProvider, create_provider
 from app.skills import SkillRegistry, build_registry
 
@@ -185,8 +186,12 @@ class ScreeningEngine:
         resume_doc_id: str = "",
         resume_path: str | None = None,
         run_version: int = 1,
+        trace_id: str = "",
     ) -> EngineResult:
-        """启动一次筛选运行（到 hr_gate interrupt 或终态）。"""
+        """启动一次筛选运行（到 hr_gate interrupt 或终态）。
+
+        trace_id：调用方（API 请求）的 trace_id；节点审计行 step_runs.trace_id 与其一致。
+        """
         self._require()
         assert self._graph is not None
         if not application_id or not application_id.strip():
@@ -225,7 +230,8 @@ class ScreeningEngine:
             "status": RunStatus.PENDING.value,
             "error": None,
         }
-        result = await self._graph.ainvoke(init, config=self._cfg(application_id, run_version))
+        with step_trace_scope(trace_id):
+            result = await self._graph.ainvoke(init, config=self._cfg(application_id, run_version))
         return self._to_result(tid, result)
 
     async def resume(
@@ -234,8 +240,9 @@ class ScreeningEngine:
         resume_payload: Any,
         *,
         run_version: int = 1,
+        trace_id: str = "",
     ) -> EngineResult:
-        """从 HR 挂起点恢复运行。
+        """从 HR 挂起点恢复运行（trace_id 为本次恢复请求的 trace_id，写入新执行节点审计行）。
 
         - 旧版本只读终态（如驳回后的 v1）→ 抛 ``ThreadReadOnlyError``；
         - 非法 resume → 图内不写库，重新 interrupt（状态 awaiting_hr，payload.ok=false）；
@@ -264,10 +271,11 @@ class ScreeningEngine:
             )
         if not interrupts:
             raise RuntimeError(f"线程 {tid} 当前不处于可恢复的中断点（可能已完成）")
-        result = await self._graph.ainvoke(
-            Command(resume=resume_payload),
-            config=self._cfg(application_id, run_version),
-        )
+        with step_trace_scope(trace_id):
+            result = await self._graph.ainvoke(
+                Command(resume=resume_payload),
+                config=self._cfg(application_id, run_version),
+            )
         res = self._to_result(tid, result)
         if not res.interrupted and res.state.get("reject_new_version"):
             new_ver = int(res.state["reject_new_version"])
@@ -291,7 +299,8 @@ class ScreeningEngine:
                     },
                 )
             seed = self._rerun_seed(application_id, new_ver, new_tid, tid, {**values, **res.state})
-            result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
+            with step_trace_scope(trace_id):
+                result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
             return self._to_result(new_tid, result2)
         return res
 

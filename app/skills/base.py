@@ -34,6 +34,10 @@ class SkillContext:
     provider: LLMProvider
     bundle: ConfigBundle
     trace_id: str = ""
+    # 节点审计收集列表（step_runs 记录用）；None 表示不收集
+    audit_sink: list[dict[str, Any]] | None = None
+    # 当前 manifest 期望的 prompt_version（handler 渲染结果不一致时 fail-closed）
+    expected_prompt_version: str = ""
 
 
 @dataclass
@@ -43,6 +47,7 @@ class SkillOutcome:
     tokens: int = 0
     model: str = ""
     prompt_version: str = ""
+    prompt_hash: str = ""
 
 
 SkillHandler = Callable[[dict[str, Any], SkillContext], Awaitable[SkillOutcome]]
@@ -171,98 +176,113 @@ class SkillRegistry:
         """统一执行：返回 SkillResult，绝不抛异常。
 
         skill_version 用于在题单/报告中锁定被调用的版本（默认取注册表当前版本）。
+        每次调用（成功或失败）都会把 SkillMeta 追加到 ``ctx.audit_sink``（若提供），
+        供 step_runs 审计记录 prompt_version / prompt_hash / model / mode / tokens。
         """
         started = time.perf_counter()
         self.call_log.append(name)
 
-        def _meta(spec: SkillSpec | None, *, model: str = "", tokens: int = 0, pv: str = "") -> SkillMeta:
+        def _emit(meta: SkillMeta, *, ok: bool, error: SkillError | None = None) -> None:
+            sink = ctx.audit_sink
+            if sink is not None:
+                sink.append(
+                    {
+                        "skill": name,
+                        "ok": ok,
+                        "error": error.model_dump(mode="json") if error is not None else None,
+                        "meta": meta.model_dump(mode="json"),
+                    }
+                )
+
+        def _meta(
+            spec: SkillSpec | None,
+            *,
+            model: str = "",
+            tokens: int = 0,
+            pv: str = "",
+            ph: str = "",
+        ) -> SkillMeta:
             return SkillMeta(
                 skill=name,
                 skill_version=skill_version or (spec.version if spec else ""),
                 prompt_version=pv or (spec.prompt_version if spec else ""),
+                prompt_hash=ph,
                 model=model or f"{ctx.provider.mode.value}:{ctx.provider.model}",
                 mode=ctx.provider.mode.value,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 3),
                 tokens=tokens,
             )
 
+        def _fail(spec: SkillSpec | None, err: SkillError) -> SkillResult:
+            meta = _meta(spec)
+            _emit(meta, ok=False, error=err)
+            return SkillResult(ok=False, error=err, meta=meta, trace_id=ctx.trace_id)
+
         spec = self._skills.get(name)
         if spec is None:
-            return SkillResult(
-                ok=False,
-                error=SkillError(code="SKILL_NOT_FOUND", message=f"未注册的 skill: {name}", retryable=False),
-                meta=_meta(None),
-                trace_id=ctx.trace_id,
+            return _fail(
+                None,
+                SkillError(code="SKILL_NOT_FOUND", message=f"未注册的 skill: {name}", retryable=False),
             )
         if not isinstance(payload, dict):
-            return SkillResult(
-                ok=False,
-                error=SkillError(code="INVALID_INPUT", message="skill payload 必须是 dict", retryable=False),
-                meta=_meta(spec),
-                trace_id=ctx.trace_id,
+            return _fail(
+                spec,
+                SkillError(code="INVALID_INPUT", message="skill payload 必须是 dict", retryable=False),
             )
         if spec.input_schema:
             input_errors = validate_payload(spec.input_schema, payload)
             if input_errors:
-                return SkillResult(
-                    ok=False,
-                    error=SkillError(
+                return _fail(
+                    spec,
+                    SkillError(
                         code="INVALID_INPUT",
                         message="skill 入参不符合 manifest schema: " + "; ".join(input_errors[:4]),
                         retryable=False,
                     ),
-                    meta=_meta(spec),
-                    trace_id=ctx.trace_id,
                 )
+        # 把 manifest 期望的 prompt_version 交给 handler：模板渲染结果与 manifest 不一致时 fail-closed
+        prev_expected = ctx.expected_prompt_version
+        ctx.expected_prompt_version = spec.prompt_version or ""
         try:
             outcome = await spec.handler(payload, ctx)
         except SkillExecutionError as exc:
-            return SkillResult(
-                ok=False,
-                error=SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
-                meta=_meta(spec),
-                trace_id=ctx.trace_id,
-            )
+            return _fail(spec, SkillError(code=exc.code, message=exc.message, retryable=exc.retryable))
         except LLMProviderError as exc:
-            return SkillResult(
-                ok=False,
-                error=SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
-                meta=_meta(spec),
-                trace_id=ctx.trace_id,
-            )
+            return _fail(spec, SkillError(code=exc.code, message=exc.message, retryable=exc.retryable))
         except Exception as exc:  # noqa: BLE001 - 统一返回协议：内部错误也必须结构化
-            return SkillResult(
-                ok=False,
-                error=SkillError(
+            return _fail(
+                spec,
+                SkillError(
                     code="SKILL_INTERNAL_ERROR",
                     message=f"{type(exc).__name__}: {str(exc)[:240]}",
                     retryable=False,
                 ),
-                meta=_meta(spec),
-                trace_id=ctx.trace_id,
             )
+        finally:
+            ctx.expected_prompt_version = prev_expected
         if spec.output_schema:
             output_errors = validate_payload(spec.output_schema, outcome.data)
             if output_errors:
-                return SkillResult(
-                    ok=False,
-                    error=SkillError(
+                return _fail(
+                    spec,
+                    SkillError(
                         code="SKILL_OUTPUT_SCHEMA_ERROR",
                         message="skill 出参不符合 manifest schema: " + "; ".join(output_errors[:4]),
                         retryable=False,
                     ),
-                    meta=_meta(spec),
-                    trace_id=ctx.trace_id,
                 )
+        meta = _meta(
+            spec,
+            model=outcome.model,
+            tokens=outcome.tokens,
+            pv=outcome.prompt_version,
+            ph=outcome.prompt_hash,
+        )
+        _emit(meta, ok=True)
         return SkillResult(
             ok=True,
             data=outcome.data,
             evidence_refs=list(outcome.evidence_refs),
-            meta=_meta(
-                spec,
-                model=outcome.model,
-                tokens=outcome.tokens,
-                pv=outcome.prompt_version,
-            ),
+            meta=meta,
             trace_id=ctx.trace_id,
         )

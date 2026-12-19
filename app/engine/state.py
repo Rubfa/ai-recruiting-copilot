@@ -43,6 +43,7 @@ class ScreeningState(TypedDict, total=False):
     evidence_flags: list[str]
     evidence_ids: list[str]
     match_prompt_version: str
+    match_prompt_hash: str
     match_model: str
 
     # ---- blue team / reflection 蓝军复核与反思触发 ----

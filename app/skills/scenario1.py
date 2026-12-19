@@ -59,14 +59,27 @@ _PROMPT_LOADER = PromptLoader()
 logger = logging.getLogger(__name__)
 
 
-def _render_prompt(name: str, context: dict[str, Any]) -> RenderedPrompt:
-    """渲染 ``prompts/<name>.jinja2``；模板缺失或渲染失败 fail-closed 转为 SkillExecutionError。"""
+def _render_prompt(
+    name: str, context: dict[str, Any], ctx: SkillContext | None = None
+) -> RenderedPrompt:
+    """渲染 ``prompts/<name>.jinja2``。
+
+    模板缺失/渲染失败/版本与 manifest 期望不一致时 fail-closed 转为 SkillExecutionError。
+    """
     try:
-        return _PROMPT_LOADER.render(name, context)
+        rendered = _PROMPT_LOADER.render(name, context)
     except PromptError as exc:
         raise SkillExecutionError(
             "PROMPT_ERROR", f"prompt 渲染失败 {name}: {exc.message}", retryable=False
         ) from exc
+    expected = ctx.expected_prompt_version if ctx is not None else ""
+    if expected and rendered.prompt_version != expected:
+        raise SkillExecutionError(
+            "PROMPT_VERSION_MISMATCH",
+            f"prompt 版本不匹配 {name}: 渲染得到 {rendered.prompt_version}，manifest 期望 {expected}",
+            retryable=False,
+        )
+    return rendered
 
 
 def _llm_redacted_view(payload: dict[str, Any], parsed_text: str) -> str:
@@ -411,6 +424,7 @@ async def _extract_profile(payload: dict[str, Any], ctx: SkillContext) -> SkillO
             "injection_hits": injection_hits,
             "llm_redacted_text": redacted_text,
         },
+        ctx,
     )
     input_data = {"doc_id": doc_id, "llm_redacted_text": redacted_text}
     raw, tokens, model = await call_llm_json(
@@ -439,6 +453,7 @@ async def _extract_profile(payload: dict[str, Any], ctx: SkillContext) -> SkillO
         tokens=tokens,
         model=model,
         prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
     )
 
 
@@ -548,6 +563,7 @@ async def _match_score(payload: dict[str, Any], ctx: SkillContext) -> SkillOutco
             "profile_summary": profile_view,
             "llm_redacted_text": redacted_text,
         },
+        ctx,
     )
     input_data = {
         "job": job_view,
@@ -569,6 +585,7 @@ async def _match_score(payload: dict[str, Any], ctx: SkillContext) -> SkillOutco
         tokens=tokens,
         model=model,
         prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
     )
 
 
@@ -607,6 +624,7 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
             "misses": miss_view,
             "llm_redacted_text": redacted_text,
         },
+        ctx,
     )
     input_data = {
         "job": job_view,
@@ -631,6 +649,7 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
         tokens=tokens,
         model=model,
         prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
     )
 
 
@@ -659,6 +678,7 @@ async def _blue_team_review(payload: dict[str, Any], ctx: SkillContext) -> Skill
             "initial_scores": initial,
             "llm_redacted_text": redacted_text,
         },
+        ctx,
     )
     input_data = {
         "job": job_view,
@@ -700,6 +720,7 @@ async def _blue_team_review(payload: dict[str, Any], ctx: SkillContext) -> Skill
         tokens=tokens,
         model=model,
         prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
     )
 
 
@@ -780,6 +801,7 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
             "reference_hits": reference_hits,
             "llm_redacted_text": redacted_text,
         },
+        ctx,
     )
     input_data = {
         "job": job,
@@ -823,6 +845,10 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
         questions=questions,
         coverage_json=coverage,
         config_snapshot=snapshot,
+        prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
+        model=model,
+        mode=ctx.provider.mode.value,
     )
     qs.hash = compute_question_set_hash(qs)
     ev_refs: list[str] = []
@@ -836,6 +862,7 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
         tokens=tokens,
         model=model,
         prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
     )
 
 

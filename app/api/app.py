@@ -186,6 +186,10 @@ def _report_summary(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "hard_gate": report.get("hard_gate"),
         "flags": report.get("flags") or [],
         "dimensions": dim_summary,
+        "prompt_version": report.get("prompt_version", ""),
+        "prompt_hash": report.get("prompt_hash", ""),
+        "model": report.get("model", ""),
+        "mode": report.get("mode", ""),
     }
 
 
@@ -199,6 +203,10 @@ def _question_set_summary(qs: dict[str, Any] | None) -> dict[str, Any] | None:
         "version": qs.get("version"),
         "hash": qs.get("hash"),
         "count": len(questions),
+        "prompt_version": qs.get("prompt_version", ""),
+        "prompt_hash": qs.get("prompt_hash", ""),
+        "model": qs.get("model", ""),
+        "mode": qs.get("mode", ""),
     }
 
 
@@ -674,6 +682,7 @@ def create_app(
                 job,
                 resume_text=text,
                 resume_doc_id=str(doc["doc_id"]),
+                trace_id=_trace_id(request),
             )
         except RuntimeError as exc:
             if "已存在运行状态" in str(exc):
@@ -855,6 +864,7 @@ def create_app(
                 payload.application_id,
                 decision_payload,
                 run_version=payload.run_version,
+                trace_id=_trace_id(request),
             )
         except ThreadReadOnlyError as exc:
             # 硬门槛终态没有 HR 决策可执行，API 层返回 SCREENING_NOT_ACTIONABLE；

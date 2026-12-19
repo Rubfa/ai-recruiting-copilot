@@ -49,6 +49,7 @@ class RenderedPrompt:
     system: str
     user: str
     prompt_version: str = ""
+    prompt_hash: str = ""
 
     def as_messages(self) -> list[dict[str, str]]:
         return [
@@ -105,6 +106,7 @@ class PromptTemplate:
             system=system,
             user=user,
             prompt_version=self.prompt_version,
+            prompt_hash=self.sha256,
         )
 
 

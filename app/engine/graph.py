@@ -72,6 +72,7 @@ from app.domain.models import (
     ReflectionResult,
 )
 from app.engine.state import ScreeningState
+from app.engine.step_recorder import current_audit_sink, wrap_node_with_recorder
 from app.providers.llm import LLMProvider
 from app.services.knowledge import reference_hits_for_question
 from app.services.matching import (
@@ -158,6 +159,7 @@ def _ctx(deps: EngineDeps, state: ScreeningState, node: str) -> SkillContext:
         provider=deps.provider,
         bundle=deps.bundle,
         trace_id=f"{app}:v{ver}:r{rerun}:{node}",
+        audit_sink=current_audit_sink(),
     )
 
 
@@ -286,6 +288,7 @@ def _aggregate_state(
         injection_hits=injection_hits,
         config_snapshot=state.get("config_snapshot") or config_snapshot_dict(bundle),
         prompt_version=str(state.get("match_prompt_version") or ""),
+        prompt_hash=str(state.get("match_prompt_hash") or ""),
         model=str(state.get("match_model") or ""),
         mode=deps.provider.mode.value,
     )
@@ -543,6 +546,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "repair_attempts": 0,  # 证据修复次数从 0 开始（上限由配置控制）
             "repair_misses": [],  # 待修证据清单，初始为空
             "match_prompt_version": res.meta.prompt_version,  # 记录初评用的 prompt 版本（审计）
+            "match_prompt_hash": res.meta.prompt_hash,  # 记录初评用的 prompt 模板哈希（真实 sha256）
             "match_model": res.meta.model,  # 记录初评用的模型（审计）
             "error": None,
             "phase": "match",
@@ -792,6 +796,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "blue_failed": False,
                     "evidence_flags": flags,
                     "match_prompt_version": res2.meta.prompt_version or state.get("match_prompt_version", ""),
+                    "match_prompt_hash": res2.meta.prompt_hash or state.get("match_prompt_hash", ""),
                     "match_model": res2.meta.model or state.get("match_model", ""),
                     "route_after_reflection": "self",  # 条件边：自环回本节点一次
                     "phase": "reflect",
@@ -1440,7 +1445,8 @@ def build_screening_graph(deps: EngineDeps):
     nodes = _make_nodes(deps)
     builder: StateGraph = StateGraph(ScreeningState)
     for name in SCENE1_NODE_NAMES:
-        builder.add_node(name, nodes[name])
+        # 每个节点统一包一层 step_runs 审计记录器（幂等 upsert，异常如实记录后继续抛出）
+        builder.add_node(name, wrap_node_with_recorder(name, nodes[name], store=deps.store))
 
     builder.add_edge(START, "ingest_parse")
     builder.add_conditional_edges(
