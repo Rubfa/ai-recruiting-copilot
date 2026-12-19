@@ -1,8 +1,9 @@
-# 本地开发用 Milvus 2.6.7 单容器编排（M1 RAG Spike 用）。
-# 说明：本机无法从 Docker Hub/quay 拉取 minio 与 etcd 独立镜像，改用 Milvus 2.6.7
-# 自带的 embedded etcd + local 存储模式（与原可用容器一致），只需本地已有的
-# milvusdb/milvus:v2.6.7 镜像；数据存放在 Docker 命名卷 milvus_data 中，避免宿主机
-# D 盘 bind 挂载的 I/O 问题。应用侧只需配置 MILVUS_URI=http://localhost:19530。
+# 本地开发基础设施编排：Milvus 2.6.7 + MinIO + Redis。
+# 说明：Docker Hub 的 minio/minio 镜像已无法拉取，MinIO 改用可用的
+# bitnamilegacy/minio:latest 镜像；Milvus 使用 2.6.7 自带的 embedded etcd + local 存储，
+# 数据均放 Docker 命名卷，避免宿主机 D 盘 bind 挂载的 I/O 问题。
+# 应用侧配置：MILVUS_URI=http://localhost:19530；MINIO_ENDPOINT=localhost:19000；
+# REDIS_URL=redis://localhost:6379/0。
 services:
   milvus:
     image: milvusdb/milvus:v2.6.7
@@ -32,5 +33,46 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  minio:
+    # 本机 Docker Hub 无法拉取 minio/minio，使用 bitnamilegacy 镜像替代（S3 API 一致）。
+    image: bitnamilegacy/minio:latest
+    container_name: recruit-minio
+    environment:
+      # 凭据来自 .env（不硬编码到仓库）；未配置时用本地开发默认值。
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+      MINIO_DEFAULT_BUCKETS: ${MINIO_BUCKET:-recruiting}
+    ports:
+      # 宿主机 19000/19001 对应容器内 9000（S3 API）/9001（控制台）
+      - "19000:9000"
+      - "19001:9001"
+    volumes:
+      - minio_data:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  redis:
+    # 配置缓存 L2 路线使用；当前应用代码未接入真实 Redis 客户端，先就绪基础设施。
+    image: redis:7-alpine
+    container_name: recruit-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
 volumes:
   milvus_data:
+  minio_data:
+  redis_data:
