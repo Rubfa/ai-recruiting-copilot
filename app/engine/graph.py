@@ -334,96 +334,116 @@ def _aggregate_state(
 # 节点实现
 # --------------------------------------------------------------------------- #
 def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对照冻结图契约
-    store = deps.store
-    bundle = deps.bundle
-    registry = deps.registry
-    rubric = bundle.rubric
+    store = deps.store  # 业务库（18 张表）：节点落库统一走它
+    bundle = deps.bundle  # 冻结配置包：评分权重、修复/补题上限、校验规则等
+    registry = deps.registry  # 技能注册表：节点通过它调用 Skill / LLM
+    rubric = bundle.rubric  # 评分规则（11 维权重、复评分差阈值等）
 
     # ---------------- ingest_parse 文档解析入库节点 ----------------
     async def ingest_parse(state: ScreeningState) -> dict[str, Any]:
+        # 取本次申请编号（没有则给空串）
         app = state.get("application_id", "")
+        # 取运行版本号，默认第 1 版；HR 驳回重跑时会 +1
         ver = int(state.get("run_version", 1))
+        # 档案编号：工单已有就用，没有就按 screen:{app}:v{ver} 现场拼一个
         tid = state.get("thread_id") or _thread_id(app, ver)
+        # 通用返回栏目：档案编号 + 当前阶段 + 下一动作，后面 return 用 **base 展开
         base = {"thread_id": tid, "phase": "parse", "next_action": "ingest_parse"}
+        # HR 驳回时指定的重跑起点（match_draft / extract_profile / None）
         rf = state.get("rerun_from")
+        # 快捷通道：驳回重跑且已有解析文本 → 不重新解析，直接沿用旧结果返回
         if rf in ("match_draft", "extract_profile") and (state.get("parsed_text") or "").strip():
             return {
-                **base,
-                "parsed": state.get("parsed"),
-                "parsed_text": state.get("parsed_text") or "",
-                "llm_redacted_text": state.get("llm_redacted_text") or "",
-                "injection_hits": list(state.get("injection_hits") or []),
-                "error": None,
+                **base,  # 展开通用栏目
+                "parsed": state.get("parsed"),  # 沿用旧解析文档
+                "parsed_text": state.get("parsed_text") or "",  # 沿用旧简历原文
+                "llm_redacted_text": state.get("llm_redacted_text") or "",  # 沿用旧脱敏文本
+                "injection_hits": list(state.get("injection_hits") or []),  # 沿用旧注入标记
+                "error": None,  # 无错误
             }
+        # 组装给收料 Skill 的“送货单”：文档类型 + 文档 id
         payload: dict[str, Any] = {
-            "kind": "resume",
-            "doc_id": state.get("resume_doc_id") or f"resume:{app}",
+            "kind": "resume",  # 文档类型：简历
+            "doc_id": state.get("resume_doc_id") or f"resume:{app}",  # 没传文档 id 就按申请编号拼一个
         }
         if state.get("resume_path"):
+            # 给了文件路径 → Skill 去读 PDF/DOCX/文本文件
             payload["path"] = state["resume_path"]
         else:
+            # 没给路径 → 直接把简历原文文本交给 Skill
             payload["text"] = state.get("resume_text") or ""
+        # 调用 ingest-parse 技能执行解析（纯代码不用 LLM），res 是统一结果信封
         res = await registry.invoke("ingest-parse", payload, _ctx(deps, state, "ingest_parse"))
         if not res.ok:
+            # Skill 调用失败：填错误状态，后续条件边看到 error 会直接送终点
             err = _skill_error_text(res, "ingest_failed")
             return {
                 **base,
-                "status": RunStatus.ERROR.value,
-                "error": err,
-                "parsed": None,
-                "parsed_text": "",
-                "llm_redacted_text": "",
-                "terminal_payload": {"error": err},
+                "status": RunStatus.ERROR.value,  # 运行状态置为 error
+                "error": err,  # 错误信息（带 ingest_failed 前缀）
+                "parsed": None,  # 没有解析产物
+                "parsed_text": "",  # 原文置空
+                "llm_redacted_text": "",  # 脱敏文本置空
+                "terminal_payload": {"error": err},  # 结案载荷：落库用的错误报告
             }
-        d = res.data or {}
+        d = res.data or {}  # 取 Skill 返回的数据（空则给空 dict 防 None）
+        # 注入命中片段统一转成字符串列表
         hits = [str(h) for h in (d.get("injection_hits") or [])]
+        # 解析出的简历原文（后续证据回验的唯一依据）
         parsed_text = str(d.get("parsed_text") or "")
+        # 解析状态不是 parsed，或原文为空白 → 同样算解析失败
         if d.get("status") != ParseStatus.PARSED.value or not parsed_text.strip():
             err = f"简历解析失败: status={d.get('status')}"
             return {
                 **base,
                 "status": RunStatus.ERROR.value,
                 "error": err,
-                "parsed": d.get("parsed_document"),
-                "parsed_text": parsed_text,
+                "parsed": d.get("parsed_document"),  # 保留已解析出的文档结构便于排查
+                "parsed_text": parsed_text,  # 保留现有文本（可能为空）
                 "llm_redacted_text": str(d.get("llm_redacted_text") or ""),
                 "injection_hits": hits,
                 "terminal_payload": {"error": err},
             }
+        # 正常路径：把解析产物写回工单，下一节点 extract_profile 会取用
         return {
             **base,
-            "parsed": d.get("parsed_document"),
-            "parsed_text": parsed_text,
-            "llm_redacted_text": str(d.get("llm_redacted_text") or ""),
-            "injection_hits": hits,
+            "parsed": d.get("parsed_document"),  # 解析文档（含分页、sha256 指纹等）
+            "parsed_text": parsed_text,  # 简历原文
+            "llm_redacted_text": str(d.get("llm_redacted_text") or ""),  # 送 LLM 的脱敏文本
+            "injection_hits": hits,  # 提示注入命中片段（只标记不评分）
             "error": None,
         }
 
     # ---------------- extract_profile 候选人画像抽取节点 ----------------
     async def extract_profile(state: ScreeningState) -> dict[str, Any]:
+        # 组装给 extract-profile 技能的输入：原文 + 脱敏文本 + 文档 id + 注入标记
         payload = {
-            "parsed_text": state.get("parsed_text") or "",
-            "llm_redacted_text": state.get("llm_redacted_text") or "",
-            "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",
-            "injection_hits": list(state.get("injection_hits") or []),
+            "parsed_text": state.get("parsed_text") or "",  # 简历原文（回验用）
+            "llm_redacted_text": state.get("llm_redacted_text") or "",  # 脱敏文本（实际送 LLM）
+            "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",  # 文档 id，缺省按申请编号拼
+            "injection_hits": list(state.get("injection_hits") or []),  # 收料阶段扫出的注入片段
         }
+        # 调 LLM 抽取画像（学历/年限/技能等），Skill 内部会逐条回验 quote，验不过的字段丢弃
         res = await registry.invoke("extract-profile", payload, _ctx(deps, state, "extract_profile"))
         if not res.ok:
+            # 抽取失败：置 error，后续条件边直接送终点
             err = _skill_error_text(res, "extract_failed")
             return {
                 "status": RunStatus.ERROR.value,
                 "error": err,
-                "profile": None,
-                "terminal_payload": {"error": err},
+                "profile": None,  # 没有画像
+                "terminal_payload": {"error": err},  # 结案错误报告
                 "phase": "extract",
                 "next_action": "extract_profile",
             }
-        d = res.data or {}
+        d = res.data or {}  # 取 Skill 返回数据
+        # 合并收料与提取两阶段的注入标记，dict.fromkeys 去重且保持顺序
         hits = list(dict.fromkeys([*(state.get("injection_hits") or []), *(d.get("injection_hits") or [])]))
+        # 正常路径：画像写回工单，下一步进入硬门槛 hard_filter
         return {
-            "profile": d.get("profile"),
-            "unverified_fields": list(d.get("unverified_fields") or []),
-            "injection_hits": hits,
+            "profile": d.get("profile"),  # 结构化画像（只含被回验证实的字段）
+            "unverified_fields": list(d.get("unverified_fields") or []),  # LLM 说了但没证实的字段清单
+            "injection_hits": hits,  # 合并后的注入标记
             "error": None,
             "phase": "extract",
             "next_action": "hard_filter",
@@ -431,27 +451,33 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
 
     # ---------------- hard_filter（确定性） ----------------
     async def hard_filter_node(state: ScreeningState) -> dict[str, Any]:
+        # 把画像和 JD 校验成强类型模型（非法数据会直接抛校验错误，fail-closed）
         profile = CandidateProfile.model_validate(state.get("profile") or {})
         job = JobSpec.model_validate(state.get("job") or {})
+        # 纯代码判断学历硬门槛（按 JD 的 min_degree），产出通过/淘汰/转人工三态
         gate = hard_filter(profile, job)
         if gate.status != HardGateStatus.PASSED:
+            # 未通过（本科以下淘汰 / 缺学历转人工）：不调用 LLM，不加学历加分，直接去对应辅助节点
             return {
-                "hard_gate": gate.model_dump(mode="json"),
-                "bonus": None,
+                "hard_gate": gate.model_dump(mode="json"),  # 硬门槛结论（要求/实际/原因）
+                "bonus": None,  # 无学历加分
                 "phase": "filter",
-                "next_action": gate.status.value,
+                "next_action": gate.status.value,  # rejected → 淘汰节点；unknown → 转人工节点
             }
+        # 通过：按配置计算学历加分（硕士/博士等，代码另算，不进 11 维）
         bonus = education_bonus(profile, rubric)
         return {
-            "hard_gate": gate.model_dump(mode="json"),
-            "bonus": bonus.model_dump(mode="json"),
+            "hard_gate": gate.model_dump(mode="json"),  # 硬门槛结论：通过
+            "bonus": bonus.model_dump(mode="json"),  # 学历加分结果
             "phase": "filter",
-            "next_action": "match_draft",
+            "next_action": "match_draft",  # 下一步进入 LLM 初评
         }
 
-    # ---------------- rejected_hard_gate（辅助） ----------------
+    # ---------------- rejected_hard_gate（辅助：学历硬门槛淘汰结案） ----------------
     async def rejected_hard_gate(state: ScreeningState) -> dict[str, Any]:
+        # 取硬门槛结论（没有则给空 dict 防 None）
         gate = state.get("hard_gate") or {}
+        # 拼结案报告：哪个阶段、结论、原因、要求的学历、实际的学历
         tp = {
             "stage": "hard_gate",
             "hard_gate": gate,
@@ -459,16 +485,19 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "required": gate.get("required", ""),
             "actual": gate.get("actual", ""),
         }
+        # 填终态并返回；固定边随后送 persist_and_notify 统一落库（本节点不写库）
         return {
-            "status": RunStatus.REJECTED_HARD_GATE.value,
-            "terminal_payload": tp,
+            "status": RunStatus.REJECTED_HARD_GATE.value,  # 终态：硬门槛淘汰
+            "terminal_payload": tp,  # 结案报告（落库/通知用）
             "phase": "hard_gate",
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- needs_manual_education（辅助） ----------------
+    # ---------------- needs_manual_education（辅助：缺学历转人工结案） ----------------
     async def needs_manual_education(state: ScreeningState) -> dict[str, Any]:
+        # 取硬门槛结论（缺学历/无法证实的场景）
         gate = state.get("hard_gate") or {}
+        # 拼结案报告（与淘汰节点同构，便于 HR 看到要求与实际）
         tp = {
             "stage": "hard_gate",
             "hard_gate": gate,
@@ -476,56 +505,71 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "required": gate.get("required", ""),
             "actual": gate.get("actual", ""),
         }
+        # 终态为“转人工核实学历”：不自动淘汰、不进 LLM 初评，随后统一落库
         return {
-            "status": RunStatus.NEEDS_MANUAL_EDUCATION.value,
+            "status": RunStatus.NEEDS_MANUAL_EDUCATION.value,  # 终态：转人工
             "terminal_payload": tp,
             "phase": "hard_gate",
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- match_draft 草拟 11 维匹配评分节点 ----------------
+    # ---------------- match_draft 草拟 11 维匹配评分节点（LLM 初评） ----------------
     async def match_draft(state: ScreeningState) -> dict[str, Any]:
+        # 组装初评输入：JD + 简历原文 + 脱敏文本 + 画像
         payload = {
-            "job": state.get("job") or {},
-            "parsed_text": state.get("parsed_text") or "",
-            "llm_redacted_text": state.get("llm_redacted_text") or "",
-            "profile": state.get("profile") or {},
+            "job": state.get("job") or {},  # 职位描述（含 min_degree、must-have 等）
+            "parsed_text": state.get("parsed_text") or "",  # 简历原文（回验用）
+            "llm_redacted_text": state.get("llm_redacted_text") or "",  # 脱敏文本（送 LLM）
+            "profile": state.get("profile") or {},  # 上一节点产出的结构化画像
         }
+        # 调 match-score 技能：LLM 按 11 个维度打分，每维必须附证据 quote
         res = await registry.invoke("match-score", payload, _ctx(deps, state, "match_draft"))
         if not res.ok:
+            # 初评失败：dimensions 置 None，后续条件边看到 error/None 直接送终点
             err = _skill_error_text(res, "match_failed")
             return {
                 "status": RunStatus.ERROR.value,
                 "error": err,
-                "dimensions": None,
+                "dimensions": None,  # 无评分结果
                 "terminal_payload": {"error": err},
                 "phase": "match",
                 "next_action": "match_draft",
             }
+        # 取出 11 维评分列表（每维含 id/score/quote/core/status 等）
         dims = list((res.data or {}).get("dimensions") or [])
+        # 正常路径：写回评分，并初始化“证据修复”计数器与待修清单
         return {
-            "dimensions": dims,
-            "repair_attempts": 0,
-            "repair_misses": [],
-            "match_prompt_version": res.meta.prompt_version,
-            "match_model": res.meta.model,
+            "dimensions": dims,  # 11 维评分（证据还未回验，下一节点查）
+            "repair_attempts": 0,  # 证据修复次数从 0 开始（上限由配置控制）
+            "repair_misses": [],  # 待修证据清单，初始为空
+            "match_prompt_version": res.meta.prompt_version,  # 记录初评用的 prompt 版本（审计）
+            "match_model": res.meta.model,  # 记录初评用的模型（审计）
             "error": None,
             "phase": "match",
-            "next_action": "evidence_verify",
+            "next_action": "evidence_verify",  # 下一步：证据回验
         }
 
-    # ---------------- evidence_verify（确定性回验 + 有界降级） ----------------
+    # ---------------- evidence_verify（确定性回验 + 有界降级，全程不调 LLM） ----------------
     async def evidence_verify(state: ScreeningState) -> dict[str, Any]:
+        # 回验依据：简历原文（唯一 canonical 文本）
         parsed_text = state.get("parsed_text") or ""
+        # 脱敏文本：仅作辅助定位用（原文查不到时可尝试在脱敏版中定位）
         redacted_text = state.get("llm_redacted_text") or ""
+        # 文档 id，缺省按申请编号拼（证据归属用）
         doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
+        # 复制一份维度评分列表，避免直接改到工单原对象
         dims = [dict(d) for d in (state.get("dimensions") or [])]
+        # 过程标记（修复开始/降级等都会记在这里，供报告与审计查看）
         flags = list(state.get("evidence_flags") or [])
+        # 问题清单：证据未通过回验的维度都会记进来
         misses: list[dict[str, Any]] = []
         for d in dims:
+            # 该维度的状态（scored=给了分；其余为证据不足/可选缺失等）
             status = d.get("status")
+            # 该维度附带的证据原文
             quote = str(d.get("quote") or "")
             if status == "scored":
+                # 只有给了分的维度才需要查证据；quote 为空直接视为未通过（span=None）
                 span = (
                     verify_evidence(
                         parsed_text,
@@ -538,15 +582,17 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     else None
                 )
                 if span is not None:
+                    # 回验通过：记录证据位置（起止 offset 等），并保留规范化后的 quote
                     d["span"] = span.model_dump(mode="json")
                     d["quote"] = span.quote
                 else:
+                    # 回验未通过：清空证据位置，记入问题清单（含原因）
                     d["span"] = None
                     misses.append(
                         {
-                            "id": d["id"],
-                            "score": d.get("score"),
-                            "gap": d.get("gap", ""),
+                            "id": d["id"],  # 问题维度 id
+                            "score": d.get("score"),  # 当时的得分（修复/降级参考）
+                            "gap": d.get("gap", ""),  # 短板说明
                             "reason": "quote 无法在 parsed_text 原文中逐字定位"
                             if quote.strip()
                             else "scored 但 quote 为空",
@@ -557,42 +603,47 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 d["span"] = None
                 d["quote"] = ""
         if misses:
+            # 有问题维度：先看修复次数是否用尽
             attempts = int(state.get("repair_attempts", 0))
-            limit = _repair_limit(bundle)
+            limit = _repair_limit(bundle)  # 修复上限（默认 1 次，由配置决定）
             if attempts < limit:
+                # 路线B：第一次发现假证据 → 打回去修，修复计数 +1
                 flags.append(f"evidence_repair_started:{','.join(str(m['id']) for m in misses)}")
                 return {
                     "dimensions": dims,
-                    "repair_misses": misses,
-                    "repair_attempts": attempts + 1,
+                    "repair_misses": misses,  # 问题清单交给修复节点
+                    "repair_attempts": attempts + 1,  # 修复次数 +1
                     "evidence_flags": flags,
                     "phase": "verify",
-                    "next_action": "repair_evidence",
+                    "next_action": "repair_evidence",  # 下一步：修复证据
                 }
-            # 修复上限用尽（或配置为 0）→ 按 core 属性降级：核心维不给分；可选维强制 0 分
+            # 路线C：修复上限用尽（或配置为 0）→ 按 core 属性降级：核心维不给分；可选维强制 0 分
             miss_ids = {str(m["id"]) for m in misses}
             for d in dims:
                 if str(d["id"]) not in miss_ids:
-                    continue
+                    continue  # 只处理问题维度，其它维度原样保留
                 if bool(d.get("core", True)):
+                    # 核心维：标记证据不足，score=None（不是 0 分，含义是“无法评价”）
                     d["status"] = "insufficient_evidence"
                     d["score"] = None
                     d["quote"] = ""
                     d["gap"] = d.get("gap") or "证据回验未通过：原文无法逐字定位，核心维不按 0 分计"
                 else:
+                    # 可选维：标记可选缺失，直接记 0 分
                     d["status"] = "optional_missing"
                     d["score"] = 0.0
                     d["quote"] = ""
                     d["gap"] = ""
                 d["span"] = None
-                flags.append(f"evidence_downgraded:{d['id']}")
+                flags.append(f"evidence_downgraded:{d['id']}")  # 记录降级标记
             return {
                 "dimensions": dims,
-                "repair_misses": [],
+                "repair_misses": [],  # 不再修复，清空待修清单
                 "evidence_flags": flags,
                 "phase": "verify",
-                "next_action": "aggregate_score",
+                "next_action": "aggregate_score",  # 降级后直接去汇总
             }
+        # 路线A：全部证据回验通过 → 直接去汇总
         return {
             "dimensions": dims,
             "repair_misses": [],
@@ -601,20 +652,24 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "aggregate_score",
         }
 
-    # ---------------- repair_evidence（辅助） ----------------
+    # ---------------- repair_evidence（辅助：打回让 LLM 重找证据） ----------------
     async def repair_evidence(state: ScreeningState) -> dict[str, Any]:
+        # 取出回验节点留下的问题清单（哪些维度证据未通过）
         misses = list(state.get("repair_misses") or [])
+        # 组装修复输入：JD + 原文 + 脱敏文本 + 画像 + 问题清单
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
             "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
-            "misses": misses,
+            "misses": misses,  # 只让 LLM 针对这些问题维度重新找证据
         }
+        # 调 repair-evidence 技能：LLM 对问题维度重新生成评分与证据
         res = await registry.invoke("repair-evidence", payload, _ctx(deps, state, "repair_evidence"))
-        dims = [dict(d) for d in (state.get("dimensions") or [])]
+        dims = [dict(d) for d in (state.get("dimensions") or [])]  # 复制原维度列表
         flags = list(state.get("evidence_flags") or [])
         if not res.ok:
+            # 修复调用失败：记 flag，清空待修清单，仍送回回验（按现有证据走降级流程）
             flags.append(_skill_error_text(res, "repair_failed"))
             return {
                 "dimensions": dims,
@@ -623,44 +678,51 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "repair",
                 "next_action": "evidence_verify",
             }
-        by_id = {str(d["id"]): d for d in dims}
-        miss_ids = {str(m.get("id")) for m in misses}
+        by_id = {str(d["id"]): d for d in dims}  # 原维度按 id 摆好，便于替换
+        miss_ids = {str(m.get("id")) for m in misses}  # 允许被替换的维度 id 集合
         for nd in (res.data or {}).get("dimensions") or []:
             nid = str(nd.get("id"))
             if nid in by_id and nid in miss_ids:
+                # 只替换“被打回修复”的维度，其它维度不许动（防止顺手改坏已验过的证据）
                 by_id[nid] = dict(nd)
         return {
+            # 按原维度顺序拼回列表（替换过的用新值，其余用旧值）
             "dimensions": [by_id[k] for k in [d["id"] for d in dims]],
-            "repair_misses": [],
+            "repair_misses": [],  # 清空待修清单
             "evidence_flags": flags,
             "phase": "repair",
-            "next_action": "evidence_verify",
+            "next_action": "evidence_verify",  # 修完必须再次回验（重找的证据也可能是假的）
         }
 
     # ---------------- aggregate_score 聚合维度得分与分级节点 ----------------
     async def aggregate_score(state: ScreeningState) -> dict[str, Any]:
+        # 纯代码按 11 维权重加总（含学历加分、降级处理），产出 match_report 等
         agg = _aggregate_state(deps, state, None, None)
+        # 展开聚合结果，并指定下一阶段：蓝军复评
         return {**agg, "phase": "aggregate", "next_action": "blue_team_reflect"}
 
-    # ---------------- blue_team_reflect（唯一自带自环的节点，≤1 次） ----------------
+    # ---------------- blue_team_reflect（蓝军挑刺复核，唯一自带自环的节点，≤1 次） ----------------
     async def blue_team_reflect(state: ScreeningState) -> dict[str, Any]:
-        dims = [dict(d) for d in (state.get("dimensions") or [])]
-        flags = list(state.get("evidence_flags") or [])
-        initial = _initial_reflection_scores(dims)
+        dims = [dict(d) for d in (state.get("dimensions") or [])]  # 复制当前 11 维评分
+        flags = list(state.get("evidence_flags") or [])  # 过程标记
+        initial = _initial_reflection_scores(dims)  # 初评各维分数（作为“被挑刺”的基准）
+        # 组装蓝军复核输入：JD + 原文 + 脱敏文本 + 画像 + 初评分数
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
             "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
-            "initial": initial,
+            "initial": initial,  # 初评分数，蓝军对照它独立再评一次
         }
+        # 调 blue-team-review 技能：另一个视角独立评分（不读初评理由，避免被带偏）
         res = await registry.invoke("blue-team-review", payload, _ctx(deps, state, "blue_team_reflect"))
-        reeval_done = bool(state.get("reeval_done", False))
+        reeval_done = bool(state.get("reeval_done", False))  # 是否已经全量复评过（自环上限依据）
         if not res.ok:
+            # 蓝军调用失败：记 flag，不触发复评，按现有评分直接去 HR 门
             flags.append(_skill_error_text(res, "blue_team_failed"))
             rec = ReflectionResult(
                 initial=initial,
-                review={},
+                review={},  # 没有蓝军评分
                 triggered=False,
                 resolved=True,
                 note="蓝军复评调用失败，未触发分差重评（已记 flag）",
@@ -668,25 +730,27 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 max_dim_gap=None,
                 re_evaluated=reeval_done,
             )
-            agg = _aggregate_state(deps, state, dims, rec)
+            agg = _aggregate_state(deps, state, dims, rec)  # 按现有评分汇总
             return {
                 **agg,
                 "reflection": rec.model_dump(mode="json"),
                 "reflection_unresolved": False,
                 "blue_review": None,
                 "blue_note": "",
-                "blue_failed": True,
+                "blue_failed": True,  # 标记蓝军失败（报告可见）
                 "evidence_flags": flags,
-                "route_after_reflection": "hr_gate",
+                "route_after_reflection": "hr_gate",  # 条件边：去 HR 门
                 "phase": "reflect",
                 "next_action": "hr_gate",
             }
         d = res.data or {}
+        # 蓝军独立评分（维度id → 分数）
         review = {str(k): (float(v) if v is not None else None) for k, v in (d.get("scores") or {}).items()}
-        note = str(d.get("note") or "")
+        note = str(d.get("note") or "")  # 蓝军评语
+        # 计算初评与蓝军评分分差：超过阈值（>1.5）则 triggered=True，同时给出平均/最大分差
         triggered, mean_gap, max_gap = reflection_trigger(initial, review, rubric)
         if triggered and not reeval_done:
-            # 触发一次全量复评：内部重跑 match-score + 确定性回验降级（不新增节点），然后自环一次
+            # 分差超阈值且还没复评过：触发一次全量复评（内部重跑 match-score + 确定性回验，不新增节点）
             res2 = await registry.invoke(
                 "match-score",
                 {
@@ -698,6 +762,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 _ctx(deps, state, "blue_team_reflect"),
             )
             if res2.ok:
+                # 复评成功：取新评分，并再做一次确定性回验降级（与初评同一套规矩）
                 new_dims = [dict(x) for x in (res2.data or {}).get("dimensions") or []]
                 doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
                 new_dims = _verify_and_downgrade(
@@ -718,8 +783,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     re_evaluated=False,
                 )
                 return {
-                    "dimensions": new_dims,
-                    "reeval_done": True,
+                    "dimensions": new_dims,  # 用复评后的维度评分替换旧评分
+                    "reeval_done": True,  # 标记已复评（下次自环进来不再重跑）
                     "reflection": rec.model_dump(mode="json"),
                     "reflection_unresolved": False,
                     "blue_review": review,
@@ -728,10 +793,11 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "evidence_flags": flags,
                     "match_prompt_version": res2.meta.prompt_version or state.get("match_prompt_version", ""),
                     "match_model": res2.meta.model or state.get("match_model", ""),
-                    "route_after_reflection": "self",
+                    "route_after_reflection": "self",  # 条件边：自环回本节点一次
                     "phase": "reflect",
                     "next_action": "blue_team_reflect",
                 }
+            # 复评调用失败：保留当前评分，标记未解决，直接去 HR 门
             flags.append(_skill_error_text(res2, "reeval_failed"))
             rec = ReflectionResult(
                 initial=initial,
@@ -756,8 +822,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "reflect",
                 "next_action": "hr_gate",
             }
-        resolved = not triggered
+        # 走到这：要么分差未超阈值，要么已经复评过（自环回来后）
+        resolved = not triggered  # 未触发即视为已解决
         if triggered and reeval_done:
+            # 复评后分差仍超阈值：不再复评（上限1次），保留复评分并标记未解决
             note = (note + "；" if note else "") + "复评后分差仍超阈值，保留复评分并标记 reflection_unresolved"
         rec = ReflectionResult(
             initial=initial,
@@ -769,43 +837,46 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             max_dim_gap=max_gap,
             re_evaluated=reeval_done,
         )
-        agg = _aggregate_state(deps, state, dims, rec)
+        agg = _aggregate_state(deps, state, dims, rec)  # 按最终评分汇总
         return {
             **agg,
             "reflection": rec.model_dump(mode="json"),
-            "reflection_unresolved": bool(triggered and reeval_done),
+            "reflection_unresolved": bool(triggered and reeval_done),  # 复评后仍超阈值才为 True
             "blue_review": review,
             "blue_note": note,
             "blue_failed": False,
             "evidence_flags": flags,
-            "route_after_reflection": "hr_gate",
+            "route_after_reflection": "hr_gate",  # 去 HR 门（自环只走一次）
             "phase": "reflect",
             "next_action": "hr_gate",
         }
 
-    # ---------------- hr_gate（唯一 interrupt 处分发点，interrupt 前零业务库写入） ----------------
+    # ---------------- hr_gate（HR 决策门：唯一 interrupt 处分发点，interrupt 前零业务库写入） ----------------
     async def hr_gate(state: ScreeningState) -> dict[str, Any]:
+        # 申请编号 / 运行版本 / 重跑次数 / 档案编号
         app = state.get("application_id", "")
         ver = int(state.get("run_version", 1))
         rerun = int(state.get("rerun_count", 0))
         tid = state.get("thread_id") or _thread_id(app, ver)
+        # 汇总阶段产出的匹配报告（总分、维度、建议等）
         report = state.get("match_report") or {}
+        # HR 挂起时展示给 HR 的完整视图（评分摘要 + 可选决策 + 必填说明）
         gate_base = {
-            "gate": "hr_gate",
+            "gate": "hr_gate",  # 门名称
             "application_id": app,
             "run_version": ver,
-            "parent_run_id": state.get("parent_run_id", ""),
+            "parent_run_id": state.get("parent_run_id", ""),  # 父版本（驳回重跑链）
             "thread_id": tid,
             "rerun_count": rerun,
             "resume_doc_id": state.get("resume_doc_id", ""),
             "job_id": (state.get("job") or {}).get("job_id", ""),
-            "total": report.get("total"),
-            "base_100": report.get("base_100"),
-            "score_status": report.get("score_status"),
-            "decision_suggestion": report.get("decision_suggestion"),
-            "hard_gate": (report.get("hard_gate") or {}).get("status"),
-            "education_bonus": report.get("education_bonus"),
-            "dimensions": [
+            "total": report.get("total"),  # 总分（核心维证据不足时为 None）
+            "base_100": report.get("base_100"),  # 百分制基础分
+            "score_status": report.get("score_status"),  # 评分状态（正常/证据不足等）
+            "decision_suggestion": report.get("decision_suggestion"),  # 系统建议（仅供 HR 参考）
+            "hard_gate": (report.get("hard_gate") or {}).get("status"),  # 硬门槛结论
+            "education_bonus": report.get("education_bonus"),  # 学历加分
+            "dimensions": [  # 11 维评分明细（HR 可逐维查看证据）
                 {
                     "id": d.get("id"),
                     "name": d.get("name"),
@@ -813,36 +884,40 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "score": d.get("score"),
                     "status": d.get("status"),
                     "gap": d.get("gap", ""),
-                    "quote": d.get("quote", ""),
+                    "quote": d.get("quote", ""),  # 证据原文
                     "evidence_id": (d.get("span") or {}).get("evidence_id", ""),
                     "core": bool(d.get("core", True)),
                 }
                 for d in (report.get("dimensions") or [])
             ],
-            "flags": list(report.get("flags") or []),
-            "options": [d.value for d in HRDecision],
-            "rerun_from_options": [r.value for r in RerunFrom],
-            "reason_required": True,
+            "flags": list(report.get("flags") or []),  # 修复/降级/注入等标记
+            "options": [d.value for d in HRDecision],  # 四个可选决策：通过/待定/驳回/淘汰
+            "rerun_from_options": [r.value for r in RerunFrom],  # 驳回时可选的重跑起点
+            "reason_required": True,  # 决策理由必填
             "phase": "hr_gate",
             "next_action": "await_hr_decision",
         }
-        err: dict[str, Any] | None = None
-        held_rounds = 0
-        decision: HRDecision | None = None
-        reason = ""
-        rerun_from: RerunFrom | None = None
-        decision_id = ""
-        record: HRDecisionRecord | None = None
-        inserted = False
+        err: dict[str, Any] | None = None  # 上一次非法 resume 的错误（随视图回显给 HR）
+        held_rounds = 0  # 待定挂起轮数
+        decision: HRDecision | None = None  # HR 决策
+        reason = ""  # 决策理由
+        rerun_from: RerunFrom | None = None  # 驳回时的重跑起点
+        decision_id = ""  # 决策幂等键
+        record: HRDecisionRecord | None = None  # 决策记录（落库用）
+        inserted = False  # 决策是否新插入（幂等判断）
         job_id = str((state.get("job") or {}).get("job_id") or "")
         resume_doc_id = str(state.get("resume_doc_id") or "")
         parent_run_id = str(state.get("parent_run_id") or "")
         while True:
+            # 组装的挂起视图：ok=False 时表示上一次 resume 非法，附带错误与已挂起轮数
             view = {**gate_base, "ok": err is None, "error": err, "pending_rounds": held_rounds}
+            # 挂起：进程在此暂停等待 HR 决策；恢复时 raw 就是 HR 提交的决策载荷
             raw = interrupt(view)
             try:
+                # 解析并校验决策：非法选项/缺 reason/非法 rerun_from 都会抛 ValueError
                 decision, reason, rerun_from, explicit_id = _parse_hr_decision(raw)
             except ValueError as exc:
+                # 非法 resume：只回显错误并重新挂起，不写任何业务库（fail-closed）
                 err = {
                     "code": "INVALID_RESUME",
                     "message": str(exc),
@@ -850,7 +925,9 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "ok": False,
                 }
                 continue
+            # 决策幂等键：HR 显式给了就用，否则按申请/版本/决策内容生成
             decision_id = explicit_id or _default_decision_id(app, ver, rerun, decision, reason, rerun_from)
+            # 组装决策记录（落库对象）
             record = HRDecisionRecord(
                 decision_id=decision_id,
                 application_id=app,
@@ -862,7 +939,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 rerun_from=rerun_from,
             )
             if decision == HRDecision.HOLD:
-                inserted = await store.insert_hr_decision(record)
+                # 待定：持久化“挂起中”状态（决策 + 报告 + 运行记录 + outbox 通知），然后再次挂起
+                inserted = await store.insert_hr_decision(record)  # 幂等插入决策
                 await store.save_match_report(
                     app, ver, rerun, report,
                     total=report.get("total"),
@@ -870,7 +948,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 )
                 await store.upsert_run(
                     app, ver,
-                    status=RunStatus.AWAITING_HR.value,
+                    status=RunStatus.AWAITING_HR.value,  # 运行状态：等待 HR
                     rerun_count=rerun,
                     total=report.get("total"),
                     decision_suggestion=str(report.get("decision_suggestion") or ""),
@@ -880,10 +958,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     active_run_version=ver,
                 )
                 await store.insert_outbox(
-                    event_id=f"ev:{app}:v{ver}:r{rerun}:hold:{decision_id}",
+                    event_id=f"ev:{app}:v{ver}:r{rerun}:hold:{decision_id}",  # 事件幂等键
                     application_id=app,
                     run_version=ver,
-                    event_type="awaiting_hr",
+                    event_type="awaiting_hr",  # 通知类型：挂起待 HR
                     payload={
                         "decision_id": decision_id,
                         "reason": reason,
@@ -891,25 +969,26 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                         "total": report.get("total"),
                     },
                 )
-                held_rounds += 1
-                err = None
-                continue
-            break
+                held_rounds += 1  # 挂起轮数 +1
+                err = None  # 清掉旧错误
+                continue  # 再次 interrupt 挂起，等 HR 后续决策
+            break  # 非待定（通过/驳回/淘汰）→ 跳出循环进入分发
 
         assert decision is not None
         assert record is not None
         if decision == HRDecision.REJECT:
-            assert rerun_from is not None
-            new_version = ver + 1
-            parent_tid = tid
+            # 驳回：旧版本封存只读，按 rerun_from 开启新版本重跑（版本链审计）
+            assert rerun_from is not None  # 驳回必须指定重跑起点（解析时已校验）
+            new_version = ver + 1  # 新版本号
+            parent_tid = tid  # 父版本档案编号
             outbox_event_id = f"ev:{app}:v{ver}:r{rerun}:rerun:{decision_id}"
             outbox_payload = {
                 "decision_id": decision_id,
                 "reason": reason,
-                "rerun_from": rerun_from.value,
+                "rerun_from": rerun_from.value,  # 重跑起点（match_draft/extract_profile）
                 "new_run_version": new_version,
                 "parent_run_id": parent_tid,
-                "new_thread_id": _thread_id(app, new_version),
+                "new_thread_id": _thread_id(app, new_version),  # 新版本档案编号
             }
             try:
                 tp_pre = {
@@ -920,6 +999,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "parent_run_id": parent_tid,
                     "new_thread_id": outbox_payload["new_thread_id"],
                 }
+                # 单事务完成：旧版本置只读 + 写决策 + 创建新版本运行记录 + outbox
                 tr = await store.transition_reject(
                     record=record,
                     new_version=new_version,
@@ -934,12 +1014,13 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     resume_doc_id=str(state.get("resume_doc_id") or ""),
                 )
             except RunVersionConflictError as exc:
+                # 并发驳回导致版本号撞车：拒绝本次操作，保留现场供排查（不会覆盖别人的版本）
                 tp = {"error": str(exc), "code": "RUN_VERSION_CONFLICT", "decision_id": decision_id}
                 return {
                     "hr_decision": record.model_dump(mode="json"),
                     "hr_decision_inserted": False,
                     "status": RunStatus.REJECTED_BY_HR.value,
-                    "route_after_hr": "reject",
+                    "route_after_hr": "reject",  # 条件边：reject → END
                     "reject_new_version": new_version,
                     "reject_new_thread_id": _thread_id(app, new_version),
                     "reject_rerun_from": rerun_from.value,
@@ -949,6 +1030,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "phase": "hr_gate",
                     "next_action": "end",
                 }
+            # 驳回成功：返回版本链信息，旧版本只读封存，流程结束（新版本由服务层另行启动）
             tp = {
                 "decision_id": decision_id,
                 "decision": decision.value,
@@ -959,27 +1041,28 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             }
             return {
                 "hr_decision": record.model_dump(mode="json"),
-                "hr_decision_inserted": bool(tr.get("inserted_decision")),
+                "hr_decision_inserted": bool(tr.get("inserted_decision")),  # 幂等：重复提交不重复插入
                 "report_saved": tr.get("outcome") == "created",
                 "status": RunStatus.REJECTED_BY_HR.value,
-                "route_after_hr": "reject",
+                "route_after_hr": "reject",  # 条件边：reject → END
                 "reject_new_version": new_version,
                 "reject_new_thread_id": tr["new_thread_id"],
                 "reject_rerun_from": rerun_from.value,
-                "reject_existing": tr.get("outcome") == "existing",
+                "reject_existing": tr.get("outcome") == "existing",  # 重复提交时新版本已存在
                 "reject_outcome": tr.get("outcome"),
                 "terminal_payload": tp,
                 "phase": "hr_gate",
                 "next_action": "end",
             }
 
-        # 通过 / 淘汰：幂等写决策与报告
+        # 通过 / 淘汰：幂等写决策与报告（同一个 decision_id 重复提交不会产生新记录）
         inserted = await store.insert_hr_decision(record)
         await store.save_match_report(
             app, ver, rerun, report,
             total=report.get("total"),
             score_status=str(report.get("score_status") or ""),
         )
+        # 通用返回栏目：决策记录 + 是否新插入 + 报告已保存
         base: dict[str, Any] = {
             "hr_decision": record.model_dump(mode="json"),
             "hr_decision_inserted": inserted,
@@ -987,6 +1070,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         }
 
         if decision == HRDecision.PASS:
+            # 通过：运行状态置为待面试（pending），随后进入出题节点
             await store.upsert_run(
                 app, ver,
                 status=RunStatus.PENDING.value,
@@ -1001,55 +1085,60 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             return {
                 **base,
                 "status": RunStatus.PENDING.value,
-                "route_after_hr": "question_gen",
+                "route_after_hr": "question_gen",  # 条件边：去出题
                 "phase": "hr_gate",
                 "next_action": "question_gen",
             }
 
-        # ELIMINATE：淘汰终态 → persist_and_notify
+        # ELIMINATE：淘汰终态 → persist_and_notify 统一落库通知
         tp = {"decision_id": decision_id, "decision": decision.value, "reason": reason}
         return {
             **base,
-            "status": RunStatus.REJECTED_BY_HR.value,
+            "status": RunStatus.REJECTED_BY_HR.value,  # 终态：HR 淘汰
             "route_after_hr": "persist_and_notify",
             "terminal_payload": tp,
             "phase": "hr_gate",
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- question_gen 生成题单节点 ----------------
+    # ---------------- question_gen 生成题单节点（首轮出题 / 补轮补题共用） ----------------
     async def question_gen(state: ScreeningState) -> dict[str, Any]:
-        app = state.get("application_id", "")
-        ver = int(state.get("run_version", 1))
-        round_no = int(state.get("question_round", 0))
-        set_id = f"qs:{app}:v{ver}"
+        app = state.get("application_id", "")  # 申请编号
+        ver = int(state.get("run_version", 1))  # 运行版本
+        round_no = int(state.get("question_round", 0))  # 出题轮次：0=首轮，≥1=补题轮
+        set_id = f"qs:{app}:v{ver}"  # 题单 id（同一运行版本共用一套题单）
         try:
+            # 从种子题库检索参考题（围绕短板 gap），M0 不接 Milvus 也能用本地题库
             ref_hits = reference_hits_for_question(
                 job=state.get("job") or {},
-                required_gaps=list(state.get("required_gaps") or []),
-                gap_texts=dict(state.get("gap_texts") or {}),
-                limit=5,
+                required_gaps=list(state.get("required_gaps") or []),  # 必查短板清单
+                gap_texts=dict(state.get("gap_texts") or {}),  # 短板描述
+                limit=5,  # 最多 5 条参考
             )
         except Exception as exc:  # noqa: BLE001 - 参考命中失败不得阻塞出题
+            # 题库检索失败只降级为“无参考出题”，不让整个流程崩掉
             logger.warning("question_gen 参考题库命中失败，按无参考出题: %s", redact_text(f"{type(exc).__name__}: {exc}"))
             ref_hits = []
+        # 组装出题输入：JD、原文、短板、证据、轮次、配置快照、上轮错误、参考题
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
             "llm_redacted_text": state.get("llm_redacted_text") or "",
-            "required_gaps": list(state.get("required_gaps") or []),
-            "gap_texts": dict(state.get("gap_texts") or {}),
-            "evidence_ids": list(state.get("evidence_ids") or []),
-            "question_round": round_no,
-            "set_id": set_id,
-            "set_version": round_no + 1,
-            "config_snapshot": state.get("config_snapshot") or config_snapshot_dict(bundle),
-            "previous_errors": list(state.get("previous_errors") or []),
-            "reference_hits": ref_hits,
+            "required_gaps": list(state.get("required_gaps") or []),  # 必须覆盖的短板
+            "gap_texts": dict(state.get("gap_texts") or {}),  # 短板描述
+            "evidence_ids": list(state.get("evidence_ids") or []),  # 可引用的证据 id 白名单
+            "question_round": round_no,  # 当前轮次
+            "set_id": set_id,  # 题单 id
+            "set_version": round_no + 1,  # 题单版本随轮次递增
+            "config_snapshot": state.get("config_snapshot") or config_snapshot_dict(bundle),  # 冻结配置快照（可复现）
+            "previous_errors": list(state.get("previous_errors") or []),  # 上轮校验错误（补题时要针对性修正）
+            "reference_hits": ref_hits,  # 参考题
         }
+        # 首轮用 question-gen 出整套题；补轮用 supplement-questions 针对错误补题
         skill_name = "question-gen" if round_no == 0 else "supplement-questions"
         res = await registry.invoke(skill_name, payload, _ctx(deps, state, "question_gen"))
         if not res.ok:
+            # 出题失败：题单置空并记录错误，仍送去校验节点（由它决定补题或终止）
             err = _skill_error_text(res, "question_gen_failed")
             return {
                 "question_set": None,
@@ -1058,8 +1147,9 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "question_gen",
                 "next_action": "question_validate",
             }
+        # 正常路径：题单写回工单，下一步进入题单校验
         return {
-            "question_set": (res.data or {}).get("question_set"),
+            "question_set": (res.data or {}).get("question_set"),  # 生成的题单（≥10 题为目标）
             "validation_errors": [],
             "previous_errors": [],
             "error": None,
@@ -1067,18 +1157,20 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "question_validate",
         }
 
-    # ---------------- question_validate 校验题单节点 ----------------
+    # ---------------- question_validate 校验题单节点（题数/短板覆盖/证据白名单） ----------------
     async def question_validate(state: ScreeningState) -> dict[str, Any]:
-        app = state.get("application_id", "")
-        ver = int(state.get("run_version", 1))
-        round_no = int(state.get("question_round", 0))
-        max_round = int(bundle.questions.get("supplement_rounds_max", 2))
-        qs_raw = state.get("question_set")
-        job = JobSpec.model_validate(state.get("job") or {})
+        app = state.get("application_id", "")  # 申请编号
+        ver = int(state.get("run_version", 1))  # 运行版本
+        round_no = int(state.get("question_round", 0))  # 当前轮次
+        max_round = int(bundle.questions.get("supplement_rounds_max", 2))  # 补题上限（默认 2 轮）
+        qs_raw = state.get("question_set")  # 上一节点生成的题单（可能为 None）
+        job = JobSpec.model_validate(state.get("job") or {})  # JD 强类型校验
         if not qs_raw:
+            # 题单生成失败（None）：有剩余补题轮次就补，否则按“不合格”终止
             errors = list(state.get("validation_errors") or ["题单生成失败"])
-            errors = [redact_text(x) for x in errors]
+            errors = [redact_text(x) for x in errors]  # 错误信息脱敏（防回显简历/密钥）
             if round_no < max_round:
+                # 还有补题机会：去补题节点
                 return {
                     "validation_errors": errors,
                     "question_set": None,
@@ -1086,6 +1178,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "phase": "question_validate",
                     "next_action": "question_supplement",
                 }
+            # 补题轮次用尽仍无题单：标记不合格，走终态落库
             tp = {
                 "question_set_id": f"qs:{app}:v{ver}",
                 "question_set_hash": "",
@@ -1096,21 +1189,23 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             return {
                 "validation_errors": errors,
                 "previous_errors": errors,
-                "status": RunStatus.UNQUALIFIED.value,
+                "status": RunStatus.UNQUALIFIED.value,  # 终态：题单不合格
                 "terminal_payload": tp,
                 "route_after_validate": "persist",
                 "phase": "question_validate",
                 "next_action": "persist_and_notify",
             }
+        # 题单存在：先做强类型校验，再做业务规则校验（题数、must-have 覆盖、证据 id 白名单等）
         qs = QuestionSet.model_validate(qs_raw)
         result = validate_question_set(
             qs,
             job,
-            _validator_cfg(bundle),
-            required_gaps=state.get("required_gaps") or [],
-            known_evidence_ids=set(state.get("evidence_ids") or []),
+            _validator_cfg(bundle),  # 校验规则配置（最少题数、覆盖要求等）
+            required_gaps=state.get("required_gaps") or [],  # 必须覆盖的短板
+            known_evidence_ids=set(state.get("evidence_ids") or []),  # 允许引用的证据 id 白名单
         )
         if result.passed:
+            # 校验通过：去锁版节点（锁版后题单只读，进入终态）
             return {
                 "validation_errors": [],
                 "previous_errors": [],
@@ -1119,8 +1214,9 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "question_validate",
                 "next_action": "lock_question_set",
             }
-        errors = list(result.errors)
+        errors = list(result.errors)  # 校验未通过的具体原因
         if round_no < max_round:
+            # 还有补题机会：题单置空并带错误去补题（补题技能会针对这些错误修正）
             return {
                 "validation_errors": errors,
                 "question_set": None,
@@ -1128,13 +1224,14 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "question_validate",
                 "next_action": "question_supplement",
             }
+        # 补题轮次用尽仍不达标：题单标记不合格、算 hash、落库留存，走终态
         qs.status = QuestionSetStatus.UNQUALIFIED
         qs.hash = compute_question_set_hash(qs)
         dump = qs.model_dump(mode="json", by_alias=True)
         try:
-            await store.save_question_set(app, ver, dump)
+            await store.save_question_set(app, ver, dump)  # 不合格题单也留存（审计）
         except QuestionSetImmutableError as exc:
-            errors.append(f"持久化题单失败: {exc}")
+            errors.append(f"持久化题单失败: {exc}")  # 已锁版题单不可覆盖，记录错误
         tp = {
             "question_set_id": qs.id,
             "question_set_hash": qs.hash,
@@ -1153,32 +1250,33 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- question_supplement（辅助） ----------------
+    # ---------------- question_supplement（辅助：补题轮次 +1，带上轮错误回炉） ----------------
     async def question_supplement(state: ScreeningState) -> dict[str, Any]:
-        round_no = int(state.get("question_round", 0))
-        errors = list(state.get("validation_errors") or [])
+        round_no = int(state.get("question_round", 0))  # 当前轮次
+        errors = list(state.get("validation_errors") or [])  # 上轮校验失败原因
         return {
-            "question_round": round_no + 1,
-            "previous_errors": errors,
-            "validation_errors": [],
-            "question_set": None,
+            "question_round": round_no + 1,  # 轮次 +1（补题上限由配置控制）
+            "previous_errors": errors,  # 把错误传给下一轮出题，便于针对性修正
+            "validation_errors": [],  # 清空当前错误清单
+            "question_set": None,  # 清空旧题单，等重新生成
             "phase": "question_supplement",
-            "next_action": "question_gen",
+            "next_action": "question_gen",  # 回到出题节点（这次走 supplement-questions 技能）
         }
 
-    # ---------------- lock_question_set 题单锁版节点 ----------------
+    # ---------------- lock_question_set 题单锁版节点（校验通过后锁版，之后只读） ----------------
     async def lock_question_set(state: ScreeningState) -> dict[str, Any]:
-        app = state.get("application_id", "")
-        ver = int(state.get("run_version", 1))
-        round_no = int(state.get("question_round", 0))
-        report = state.get("match_report") or {}
-        qs = QuestionSet.model_validate(state.get("question_set") or {})
-        qs.status = QuestionSetStatus.LOCKED
-        qs.hash = compute_question_set_hash(qs)
-        dump = qs.model_dump(mode="json", by_alias=True)
+        app = state.get("application_id", "")  # 申请编号
+        ver = int(state.get("run_version", 1))  # 运行版本
+        round_no = int(state.get("question_round", 0))  # 最终出题轮次
+        report = state.get("match_report") or {}  # 匹配报告（结案摘要要用）
+        qs = QuestionSet.model_validate(state.get("question_set") or {})  # 题单强类型校验
+        qs.status = QuestionSetStatus.LOCKED  # 状态置为已锁版（之后不可再改）
+        qs.hash = compute_question_set_hash(qs)  # 计算题单内容 hash（审计/复现用）
+        dump = qs.model_dump(mode="json", by_alias=True)  # 序列化为可落库 dict
         try:
-            await store.save_question_set(app, ver, dump)
+            await store.save_question_set(app, ver, dump)  # 题单落库（锁版后重复保存会冲突）
         except QuestionSetImmutableError as exc:
+            # 已锁版题单被再次修改/覆盖 → 明确报错，不静默覆盖
             err = f"题单锁版冲突: {exc}"
             return {
                 "status": RunStatus.ERROR.value,
@@ -1187,6 +1285,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "phase": "question_gen",
                 "next_action": "persist_and_notify",
             }
+        # 组装结案摘要：题单 id/hash/版本 + 评分摘要 + 完成状态
         payload = {
             "question_set_id": qs.id,
             "question_set_hash": qs.hash,
@@ -1197,26 +1296,30 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "decision_suggestion": report.get("decision_suggestion"),
             "status": RunStatus.COMPLETED.value,
         }
+        # 整条筛选流程完成，去统一终态出口落库通知
         return {
-            "status": RunStatus.COMPLETED.value,
+            "status": RunStatus.COMPLETED.value,  # 终态：完成
             "question_set": dump,
             "terminal_payload": payload,
             "phase": "question_gen",
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- persist_and_notify（唯一统一终态出口） ----------------
+    # ---------------- persist_and_notify（唯一统一终态出口：所有结束路径都经这里落库） ----------------
     async def persist_and_notify(state: ScreeningState) -> dict[str, Any]:
-        app = state.get("application_id", "")
-        ver = int(state.get("run_version", 1))
-        rerun = int(state.get("rerun_count", 0))
+        app = state.get("application_id", "")  # 申请编号
+        ver = int(state.get("run_version", 1))  # 运行版本
+        rerun = int(state.get("rerun_count", 0))  # 重跑次数
+        # 终态状态（completed/rejected_hard_gate/needs_manual_education/unqualified/error 等）
         status = str(state.get("status") or RunStatus.ERROR.value)
-        tp = dict(state.get("terminal_payload") or {})
-        report = state.get("match_report") or {}
-        qs = state.get("question_set") or {}
+        tp = dict(state.get("terminal_payload") or {})  # 上游节点准备好的结案载荷
+        report = state.get("match_report") or {}  # 匹配报告（可能没有，如硬门槛淘汰）
+        qs = state.get("question_set") or {}  # 题单（可能没有）
         qs_id = ""
         if status in (RunStatus.COMPLETED.value, RunStatus.UNQUALIFIED.value):
+            # 完成/不合格终态需要关联题单 id（其它终态没有题单）
             qs_id = str(qs.get("id") or tp.get("question_set_id") or "")
+        # 幂等 upsert 运行记录：终态 + 关联信息 + 结案载荷
         await store.upsert_run(
             app, ver,
             status=status,
@@ -1231,14 +1334,16 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             decision_suggestion=str(report.get("decision_suggestion") or "") if report else None,
             final_payload=tp,
         )
-        payload = {**tp, "status": status}
+        payload = {**tp, "status": status}  # 通知载荷：结案信息 + 终态
+        # 写 outbox（事件 id 含终态，天然幂等：同一运行同一终态只会有一条最终通知）
         await store.insert_outbox(
             event_id=f"ev:{app}:v{ver}:r{rerun}:final:{status}",
             application_id=app,
             run_version=ver,
-            event_type=f"final_{status}",
+            event_type=f"final_{status}",  # 通知类型：最终结案
             payload=payload,
         )
+        # 流程结束（固定边 → END），phase 标记为 done
         return {
             "status": status,
             "terminal_payload": payload,
@@ -1246,23 +1351,25 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "persist_and_notify",
         }
 
+    # 节点注册表：图里的工位名 → 上面定义的节点函数
+    # build_screening_graph 按 SCENE1_NODE_NAMES 名单，把这里的函数逐个 add_node 钉到图上
     return {
-        "ingest_parse": ingest_parse,
-        "extract_profile": extract_profile,
-        "hard_filter": hard_filter_node,
-        "rejected_hard_gate": rejected_hard_gate,
-        "needs_manual_education": needs_manual_education,
-        "match_draft": match_draft,
-        "evidence_verify": evidence_verify,
-        "repair_evidence": repair_evidence,
-        "aggregate_score": aggregate_score,
-        "blue_team_reflect": blue_team_reflect,
-        "hr_gate": hr_gate,
-        "question_gen": question_gen,
-        "question_validate": question_validate,
-        "question_supplement": question_supplement,
-        "lock_question_set": lock_question_set,
-        "persist_and_notify": persist_and_notify,
+        "ingest_parse": ingest_parse,  # ① 收料：解析简历入库
+        "extract_profile": extract_profile,  # ② 提取：LLM 出画像 + 代码回验
+        "hard_filter": hard_filter_node,  # ③ 硬门槛：纯代码学历三路判断
+        "rejected_hard_gate": rejected_hard_gate,  # 辅助：学历淘汰结案
+        "needs_manual_education": needs_manual_education,  # 辅助：缺学历转人工结案
+        "match_draft": match_draft,  # ④ 初评：LLM 按 11 维打分附证据
+        "evidence_verify": evidence_verify,  # ⑤ 回验：纯代码查证据，必要时修复/降级
+        "repair_evidence": repair_evidence,  # 辅助：打回让 LLM 重找证据（≤1 次）
+        "aggregate_score": aggregate_score,  # ⑥ 汇总：权重加总得出报告
+        "blue_team_reflect": blue_team_reflect,  # ⑦ 蓝军：分差复核，自环 ≤1 次
+        "hr_gate": hr_gate,  # ⑧ HR 门：interrupt 挂起，四选项分发
+        "question_gen": question_gen,  # ⑨ 出题：首轮出题 / 补轮补题
+        "question_validate": question_validate,  # ⑩ 校验：题数/短板覆盖/证据白名单
+        "question_supplement": question_supplement,  # 辅助：补题轮次 +1（≤2 轮）
+        "lock_question_set": lock_question_set,  # ⑪ 锁版：题单定版只读
+        "persist_and_notify": persist_and_notify,  # ⑫ 终态：统一落库 + outbox 通知
     }
 
 
