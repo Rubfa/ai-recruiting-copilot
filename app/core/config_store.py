@@ -52,8 +52,12 @@ BUNDLE_SPECS: dict[str, tuple[str, ...]] = {
 }
 
 def persona_bundle_spec(persona_id: str) -> tuple[str, ...]:
-    """场景二 persona bundle 的组成项：core:interview_core + persona:<persona_id>。"""
-    return ("core:interview_core", f"persona:{persona_id}")
+    """场景二 persona bundle 的组成项：core:interview + persona:<persona_id> + settings:global。
+
+    切片 B 建好 5 个面试 Prompt 后，再将其版本+sha256 纳入该 bundle 与 bundle_hash；
+    Prompt 不写入 config_items（保持 M0 冻结的 4 项 SEED_ITEMS 与 scene1 bundle 不变）。
+    """
+    return ("core:interview", f"persona:{persona_id}", "settings:global")
 
 
 def invalidated_bundle_keys(*, include_interview_assets: bool = False) -> tuple[str, ...]:
@@ -229,7 +233,7 @@ def _bundle_to_items(bundle: ConfigBundle) -> list[PreparedItem]:
 
 
 def _interview_assets_to_items(root: str | Path | None) -> list[PreparedItem]:
-    """准备场景二人设资产配置项：core:interview_core + 白名单 persona:<id>。
+    """准备场景二人设资产配置项：core:interview + 白名单 persona:<id>。
 
     任何角色包缺失/未知/被篡改都会在写库前抛 PersonaError（fail-closed）。
     """
@@ -255,7 +259,7 @@ def _interview_assets_to_items(root: str | Path | None) -> list[PreparedItem]:
             )
         )
 
-    _add("core", "interview_core", core_item_value(core), core.version)
+    _add("core", "interview", core_item_value(core), core.version)
     for pid in sorted(packages):
         pkg = packages[pid]
         _add("persona", pid, persona_item_value(pkg), pkg.version)

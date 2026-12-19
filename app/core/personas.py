@@ -264,7 +264,7 @@ def persona_snapshot(persona_id: str, root: str | Path | None = None) -> dict[st
 
 
 def core_item_value(core: CorePrompt) -> dict[str, Any]:
-    """config_items(kind=core, logical_key=interview_core) 的 JSON 值。"""
+    """config_items(kind=core, logical_key=interview) 的 JSON 值。"""
     return {
         "version": core.version,
         "content": core.content,
@@ -289,13 +289,13 @@ def persona_item_value(pkg: PersonaPackage) -> dict[str, Any]:
 
 
 def load_persona_from_bundle(bundle: Any) -> PersonaPackage:
-    """从冻结的 persona bundle（core:interview_core + persona:<id>）还原并复算哈希。"""
+    """从冻结的 persona bundle（core:interview + persona:<id> + settings:global）还原并复算哈希。"""
     if not isinstance(getattr(bundle, "name", None), str) or not bundle.name.startswith("persona:"):
         raise PersonaError("PERSONA_BUNDLE_INVALID", "bundle 名必须为 persona:<id>")
     pid = bundle.name.split(":", 1)[1]
     if pid not in PERSONA_IDS:
         raise PersonaError("PERSONA_UNKNOWN", f"bundle 含未知人设: {pid!r}")
-    core_obj = bundle.get("core:interview_core")
+    core_obj = bundle.get("core:interview")
     p_obj = bundle.get(f"persona:{pid}")
     if core_obj is None or p_obj is None:
         raise PersonaError("PERSONA_BUNDLE_INVALID", "persona bundle 缺少 core 或 persona 配置项")
@@ -305,9 +305,9 @@ def load_persona_from_bundle(bundle: Any) -> PersonaPackage:
         raise PersonaError("PERSONA_BUNDLE_INVALID", "persona bundle 配置项值必须为对象")
     core_content = core_val.get("content")
     if not isinstance(core_content, str) or not core_content.strip():
-        raise PersonaError("PERSONA_TAMPERED", "persona bundle 缺少 interview_core 内容")
+        raise PersonaError("PERSONA_TAMPERED", "persona bundle 缺少 core:interview 内容")
     if _sha256_text(core_content) != core_val.get("sha256"):
-        raise PersonaError("PERSONA_TAMPERED", "interview_core 内容与声明 sha256 不一致")
+        raise PersonaError("PERSONA_TAMPERED", "core:interview 内容与声明 sha256 不一致")
     if p_val.get("persona_id") != pid or p_val.get("status") != "active":
         raise PersonaError("PERSONA_TAMPERED", "persona 配置项身份或状态非法")
     manifest = p_val.get("manifest")

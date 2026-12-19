@@ -201,7 +201,7 @@ def test_persona_bundle_sync_l1_l2_l3(tmp_path: Path) -> None:
     cache = RuntimeConfigCache(store, l1=l1, l2=l2)
     result = sync_config(root=CONFIG_SRC, store=store, cache=cache, include_interview_assets=True)
     keys = {it.key for it in result.items}
-    assert {"core:interview_core"} | {f"persona:{pid}" for pid in PERSONA_IDS} <= keys
+    assert {"core:interview"} | {f"persona:{pid}" for pid in PERSONA_IDS} <= keys
     assert "bundle:scene1" in result.invalidated_keys
     assert {f"bundle:persona:{pid}" for pid in PERSONA_IDS} <= set(result.invalidated_keys)
     assert len(result.items) == 4 + 1 + len(PERSONA_IDS)
@@ -218,7 +218,7 @@ def test_persona_bundle_sync_l1_l2_l3(tmp_path: Path) -> None:
     bundle = cache.get_bundle("persona:strict_tech_director")
     assert cache.last_source == SOURCE_SQLITE
     assert bundle.name == "persona:strict_tech_director"
-    assert set(bundle.items) == {"core:interview_core", "persona:strict_tech_director"}
+    assert set(bundle.items) == {"core:interview", "persona:strict_tech_director", "settings:global"}
     assert bundle.bundle_hash == compute_bundle_hash({k: v.sha256 for k, v in bundle.items.items()})
     pkg = load_persona_from_bundle(bundle)
     assert pkg.persona_id == "strict_tech_director"
@@ -326,7 +326,7 @@ def test_prepare_items_include_assets_without_db_write(tmp_path: Path) -> None:
     items, bundle_hash = prepare_items(root, include_interview_assets=True)
     keys = [it.key for it in items]
     assert keys[:4] == ["settings:global", "rubric:match_11d", "questions:default", "interview:default"]
-    assert "core:interview_core" in keys
+    assert "core:interview" in keys
     assert {f"persona:{pid}" for pid in PERSONA_IDS} <= set(keys)
     assert len(bundle_hash) == 64
     # 非法资产在写库前失败
@@ -359,6 +359,47 @@ def test_config_sync_script_with_personas_flag(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
     keys = {it["key"] for it in payload["items"]}
-    assert "core:interview_core" in keys
+    assert "core:interview" in keys
     assert "persona:strict_tech_director" in keys
     assert "bundle:persona:strict_tech_director" in payload["invalidated_keys"]
+
+
+def test_persona_bundle_hash_covers_settings_and_core(tmp_path: Path) -> None:
+    """bundle_hash 覆盖全部子项：改 settings 或 core 后 persona bundle 哈希必变且缓存失效。"""
+    root = _copy_config(tmp_path)
+    db = tmp_path / "biz.sqlite"
+    store = ConfigStore(db)
+    l1 = L1Cache()
+    l2 = _JsonL2()
+    cache = RuntimeConfigCache(store, l1=l1, l2=l2)
+    sync_config(root=root, store=store, cache=cache, include_interview_assets=True)
+    base = cache.get_bundle("persona:friendly_hr")
+    assert "settings:global" in base.items
+    assert base.bundle_hash == compute_bundle_hash({k: v.sha256 for k, v in base.items.items()})
+
+    settings_path = root / "settings.yaml"
+    original_settings = settings_path.read_text(encoding="utf-8")
+    settings_path.write_text(
+        original_settings.replace('version: "0.1.0"', 'version: "0.1.1"', 1),
+        encoding="utf-8",
+    )
+    updated = sync_config(root=root, store=store, cache=cache, include_interview_assets=True)
+    assert updated.changed is True
+    assert "settings:global" in updated.invalidated_keys
+    assert "bundle:persona:friendly_hr" in updated.invalidated_keys
+    after_settings = cache.get_bundle("persona:friendly_hr")
+    assert after_settings.bundle_hash != base.bundle_hash
+    # 还原 settings 后再次变更 core 内容（经 config-sync 写入新版本）
+    settings_path.write_text(original_settings, encoding="utf-8")
+    core_path = root / "interview_core.md"
+    core_path.write_text(
+        core_path.read_text(encoding="utf-8") + "\n- 新增核心约束：保持真实。\n",
+        encoding="utf-8",
+    )
+    updated2 = sync_config(root=root, store=store, cache=cache, include_interview_assets=True)
+    assert updated2.changed is True
+    assert "core:interview" in updated2.invalidated_keys
+    for pid in PERSONA_IDS:
+        assert f"bundle:persona:{pid}" in updated2.invalidated_keys
+    after_core = cache.get_bundle("persona:friendly_hr")
+    assert after_core.bundle_hash != after_settings.bundle_hash

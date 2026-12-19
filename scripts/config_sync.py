@@ -53,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--with-personas",
         action="store_true",
-        help="同时同步场景二人设资产（core:interview_core + persona:<id>）并失效 persona bundle",
+        help="同时同步场景二人设资产（core:interview + persona:<id>）并失效 persona bundle",
     )
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     return parser
