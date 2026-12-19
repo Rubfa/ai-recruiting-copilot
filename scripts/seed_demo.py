@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -103,18 +104,52 @@ async def _seed_jobs_and_resumes(settings: Any, *, jd_path: Path, resumes: Seque
     }
 
 
+def _settings_with_data_dir(settings: Any, data_dir: Path | str) -> tuple[Any, Path]:
+    """为 `--data-dir` 派生隔离的三条存储路径（SQLite / Checkpoint / 本地对象存储）。
+
+    只覆盖路径字段，不改 LLM / 检索等其它配置；默认不传 `--data-dir` 时
+    `run_seed` 不调用本函数，保持既有行为完全不变。
+    """
+    root = Path(data_dir).expanduser().resolve()
+    object_dir = root / "objects"
+    root.mkdir(parents=True, exist_ok=True)
+    object_dir.mkdir(parents=True, exist_ok=True)
+    db_path = root / "recruit.sqlite"
+    checkpoint_path = root / "checkpoints.sqlite"
+    isolated = replace(
+        settings,
+        database_url=f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        checkpoint_db_path=str(checkpoint_path),
+        local_object_dir=str(object_dir),
+    )
+    return isolated, root
+
+
 def run_seed(
     *,
     jd_path: Path = DEFAULT_JD,
     resumes: Sequence[Path] = DEFAULT_RESUMES,
     sync_config_flag: bool = True,
     seed_path: Path | None = None,
+    data_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """执行种子写入并返回可打印/可 JSON 化的摘要。"""
+    """执行种子写入并返回可打印/可 JSON 化的摘要。
+
+    `data_dir` 为新增的可选隔离目录（additive）：传入时仅将业务 SQLite、
+    Checkpoint 与本地对象目录重定向到该目录，不读取/改写仓库默认 `data/`。
+    """
     from app.core.config_store import sync_config
 
     settings = load_settings()
     summary: dict[str, Any] = {"ok": True}
+    if data_dir is not None:
+        settings, resolved_data_dir = _settings_with_data_dir(settings, data_dir)
+        summary["data_dir"] = str(resolved_data_dir)
+        summary["storage"] = {
+            "business_db": str(settings.business_db_path),
+            "checkpoint_db_path": settings.checkpoint_db_path,
+            "local_object_dir": settings.local_object_dir,
+        }
     if sync_config_flag:
         sync_res = sync_config(root=settings.config_dir, db_path=settings.business_db_path)
         summary["config_sync"] = {
@@ -143,6 +178,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jd", default=str(DEFAULT_JD), help="金标 JD JSON 路径")
     parser.add_argument("--resume", action="append", default=None, help="示例简历路径（可重复；省略用金标 3 份）")
     parser.add_argument("--seed", default=None, help="种子题库 YAML 路径（默认 config/seed_questions.yaml）")
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="隔离数据目录：派生 SQLite / Checkpoint / 本地对象目录（不写仓库默认 data/）",
+    )
     parser.add_argument("--no-config-sync", action="store_true", help="跳过 config_items 种子同步")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
     return parser
@@ -158,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resumes=resumes,
             sync_config_flag=not args.no_config_sync,
             seed_path=Path(args.seed) if args.seed else None,
+            data_dir=Path(args.data_dir) if args.data_dir else None,
         )
     except Exception as exc:  # noqa: BLE001 - 种子脚本失败须显式非零退出且不回显密钥
         message = redact_text(f"{type(exc).__name__}: {exc}")
@@ -170,6 +211,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print("=== seed_demo 完成 ===")
+        if "data_dir" in summary:
+            print(f"data_dir={summary['data_dir']}")
         if "config_sync" in summary:
             print(f"config_sync: changed={summary['config_sync']['changed']} items={summary['config_sync']['items']}")
         data = summary["data"]
