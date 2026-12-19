@@ -321,7 +321,8 @@ def load_seed_questions(
             id="seed-bank",
             job_id=job.job_id,
             version=1,
-            status=QuestionSetStatus.PUBLISHED,
+            # 种子题库仅复用题单 validator 校验，不是面试中锁定的题单，状态用 draft
+            status=QuestionSetStatus.DRAFT,
             questions=[r.question for r in published],
             coverage_json={
                 "must_have": {m: [] for m in job.must_have},
@@ -672,7 +673,7 @@ class LocalSeedVectorStore:
 # Milvus 2.4.x REST 适配器（稠密 ANN + pre-filter；稀疏词法由本地镜像计算）
 # --------------------------------------------------------------------------- #
 class MilvusVectorStore:
-    """Milvus 2.4.x REST 适配器（httpx；无需 pymilvus）。
+    """Milvus 2.x REST v2 适配器（httpx；无需 pymilvus；已在 2.6.7 实测）。
 
     说明（诚实口径）：
     - 本适配器通过 Milvus REST API 做集合管理与稠密 ANN 检索（pre-filter 下推）；
@@ -743,17 +744,26 @@ class MilvusVectorStore:
         payload = {
             "collectionName": self.collection,
             "schema": {
-                "autoId": False,
+                "autoID": False,
                 "enableDynamicField": True,
                 "fields": [
-                    {"fieldName": "chunk_id", "dataType": "VarChar", "isPrimaryKey": True, "maxLength": 128},
-                    {"fieldName": "dense_vector", "dataType": "FloatVector", "dim": self.dim},
-                    {"fieldName": "text", "dataType": "VarChar", "maxLength": 16384},
-                    {"fieldName": "doc_type", "dataType": "VarChar", "maxLength": 32},
-                    {"fieldName": "status", "dataType": "VarChar", "maxLength": 16},
-                    {"fieldName": "question_id", "dataType": "VarChar", "maxLength": 128},
-                    {"fieldName": "job_family", "dataType": "VarChar", "maxLength": 64},
-                    {"fieldName": "doc_json", "dataType": "VarChar", "maxLength": 16384},
+                    {
+                        "fieldName": "chunk_id",
+                        "dataType": "VarChar",
+                        "isPrimary": True,
+                        "elementTypeParams": {"max_length": 128},
+                    },
+                    {
+                        "fieldName": "dense_vector",
+                        "dataType": "FloatVector",
+                        "elementTypeParams": {"dim": self.dim},
+                    },
+                    {"fieldName": "text", "dataType": "VarChar", "elementTypeParams": {"max_length": 16384}},
+                    {"fieldName": "doc_type", "dataType": "VarChar", "elementTypeParams": {"max_length": 32}},
+                    {"fieldName": "status", "dataType": "VarChar", "elementTypeParams": {"max_length": 16}},
+                    {"fieldName": "question_id", "dataType": "VarChar", "elementTypeParams": {"max_length": 128}},
+                    {"fieldName": "job_family", "dataType": "VarChar", "elementTypeParams": {"max_length": 64}},
+                    {"fieldName": "doc_json", "dataType": "VarChar", "elementTypeParams": {"max_length": 16384}},
                 ],
             },
             "indexParams": [
@@ -761,7 +771,7 @@ class MilvusVectorStore:
                     "metricType": "COSINE",
                     "fieldName": "dense_vector",
                     "indexName": "dense_idx",
-                    "params": {"index_type": "AUTOINDEX", "nlist": 128},
+                    "indexType": "AUTOINDEX",
                 }
             ],
         }

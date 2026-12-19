@@ -1,0 +1,2 @@
+# Milvus 本地覆盖配置（当前为空，保持嵌入式 etcd + local 存储默认参数）
+# Extra config to override default milvus.yaml

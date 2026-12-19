@@ -1,68 +1,36 @@
-# M1 RAG Spike 依赖栈：Milvus 2.4.x standalone + etcd + MinIO（本地开发用，默认不随应用启动）
-# 用法：docker compose up -d（启动后 MILVUS_URI=http://localhost:19530；未启动时检索显式回退本地种子适配器）
+# 本地开发用 Milvus 2.6.7 单容器编排（M1 RAG Spike 用）。
+# 说明：本机无法从 Docker Hub/quay 拉取 minio 与 etcd 独立镜像，改用 Milvus 2.6.7
+# 自带的 embedded etcd + local 存储模式（与原可用容器一致），只需本地已有的
+# milvusdb/milvus:v2.6.7 镜像；数据存放在 Docker 命名卷 milvus_data 中，避免宿主机
+# D 盘 bind 挂载的 I/O 问题。应用侧只需配置 MILVUS_URI=http://localhost:19530。
 services:
-  etcd:
-    container_name: milvus-etcd
-    image: quay.io/coreos/etcd:v3.5.15
-    environment:
-      # etcd 自动压缩与快照参数（Milvus 官方 standalone compose 推荐值）
-      - ETCD_AUTO_COMPACTION_MODE=revision
-      - ETCD_AUTO_COMPACTION_RETENTION=1000
-      - ETCD_QUOTA_BACKEND_BYTES=4294967296
-      - ETCD_SNAPSHOT_COUNT=50000
-    volumes:
-      - etcd_data:/etcd
-    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-
-  minio:
-    container_name: milvus-minio
-    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
-    environment:
-      # 本地开发默认凭据，仅用于 docker 内网；生产须覆盖
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    volumes:
-      - minio_data:/minio_data
-    command: minio server /minio_data --console-address ":9001"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-
-  standalone:
-    container_name: milvus-standalone
-    image: milvusdb/milvus:v2.4.15
+  milvus:
+    image: milvusdb/milvus:v2.6.7
+    container_name: recruit-milvus
     command: ["milvus", "run", "standalone"]
     security_opt:
       - seccomp:unconfined
     environment:
-      ETCD_ENDPOINTS: etcd:2379
-      MINIO_ADDRESS: minio:9000
-    volumes:
-      - milvus_data:/var/lib/milvus
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
-      interval: 30s
-      start_period: 90s
-      timeout: 20s
-      retries: 3
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+      DEPLOY_MODE: STANDALONE
     ports:
+      # 19530 为 gRPC/REST 服务端口；9091 为健康检查/指标端口
       - "19530:19530"
       - "9091:9091"
-    depends_on:
-      - etcd
-      - minio
+    volumes:
+      - milvus_data:/var/lib/milvus
+      - ./infra/milvus/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro
+      - ./infra/milvus/user.yaml:/milvus/configs/user.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9091/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
 
 volumes:
-  etcd_data:
-  minio_data:
   milvus_data:
