@@ -358,7 +358,7 @@ total           = min(100, base_100 + education_bonus)
 > **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
 > **M1 已签收（`m1-accepted` → `dc7c445`）**：`python -m app.cli screen`（1 JD × 3 简历端到端，Mock LLM）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
 > **M2 已签收（`m2-accepted` → `9b33759`；Mock 全流程可跑，无网络/Key）**：`python -m app.cli interview --data-dir <数据目录> --json`（需先用场景一 CLI/API 产生已锁版题单，例如 `python -m app.cli screen --data-dir <数据目录>`；`--persona strict_tech_director|friendly_hr|structured_hiring_manager` 可换角；`--answers-file` / `--answers-json` 可注入回答脚本；`--hr-decision` 默认 `通过`，`--hr-reason` 默认空；仅 `通过` 允许省略理由，`待定`/`淘汰` 缺失或空白理由退出码 `2` + `HR_REASON_REQUIRED`，且不写 `decision_feedback`、不推进终局）；FastAPI 提供 `/api/interviews` 创建/状态/回答/提前结束/HR 终局/报告/SSE（见下）。CLI 退出码：`0` 完成并产出报告；`2` 输入/业务校验失败（未锁题单、未知角色、待定/淘汰空理由等）；`3` 运行/上游错误；`4` 未到终局（如 HR 待定，仍挂起）。
-> **尚未落地 / 未验收**：`web/` 前端（M3 进行中）、`make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、飞书 Bot、真实 LLM 与真实外部服务（Milvus/MinIO/Redis）的 M2 独立验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端仅有开发环境自测记录（见上方环境实测记录），不等同于业务验收；Redis L2 真实客户端已接入并有单元测试与开发环境本地自测。完整命令与目标状态见[里程碑](#里程碑)。
+> **尚未落地 / 未验收**：`web/` 前端（M3 进行中：切片 A 已搭好 Vue 3 + Vite 骨架、同源 API 客户端、统一状态与工作台/岗位管理页；其余 5 个页面、静态托管与 Playwright E2E 仍在施工，**M3 未验收**）、`make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、飞书 Bot、真实 LLM 与真实外部服务（Milvus/MinIO/Redis）的 M2 独立验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端仅有开发环境自测记录（见上方环境实测记录），不等同于业务验收；Redis L2 真实客户端已接入并有单元测试与开发环境本地自测。完整命令与目标状态见[里程碑](#里程碑)。
 
 ### M1 已落地 API 路由（已签收，`m1-accepted` → `dc7c445`）
 
@@ -389,10 +389,35 @@ total           = min(100, base_100 + education_bonus)
 
 **面试 Mock 负例测试钩子**（仅用于测试 validator 拒绝非法计划/超额追问；出现在回答文本中触发，正常业务文本不应包含）：`MOCK_NEG_PLAN_ACTION`（强制未知动作）、`MOCK_NEG_PLAN_QID`（强制未知/越权题号）、`MOCK_NEG_PLAN_TURN3`（第 3 次追问超额）、`MOCK_NEG_PLAN_ASK_AT_END`（轮次用尽仍推进）、`MOCK_NEG_PLAN_OVER`（总轮次超上限仍推进）。触发后 `validate_turn_plan` 记录 `plan_reasons` 并走确定性 `fallback_plan`，不额外调用 LLM、不写多余业务行。
 
+### M3 前端工作台（候选，未验收）
+
+前端位于 `web/`（Vue 3 + TypeScript + Vite + Element Plus + vue-router），与后端同源访问 `/api`，不启用 CORS、不引用任何外部 CDN/字体。
+
+```bash
+# 1）安装依赖（仅 web/，锁文件 web/package-lock.json 入库；不安装浏览器）
+cd web && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+
+# 2）类型检查与生产构建（输出 web/dist；web/dist、web/node_modules 均不入库）
+npm run typecheck
+npm run build
+
+# 3）本地开发：后端 :8000 + Vite :5173（/api 反向代理到 127.0.0.1:8000）
+#    在仓库根启动后端（Mock 模式，无需 Key）
+LLM_MODE=mock python -m uvicorn app.api.app:create_app --factory --host 127.0.0.1 --port 8000
+cd web && npm run dev   # 打开 http://127.0.0.1:5173
+
+# 4）Playwright E2E（精确锁定 @playwright/test 1.63.0，复用本机 chromium-1243，不下载浏览器）
+cd web && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run e2e
+```
+
+- **当前切片状态**：切片 A 已落地外壳（深色顶栏/侧栏 + 浅色画布）、6 个导航入口、统一 API 客户端与错误信封解析、运行模式徽标（`/api/health`，明确标注 Mock）以及工作台/岗位管理页（岗位列表、粘贴/上传 JD 解析预填、创建岗位）。上传与排行、匹配报告、题单、面试间、终评报告页面与同源静态托管、E2E、截图在后续切片接入；**M3 尚未验收，当前不宣称完成**。
+- 构建命令为 `vue-tsc --noEmit -p tsconfig.json && vite build`；设计 token 集中在 `web/src/styles/tokens.css`，页面组件不得硬编码颜色/圆角/阴影。
+- 静态托管（后续切片 D 落地）：FastAPI 同源托管 `web/dist`（`/`、`/assets`、SPA 回退 `index.html`，`/api/*` 不受影响）；`dist` 缺失时返回中文 503 引导页（见 `docs/reviews/m3-acceptance-decisions-001.md` D-M3-03）。
+
 ### 环境要求
 
 - Python 3.12（推荐 `uv` 管理）
-- Node.js 20+（仅前端）
+- Node.js 20+（仅前端；本机实测 Node v25.8.0 / npm 11.11.0）
 - Docker Desktop（用于 `docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379；不可用时走 Chroma / 本地文件回退适配器，Redis 缺省则关闭 L2 并显式记录）
 - 可选：LLM API Key（OpenAI 兼容：DeepSeek / Qwen / Kimi / OpenAI 等）；**无 Key 默认 Mock 模式**
 

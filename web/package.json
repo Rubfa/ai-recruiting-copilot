@@ -1,0 +1,28 @@
+{
+  "name": "ai-recruiting-copilot-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "AI 招聘助手 M3 前端 Demo 工作台（Vue3 + TypeScript + Vite + Element Plus）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit -p tsconfig.json && vite build",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json",
+    "preview": "vite preview",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "2.3.2",
+    "element-plus": "2.14.10",
+    "vue": "3.5.48",
+    "vue-router": "4.6.5"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "^24.19.5",
+    "@vitejs/plugin-vue": "6.1.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.4",
+    "vue-tsc": "3.4.3"
+  }
+}

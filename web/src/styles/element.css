@@ -1,0 +1,133 @@
+/*
+ * Element Plus 主题覆盖：把组件库默认蓝色/圆角/字体统一映射到项目 token，
+ * 避免出现默认白底模板感。只覆盖变量与少量结构样式。
+ */
+:root {
+  --el-color-primary: var(--c-primary);
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: var(--c-primary-soft);
+  --el-color-primary-dark-2: var(--c-primary-strong);
+  --el-color-success: #059669;
+  --el-color-warning: #d97706;
+  --el-color-danger: #dc2626;
+  --el-color-error: #dc2626;
+  --el-color-info: #64748b;
+  --el-font-family: var(--font-sans);
+  --el-font-size-base: var(--text-base);
+  --el-text-color-primary: var(--c-text);
+  --el-text-color-regular: var(--c-text-secondary);
+  --el-text-color-secondary: var(--c-text-muted);
+  --el-text-color-placeholder: var(--c-text-faint);
+  --el-border-color: var(--c-border-strong);
+  --el-border-color-light: var(--c-border);
+  --el-border-color-lighter: #edf1f7;
+  --el-fill-color-blank: var(--c-surface);
+  --el-fill-color-light: var(--c-surface-soft);
+  --el-bg-color: var(--c-surface);
+  --el-bg-color-overlay: var(--c-surface);
+  --el-border-radius-base: var(--radius-sm);
+  --el-border-radius-small: var(--radius-xs);
+  --el-box-shadow-light: var(--shadow-card);
+  --el-mask-color: rgba(15, 23, 42, 0.55);
+}
+
+.el-button {
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  transition: background var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--c-primary);
+  --el-button-border-color: var(--c-primary);
+  --el-button-hover-bg-color: var(--c-primary-strong);
+  --el-button-hover-border-color: var(--c-primary-strong);
+  --el-button-active-bg-color: #1e40af;
+  --el-button-active-border-color: #1e40af;
+  background-image: none;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.22);
+}
+
+.el-button--primary:hover {
+  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
+}
+
+.el-button:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 2px;
+}
+
+.el-input__wrapper,
+.el-textarea__inner,
+.el-select__wrapper {
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1px var(--c-border-strong) inset;
+}
+
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--c-primary) inset, var(--focus-ring);
+}
+
+.el-dialog {
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+.el-dialog__header {
+  padding: 20px 24px 12px;
+  margin-right: 0;
+}
+
+.el-dialog__title {
+  font-weight: 700;
+  font-size: var(--text-lg);
+  color: var(--c-text);
+}
+
+.el-dialog__body {
+  padding: 8px 24px 20px;
+  color: var(--c-text-secondary);
+}
+
+.el-dialog__footer {
+  padding: 12px 24px 20px;
+}
+
+.el-message {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  box-shadow: var(--shadow-pop);
+}
+
+.el-tabs__item {
+  font-weight: 600;
+  color: var(--c-text-secondary);
+}
+
+.el-tabs__item.is-active {
+  color: var(--c-primary-strong);
+}
+
+.el-tag {
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+}
+
+.el-empty__description p {
+  color: var(--c-text-muted);
+}
+
+.el-drawer {
+  --el-drawer-bg-color: var(--c-surface);
+}
+
+.el-skeleton__item {
+  background: linear-gradient(90deg, #eef2f9 25%, #f8fafc 37%, #eef2f9 63%);
+  background-size: 400% 100%;
+}

@@ -15,6 +15,12 @@ __pycache__/
 .mypy_cache/
 node_modules/
 dist/
+# M3 前端依赖与构建产物（D-M3-01：不入库，验收时在干净副本 npm ci && npm run build）
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+web/blob-report/
 # 操作系统 / 编辑器
 .DS_Store
 Thumbs.db

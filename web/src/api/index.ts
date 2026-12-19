@@ -1,0 +1,175 @@
+/**
+ * 业务 API 封装：所有后端交互集中在这里，页面不直接拼 fetch。
+ * 路由与契约见 README「M3 前端」章节与 app/api/app.py。
+ */
+import { filenameFromDisposition, request, saveBlob } from './client'
+import type {
+  CreateInterviewPayload,
+  CreateJobPayload,
+  CreateScreeningPayload,
+  DecisionPayload,
+  DecisionSubmitData,
+  HealthData,
+  HrDecisionPayload,
+  InterviewListData,
+  InterviewMessagesData,
+  InterviewReportData,
+  InterviewView,
+  JobListData,
+  JobRecord,
+  PersonaListData,
+  QuestionSetData,
+  ResumeUploadData,
+  ScreeningListData,
+  ScreeningReportData,
+  ScreeningView,
+  SubmitAnswerPayload,
+} from './types'
+
+export const API_BASE = '/api'
+
+export function getHealth(): Promise<HealthData> {
+  return request<HealthData>(`${API_BASE}/health`)
+}
+
+export function listPersonas(): Promise<PersonaListData> {
+  return request<PersonaListData>(`${API_BASE}/personas`)
+}
+
+export function listJobs(includeArchived = false): Promise<JobListData> {
+  return request<JobListData>(`${API_BASE}/jobs`, { query: { include_archived: includeArchived } })
+}
+
+export function createJob(payload: CreateJobPayload): Promise<{ job: JobRecord }> {
+  return request<{ job: JobRecord }>(`${API_BASE}/jobs`, { json: payload })
+}
+
+export function updateJob(jobId: string, payload: CreateJobPayload): Promise<{ job: JobRecord }> {
+  return request<{ job: JobRecord }>(`${API_BASE}/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'PUT',
+    json: payload,
+  })
+}
+
+export function deleteJob(jobId: string): Promise<{ job_id: string; deleted: boolean; archived: boolean }> {
+  return request(`${API_BASE}/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' })
+}
+
+export function uploadResume(file: File, jobId?: string): Promise<ResumeUploadData> {
+  const form = new FormData()
+  form.append('file', file)
+  if (jobId) form.append('job_id', jobId)
+  return request<ResumeUploadData>(`${API_BASE}/resumes`, { formData: form })
+}
+
+export function listScreenings(jobId?: string): Promise<ScreeningListData> {
+  return request<ScreeningListData>(`${API_BASE}/screenings`, { query: { job_id: jobId } })
+}
+
+export function createScreening(payload: CreateScreeningPayload): Promise<ScreeningView> {
+  return request<ScreeningView>(`${API_BASE}/screenings`, { json: payload })
+}
+
+export function getScreening(applicationId: string, runVersion?: number): Promise<ScreeningView> {
+  return request<ScreeningView>(`${API_BASE}/screenings/${encodeURIComponent(applicationId)}`, {
+    query: { run_version: runVersion },
+  })
+}
+
+export function getScreeningReport(
+  applicationId: string,
+  runVersion?: number,
+): Promise<ScreeningReportData> {
+  return request<ScreeningReportData>(
+    `${API_BASE}/screenings/${encodeURIComponent(applicationId)}/report`,
+    { query: { run_version: runVersion } },
+  )
+}
+
+export function submitDecision(payload: DecisionPayload): Promise<DecisionSubmitData> {
+  return request<DecisionSubmitData>(`${API_BASE}/decisions`, { json: payload })
+}
+
+export function getQuestionSet(applicationId: string, runVersion?: number): Promise<QuestionSetData> {
+  return request<QuestionSetData>(`${API_BASE}/question-sets/${encodeURIComponent(applicationId)}`, {
+    query: { run_version: runVersion },
+  })
+}
+
+/** 导出题单（JSON/MD）并触发下载；返回文件名以便测试断言。 */
+export async function exportQuestionSet(
+  applicationId: string,
+  format: 'json' | 'md',
+  runVersion?: number,
+): Promise<string> {
+  const response = await request<Response>(
+    `${API_BASE}/question-sets/${encodeURIComponent(applicationId)}/export`,
+    { query: { format, run_version: runVersion }, raw: true },
+  )
+  const fallback = `question-set-${applicationId}.${format}`
+  const filename = filenameFromDisposition(response.headers.get('Content-Disposition'), fallback)
+  const blob = await response.blob()
+  saveBlob(blob, filename)
+  return filename
+}
+
+export function createInterview(payload: CreateInterviewPayload): Promise<InterviewView> {
+  return request<InterviewView>(`${API_BASE}/interviews`, { json: payload })
+}
+
+export function listInterviews(applicationId?: string): Promise<InterviewListData> {
+  return request<InterviewListData>(`${API_BASE}/interviews`, {
+    query: { application_id: applicationId },
+  })
+}
+
+export function getInterview(interviewId: string): Promise<InterviewView> {
+  return request<InterviewView>(`${API_BASE}/interviews/${encodeURIComponent(interviewId)}`)
+}
+
+export function listInterviewMessages(
+  interviewId: string,
+  afterTurnNo?: number,
+): Promise<InterviewMessagesData> {
+  return request<InterviewMessagesData>(
+    `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/messages`,
+    { query: { after_turn_no: afterTurnNo } },
+  )
+}
+
+export function submitInterviewAnswer(
+  interviewId: string,
+  payload: SubmitAnswerPayload,
+): Promise<InterviewView> {
+  return request<InterviewView>(
+    `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/answers`,
+    { json: payload },
+  )
+}
+
+export function endInterviewEarly(interviewId: string): Promise<InterviewView> {
+  return request<InterviewView>(
+    `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/end`,
+    { method: 'POST', json: {} },
+  )
+}
+
+export function submitHrDecision(
+  interviewId: string,
+  payload: HrDecisionPayload,
+): Promise<InterviewView> {
+  return request<InterviewView>(
+    `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/hr-decision`,
+    { json: payload },
+  )
+}
+
+export function getInterviewReport(interviewId: string): Promise<InterviewReportData> {
+  return request<InterviewReportData>(
+    `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/report`,
+  )
+}
+
+export function interviewEventsUrl(interviewId: string): string {
+  return `${API_BASE}/interviews/${encodeURIComponent(interviewId)}/events`
+}
