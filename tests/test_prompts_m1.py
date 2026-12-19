@@ -21,6 +21,11 @@ TEMPLATE_NAMES = [
     "match-evidence-repair",
     "question-gen",
     "question-supplement",
+    "interview_answer_analyze",
+    "interview_turn_plan",
+    "interview_compose_reply",
+    "interview_answer_evaluate",
+    "interview_report",
 ]
 
 
@@ -41,6 +46,75 @@ def _ctx_for(name: str) -> dict:
             "profile_summary": {"skills": {"hard": ["Python"]}},
             "initial_scores": {"d01": 7},
             "llm_redacted_text": "姓名：***\n技能：Python\n",
+        }
+    redacted = "姓名：***\n技能：Python\n"
+    if name == "interview_answer_analyze":
+        return {
+            "interview_id": "itv-1",
+            "turn_no": 1,
+            "question_id": "q01",
+            "question": "请介绍你的后端项目经验。",
+            "dimensions": [{"id": "d01", "name": "工程能力"}],
+            "recent_history": [{"turn_no": 1, "role": "candidate", "content": "我用 Python 做过订单服务。"}],
+            "rolling_summary": "候选人自述有 Python 订单服务经验。",
+            "llm_redacted_text": redacted,
+        }
+    if name == "interview_turn_plan":
+        return {
+            "interview_id": "itv-1",
+            "turn_no": 1,
+            "current_question_id": "q01",
+            "current_question": "请介绍你的后端项目经验。",
+            "question_index": 1,
+            "total_questions": 10,
+            "remaining_questions": [{"question_id": "q02"}],
+            "follow_up_count": 0,
+            "follow_up_per_question_max": 2,
+            "total_turns_max": 12,
+            "allowed_actions": ["ask_new", "follow_up", "probe_evidence", "challenge_contradiction", "transition", "end_interview"],
+            "must_have": ["Python 工程能力"],
+            "coverage": {"d01": {"covered": False}},
+            "analysis": {"needs_follow_up": True, "follow_up_reason": "缺少量化指标"},
+            "memory_facts": [{"fact": "做过订单服务", "turn_no": 1}],
+            "llm_redacted_text": redacted,
+        }
+    if name == "interview_compose_reply":
+        return {
+            "interview_id": "itv-1",
+            "turn_no": 1,
+            "persona_label": "严厉技术总监",
+            "persona_version": "1.0.0",
+            "persona_prompt": "核心不变量：只评能力不评人。人设：直接、追问细节。",
+            "action": "follow_up",
+            "question_id": "q01",
+            "question": "请介绍你的后端项目经验。",
+            "focus": "量化指标",
+            "reply_style": "简洁直接",
+            "validated_plan": {"action": "follow_up", "target_question_id": "q01"},
+            "llm_redacted_text": redacted,
+        }
+    if name == "interview_answer_evaluate":
+        return {
+            "interview_id": "itv-1",
+            "turn_no": 1,
+            "question_id": "q01",
+            "question": "请介绍你的后端项目经验。",
+            "question_rubric": {"excellent": "有量化指标", "pass": "说明职责", "fail": "泛泛而谈"},
+            "dimensions": [{"id": "d01", "name": "工程能力", "anchors": {"5": "强", "3": "中", "1": "弱"}}],
+            "rubric_anchors": {"5": "强", "3": "中", "1": "弱"},
+            "llm_redacted_text": redacted,
+        }
+    if name == "interview_report":
+        return {
+            "interview_id": "itv-1",
+            "job_title": "后端工程师",
+            "rubric_dims": [{"id": "d01", "name": "工程能力"}],
+            "question_scores": [{"turn_no": 1, "question_id": "q01", "scores": {"d01": 7}}],
+            "dimension_scores": {"d01": 7.0},
+            "unexamined_items": [{"dimension_id": "d02", "label": "未充分考察"}],
+            "recommendation_options": ["强烈推荐", "推荐", "待定", "不推荐"],
+            "turns_summary": [{"turn_no": 1, "question_id": "q01", "answer_summary": "介绍了订单服务经验"}],
+            "llm_redacted_text": redacted,
         }
     if name == "match-evidence-repair":
         return {
@@ -65,7 +139,7 @@ def _ctx_for(name: str) -> dict:
     }
 
 
-def test_default_prompts_dir_lists_six_templates() -> None:
+def test_default_prompts_dir_lists_all_templates() -> None:
     loader = PromptLoader()
     names = loader.list_templates()
     assert names == sorted(TEMPLATE_NAMES)
@@ -104,6 +178,14 @@ def test_template_versions_and_changelog_are_exposed() -> None:
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
     assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.1"
     assert loader.prompt_version("question-supplement") == "question-supplement@v0.1"
+    for interview_name in (
+        "interview_answer_analyze",
+        "interview_turn_plan",
+        "interview_compose_reply",
+        "interview_answer_evaluate",
+        "interview_report",
+    ):
+        assert loader.prompt_version(interview_name) == f"{interview_name}@v0.1"
 
 
 def test_missing_render_variable_fails_closed() -> None:

@@ -28,6 +28,14 @@ PERSONA_IDS: tuple[str, ...] = (
     "structured_hiring_manager",
 )
 _PERSONA_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# 场景二 5 个面试 Prompt 模板名（纳入 bundle:persona:<id> 的版本+sha256；不写入 config_items）
+INTERVIEW_PROMPT_NAMES: tuple[str, ...] = (
+    "interview_answer_analyze",
+    "interview_turn_plan",
+    "interview_compose_reply",
+    "interview_answer_evaluate",
+    "interview_report",
+)
 _PERSONA_FILES = ("persona.md", "methodology.md")
 _MANIFEST_REQUIRED = ("persona_id", "label", "version", "status", "files")
 _MANIFEST_ALLOWED = set(_MANIFEST_REQUIRED) | {"description"}
@@ -349,6 +357,7 @@ def load_persona_from_bundle(bundle: Any) -> PersonaPackage:
 __all__ = [
     "CORE_FILE",
     "CORE_VERSION",
+    "INTERVIEW_PROMPT_NAMES",
     "PERSONA_IDS",
     "PERSONAS_DIR",
     "CorePrompt",

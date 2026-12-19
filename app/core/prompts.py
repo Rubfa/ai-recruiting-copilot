@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPTS_DIR = REPO_ROOT / "prompts"
 USER_SECTION_MARKER = "=====USER====="
 FRONT_MATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", re.DOTALL)
-NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)*$")
 REQUIRED_META = ("version", "model", "changelog")
 
@@ -221,7 +221,7 @@ class PromptLoader:
     def _path(self, name: str) -> Path:
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise PromptError(
-                "PROMPT_INVALID_NAME", f"prompt 名称非法: {name!r}（要求小写字母/数字/连字符）"
+                "PROMPT_INVALID_NAME", f"prompt 名称非法: {name!r}（要求小写字母/数字/下划线/连字符）"
             )
         return self.root / f"{name}.jinja2"
 

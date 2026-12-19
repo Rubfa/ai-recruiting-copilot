@@ -20,6 +20,7 @@ from app.core.config_store import (
     sync_config,
 )
 from app.core.personas import (
+    INTERVIEW_PROMPT_NAMES,
     PERSONA_IDS,
     PersonaError,
     assemble_interview_prompt,
@@ -218,7 +219,10 @@ def test_persona_bundle_sync_l1_l2_l3(tmp_path: Path) -> None:
     bundle = cache.get_bundle("persona:strict_tech_director")
     assert cache.last_source == SOURCE_SQLITE
     assert bundle.name == "persona:strict_tech_director"
-    assert set(bundle.items) == {"core:interview", "persona:strict_tech_director", "settings:global"}
+    expected_bundle_keys = {"core:interview", "persona:strict_tech_director", "settings:global"} | {
+        f"prompt:{name}" for name in INTERVIEW_PROMPT_NAMES
+    }
+    assert set(bundle.items) == expected_bundle_keys
     assert bundle.bundle_hash == compute_bundle_hash({k: v.sha256 for k, v in bundle.items.items()})
     pkg = load_persona_from_bundle(bundle)
     assert pkg.persona_id == "strict_tech_director"

@@ -52,9 +52,9 @@ BUNDLE_SPECS: dict[str, tuple[str, ...]] = {
 }
 
 def persona_bundle_spec(persona_id: str) -> tuple[str, ...]:
-    """场景二 persona bundle 的组成项：core:interview + persona:<persona_id> + settings:global。
+    """场景二 persona bundle 的配置项组成：core:interview + persona:<persona_id> + settings:global。
 
-    切片 B 建好 5 个面试 Prompt 后，再将其版本+sha256 纳入该 bundle 与 bundle_hash；
+    bundle 另外由 runtime_cache 纳入 5 个面试 Prompt 的版本+sha256（见 prompt_bundle_objects）；
     Prompt 不写入 config_items（保持 M0 冻结的 4 项 SEED_ITEMS 与 scene1 bundle 不变）。
     """
     return ("core:interview", f"persona:{persona_id}", "settings:global")

@@ -335,7 +335,7 @@ def build_l2_cache(redis_url: str | None = None) -> NullCache | RedisCache:
 class ConfigObject:
     kind: str
     logical_key: str
-    version: int
+    version: int | str  # 配置项为 int 版本；面试 Prompt 伪对象使用模板版本字符串（如 "v0.1"）
     value: Any  # FrozenDict 不可变字典
     value_json: str
     sha256: str
@@ -420,15 +420,54 @@ def _object_from_cache_payload(payload: Any) -> ConfigObject:
         raise ConfigStoreError("L2 缓存配置对象格式非法")
     value_json = str(payload["value_json"])
     value = deep_freeze(json.loads(value_json))
+    raw_version = payload["version"]
+    try:
+        version: int | str = int(raw_version)
+    except (TypeError, ValueError):
+        version = str(raw_version)
     return ConfigObject(
         kind=str(payload["kind"]),
         logical_key=str(payload["logical_key"]),
-        version=int(payload["version"]),
+        version=version,
         value=value,
         value_json=value_json,
         sha256=str(payload["sha256"]),
         schema_version=int(payload.get("schema_version", 1)),
     )
+
+
+def prompt_bundle_objects(loader: Any = None) -> dict[str, ConfigObject]:
+    """构建场景二 5 个面试 Prompt 的只读伪配置对象（不写入 config_items）。
+
+    key 形如 prompt:<模板名>；sha256 取模板真实文件哈希（PromptLoader），
+    version 取模板 front-matter 版本字符串；纳入 persona bundle 与 bundle_hash。
+    """
+    from app.core.personas import INTERVIEW_PROMPT_NAMES
+    from app.core.prompts import PromptLoader
+
+    prompt_loader = loader if loader is not None else PromptLoader()
+    out: dict[str, ConfigObject] = {}
+    for name in INTERVIEW_PROMPT_NAMES:
+        tpl = prompt_loader.load(name)
+        value = {
+            "name": name,
+            "version": tpl.version,
+            "prompt_version": tpl.prompt_version,
+            "model": tpl.model,
+            "changelog": list(tpl.changelog),
+            "sha256": tpl.sha256,
+        }
+        value_json = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        out[f"prompt:{name}"] = ConfigObject(
+            kind="prompt",
+            logical_key=name,
+            version=tpl.version,
+            value=deep_freeze(value),
+            value_json=value_json,
+            sha256=tpl.sha256,
+            schema_version=1,
+        )
+    return out
 
 
 def _bundle_from_objects(name: str, objs: Mapping[str, ConfigObject]) -> FrozenBundle:
@@ -500,12 +539,14 @@ class RuntimeConfigCache:
         l1_ttl: float = 180.0,
         jitter_ratio: float = 0.2,
         rng: random.Random | None = None,
+        prompt_loader: Any = None,
     ) -> None:
         self.store = store
         self.l1 = l1 if l1 is not None else L1Cache()
         if l2 is None:
             l2 = build_l2_cache(None)
         self.l2 = l2
+        self.prompt_loader = prompt_loader
         self.l1_ttl = float(l1_ttl)
         self.jitter_ratio = float(jitter_ratio)
         self._rng = rng if rng is not None else random.Random()
@@ -607,17 +648,32 @@ class RuntimeConfigCache:
     # ------------------------------------------------------------------ #
     # 读聚合 bundle（单事务一致快照）
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _persona_prompts_stale(bundle: FrozenBundle, prompts: Mapping[str, ConfigObject]) -> bool:
+        """persona bundle 的 Prompt 子项是否与当前模板文件不一致（不一致视为缓存过期）。"""
+        for key, current in prompts.items():
+            item = bundle.items.get(key)
+            if item is None or item.sha256 != current.sha256 or str(item.version) != str(current.version):
+                return True
+        return False
+
     def get_bundle(self, name: str = "scene1") -> FrozenBundle:
         if not isinstance(name, str) or not name:
             raise ConfigNotFound("bundle 名称非法（fail-closed）")
         bundle_key = f"bundle:{name}"
+        is_persona = name.startswith("persona:")
+        # 仅 persona bundle 需要校验 5 个面试 Prompt；先算当前 Prompt 指纹，缓存命中时比对
+        current_prompts = prompt_bundle_objects(self.prompt_loader) if is_persona else {}
 
         cached = self.l1.get(bundle_key)
         if cached is not None:
             if not isinstance(cached, FrozenBundle):
                 raise ConfigStoreError(f"L1 缓存 bundle 类型非法: {bundle_key}")
-            self._log_hit(SOURCE_L1, bundle_key)
-            return cached
+            if not is_persona or not self._persona_prompts_stale(cached, current_prompts):
+                self._log_hit(SOURCE_L1, bundle_key)
+                return cached
+            # Prompt 模板已变化：L1 旧 bundle 失效，回源重建
+            self.l1.delete(bundle_key)
 
         payload = self._l2_get(bundle_key)
         if payload is not None:
@@ -627,9 +683,12 @@ class RuntimeConfigCache:
                 logger.warning("l2=corrupt key=%s err=%s", bundle_key, type(exc).__name__)
                 self._l2_delete_quiet(bundle_key)
             else:
-                self.l1.set(bundle_key, bundle, ttl_seconds=self._next_l1_ttl())
-                self._log_hit(SOURCE_REDIS, bundle_key)
-                return bundle
+                if not is_persona or not self._persona_prompts_stale(bundle, current_prompts):
+                    self.l1.set(bundle_key, bundle, ttl_seconds=self._next_l1_ttl())
+                    self._log_hit(SOURCE_REDIS, bundle_key)
+                    return bundle
+                # Prompt 模板已变化：L2 旧 bundle 失效，回源 SQLite 重建
+                self._l2_delete_quiet(bundle_key)
 
         spec = resolve_bundle_spec(name)
         if spec is None:
@@ -641,6 +700,9 @@ class RuntimeConfigCache:
                 f"缺少必需配置 {missing[0]}（bundle {bundle_key} fail-closed，不取默认值）"
             )
         objs = {key: _object_from_row(rows[key]) for key in spec}
+        if is_persona:
+            # persona bundle 额外纳入 5 个面试 Prompt（版本+真实 sha256），不进入 config_items
+            objs.update(current_prompts)
         bundle = _bundle_from_objects(name, objs)
         try:
             self.l2.set(bundle_key, _bundle_to_cache_payload(bundle), ttl_seconds=self._next_l2_ttl())
@@ -698,4 +760,5 @@ __all__ = [
     "build_l2_cache",
     "compute_bundle_hash",
     "compute_snapshot_hash",
+    "prompt_bundle_objects",
 ]
