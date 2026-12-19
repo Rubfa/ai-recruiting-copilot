@@ -346,7 +346,7 @@ def parse_manifest(text: str, source: str = "<yaml>") -> SkillManifest:
         return SkillManifest.model_validate(data)
     except ManifestError:
         raise
-    except Exception as exc:  # pydantic.ValidationError
+    except Exception as exc:  # pydantic.ValidationError 转为 ManifestError
         skill_name = data.get("name") if isinstance(data.get("name"), str) else "<unknown>"
         errs = getattr(exc, "errors", None)
         field_bits: list[str] = []

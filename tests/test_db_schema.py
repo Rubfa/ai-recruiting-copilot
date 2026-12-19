@@ -273,7 +273,7 @@ def test_config_items_partial_unique_index_and_negative_cases(tmp_path):
             with pytest.raises(sqlite3.IntegrityError):
                 _insert_config(conn, kind="settings", key=bad_key, version=9, current=0)
             conn.rollback()
-        # version >= 1 CHECK
+        # version 必须 >= 1（CHECK 约束）
         with pytest.raises(sqlite3.IntegrityError):
             _insert_config(conn, kind="settings", key="v0", version=0, current=0)
         conn.rollback()
@@ -392,7 +392,7 @@ def test_foreign_keys_enforced_cascade_and_set_null(tmp_path):
                 ("a" * 64, TS),
             )
         conn.rollback()
-        # interview_messages UNIQUE(interview_id, turn_no, role)
+        # interview_messages 唯一约束 UNIQUE(interview_id, turn_no, role)
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO interview_messages(id, interview_id, turn_no, role, content, created_at) "
@@ -401,7 +401,7 @@ def test_foreign_keys_enforced_cascade_and_set_null(tmp_path):
             )
         conn.rollback()
 
-        # 删除 documents → evidence_spans 级联删除；job 删除 → documents.job_id SET NULL
+        # 删除 documents 记录会级联删除 evidence_spans；删除 job 记录会将 documents.job_id 置空（SET NULL）
         conn.execute("DELETE FROM documents WHERE doc_id='doc-1'")
         conn.commit()
         assert conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 0
@@ -540,7 +540,7 @@ def test_interview_reports_hr_decision_terminal_three_values_and_reason_rules(tm
         with pytest.raises(sqlite3.IntegrityError):
             insert_report("iv-d", "淘汰", "   ")
         conn.rollback()
-        # recommendation / average_score CHECK
+        # recommendation 与 average_score 的 CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
             insert_report("iv-f", None, None, rec="unknown")
         conn.rollback()
@@ -608,7 +608,7 @@ def test_remaining_tables_constraints_and_not_null(tmp_path):
     db = tmp_path / "biz.sqlite"
     conn = init_business_schema_sync(db)
     try:
-        # jobs: title NOT NULL、min_degree CHECK、years_required >= 0
+        # jobs 表：title 非空、min_degree CHECK、years_required >= 0
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO jobs(job_id, created_at, updated_at) VALUES ('j1',?,?)", (TS, TS)
@@ -622,7 +622,7 @@ def test_remaining_tables_constraints_and_not_null(tmp_path):
         conn.rollback()
         _seed_job(conn, "j-ok")
 
-        # candidates: degree_level CHECK
+        # candidates 表：degree_level CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO candidates(candidate_id, degree_level, created_at, updated_at) VALUES ('c1','phd',?,?)",
@@ -665,7 +665,7 @@ def test_remaining_tables_constraints_and_not_null(tmp_path):
                 )
             conn.rollback()
 
-        # decision_feedback: decision 四值 CHECK、reason_text NOT NULL 默认空
+        # decision_feedback 表：decision 四值 CHECK、reason_text 非空且默认空串
         for decision in ("通过", "待定", "驳回", "淘汰"):
             conn.execute(
                 "INSERT INTO decision_feedback(feedback_id, decision_id, application_id, run_version, decision, created_at) "
@@ -727,7 +727,7 @@ def test_remaining_tables_constraints_and_not_null(tmp_path):
                 (TS,),
             )
         conn.rollback()
-        # screening_runs legacy CHECK
+        # screening_runs 表：历史遗留字段的 CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO screening_runs(application_id, run_version, status, created_at, updated_at) "
@@ -735,7 +735,7 @@ def test_remaining_tables_constraints_and_not_null(tmp_path):
                 (TS, TS),
             )
         conn.rollback()
-        # match_reports score_status CHECK
+        # match_reports 表：score_status CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO match_reports(application_id, run_version, rerun_count, report_json, score_status, created_at) "

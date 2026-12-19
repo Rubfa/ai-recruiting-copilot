@@ -360,7 +360,7 @@ def test_cliff_invalid_config():
 
 
 # --------------------------------------------------------------------------- #
-# RRF
+# RRF 融合函数测试
 # --------------------------------------------------------------------------- #
 def test_rrf_merge_formula_and_dedupe():
     a = [{"id": "x"}, {"id": "y"}]
@@ -472,7 +472,7 @@ def test_question_set_hash_is_deterministic_and_sensitive():
 
 
 # --------------------------------------------------------------------------- #
-# TurnPlan validator（Mod-06）
+# TurnPlan 校验器（Mod-06）
 # --------------------------------------------------------------------------- #
 def _ctx(**kw) -> TurnValidationContext:
     base = dict(

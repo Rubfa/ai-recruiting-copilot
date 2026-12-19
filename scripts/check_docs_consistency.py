@@ -156,7 +156,7 @@ def main() -> int:
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
 
-        # A / A2
+        # A / A2：禁止残留口径与条件允许检查
         for i, line in enumerate(lines, 1):
             for pat, allowed in FORBIDDEN:
                 if pat in line:
@@ -165,7 +165,7 @@ def main() -> int:
                 if pat in line and not any(k in line for k in allowed):
                     problems.append(f"{rel}:{i}: 旧口径 `{pat}` 未标历史（允许词 {allowed}）→ {line.strip()[:120]}")
 
-        # B
+        # B：必须事实检查
         text = "\n".join(lines)
         for need in REQUIRED.get(rel, []):
             if need not in text:

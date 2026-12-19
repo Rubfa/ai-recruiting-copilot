@@ -39,7 +39,7 @@ def bundle():
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_pyfunc_call(pyfuncitem):  # noqa: ANN001
-    """coroutine test function 用独立事件循环执行，避免引入额外插件依赖。"""
+    """协程测试函数用独立事件循环执行，避免引入额外插件依赖。"""
     func = pyfuncitem.obj
     if not inspect.iscoroutinefunction(func):
         return None

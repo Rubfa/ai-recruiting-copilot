@@ -15,27 +15,27 @@ class ScreeningState(TypedDict, total=False):
     # ---- 输入（运行开始冻结） ----
     application_id: str
     run_version: int
-    job: dict[str, Any]            # JobSpec.model_dump(mode="json")
+    job: dict[str, Any]            # JobSpec.model_dump(mode="json") 序列化结果
     resume_doc_id: str
     resume_text: str               # 直接文本输入（与 resume_path 二选一）
     resume_path: str               # 文件路径输入（txt/md/docx/pdf）
     config_snapshot: dict[str, Any]
     rerun_from: str | None         # 驳回新版本：match_draft | extract_profile
 
-    # ---- ingest_parse ----
+    # ---- ingest_parse 文档解析入库 ----
     parsed: dict[str, Any] | None
     parsed_text: str
     injection_hits: list[str]
 
-    # ---- extract_profile ----
+    # ---- extract_profile 候选人画像抽取 ----
     profile: dict[str, Any] | None
     unverified_fields: list[str]
 
-    # ---- hard_filter ----
+    # ---- hard_filter 学历硬门槛筛选 ----
     hard_gate: dict[str, Any] | None
     bonus: dict[str, Any] | None
 
-    # ---- match / evidence ----
+    # ---- match / evidence 匹配评分与证据回验 ----
     dimensions: list[dict[str, Any]] | None
     repair_attempts: int
     repair_misses: list[dict[str, Any]]
@@ -44,7 +44,7 @@ class ScreeningState(TypedDict, total=False):
     match_prompt_version: str
     match_model: str
 
-    # ---- blue team / reflection ----
+    # ---- blue team / reflection 蓝军复核与反思触发 ----
     blue_review: dict[str, float | None] | None
     blue_note: str
     blue_failed: bool
@@ -53,7 +53,7 @@ class ScreeningState(TypedDict, total=False):
     reflection_unresolved: bool
     route_after_reflection: str
 
-    # ---- aggregate ----
+    # ---- aggregate 聚合得分与准备题单 ----
     match_report: dict[str, Any] | None
     report_saved: bool
     required_gaps: list[str]

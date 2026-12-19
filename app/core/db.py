@@ -487,7 +487,7 @@ class BusinessStore:
         await self._conn.close()
 
     # ------------------------------------------------------------------ #
-    # screening_runs
+    # screening_runs 筛选运行记录表
     # ------------------------------------------------------------------ #
     async def upsert_run(
         self,
@@ -575,7 +575,7 @@ class BusinessStore:
         return [dict(r) for r in await cur.fetchall()]
 
     # ------------------------------------------------------------------ #
-    # match_reports
+    # match_reports 匹配报告表
     # ------------------------------------------------------------------ #
     async def save_match_report(
         self,

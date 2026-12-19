@@ -192,7 +192,7 @@ async def _ingest_parse(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
 
 
 # --------------------------------------------------------------------------- #
-# 2) extract-profile
+# 2) extract-profile 档案抽取技能
 # --------------------------------------------------------------------------- #
 _EXTRACT_SYSTEM = (
     "你是招聘系统的简历结构化抽取器。只输出一个 JSON 对象，不要输出任何解释或 Markdown。"
@@ -687,7 +687,7 @@ async def _blue_team_review(payload: dict[str, Any], ctx: SkillContext) -> Skill
 
 
 # --------------------------------------------------------------------------- #
-# 5) question-gen / supplement-questions
+# 5) question-gen / supplement-questions 出题与补题技能
 # --------------------------------------------------------------------------- #
 _QGEN_SYSTEM = (
     "你是 AI 面试题单生成器。只输出 JSON：{\"questions\": [...]}。每道题必须包含字段："

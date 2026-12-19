@@ -93,7 +93,7 @@ def _parse_docx(path: Path) -> tuple[str, str]:
 
 
 def _parse_pdf(path: Path) -> ParsedDocument:
-    import fitz  # PyMuPDF
+    import fitz  # PyMuPDF：解析 PDF 页面与文本
 
     doc_id = path.stem
     with fitz.open(str(path)) as pdf:

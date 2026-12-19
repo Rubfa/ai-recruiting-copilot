@@ -145,7 +145,7 @@ class ConfigObject:
     kind: str
     logical_key: str
     version: int
-    value: Any  # FrozenDict
+    value: Any  # FrozenDict 不可变字典
     value_json: str
     sha256: str
     schema_version: int = 1
@@ -278,7 +278,7 @@ def _bundle_from_cache_payload(payload: Any) -> FrozenBundle:
 
 
 # --------------------------------------------------------------------------- #
-# RuntimeConfigCache
+# RuntimeConfigCache 运行时配置缓存
 # --------------------------------------------------------------------------- #
 class RuntimeConfigCache:
     """三级配置缓存的读取与失效入口（M0：L1 真实 + L2 NullCache/可注入 + L3 SQLite）。"""

@@ -321,7 +321,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
     registry = deps.registry
     rubric = bundle.rubric
 
-    # ---------------- ingest_parse ----------------
+    # ---------------- ingest_parse 文档解析入库节点 ----------------
     async def ingest_parse(state: ScreeningState) -> dict[str, Any]:
         app = state.get("application_id", "")
         ver = int(state.get("run_version", 1))
@@ -377,7 +377,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "error": None,
         }
 
-    # ---------------- extract_profile ----------------
+    # ---------------- extract_profile 候选人画像抽取节点 ----------------
     async def extract_profile(state: ScreeningState) -> dict[str, Any]:
         payload = {
             "parsed_text": state.get("parsed_text") or "",
@@ -460,7 +460,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- match_draft ----------------
+    # ---------------- match_draft 草拟 11 维匹配评分节点 ----------------
     async def match_draft(state: ScreeningState) -> dict[str, Any]:
         payload = {
             "job": state.get("job") or {},
@@ -604,7 +604,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "evidence_verify",
         }
 
-    # ---------------- aggregate_score ----------------
+    # ---------------- aggregate_score 聚合维度得分与分级节点 ----------------
     async def aggregate_score(state: ScreeningState) -> dict[str, Any]:
         agg = _aggregate_state(deps, state, None, None)
         return {**agg, "phase": "aggregate", "next_action": "blue_team_reflect"}
@@ -976,7 +976,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "persist_and_notify",
         }
 
-    # ---------------- question_gen ----------------
+    # ---------------- question_gen 生成题单节点 ----------------
     async def question_gen(state: ScreeningState) -> dict[str, Any]:
         app = state.get("application_id", "")
         ver = int(state.get("run_version", 1))
@@ -1014,7 +1014,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "question_validate",
         }
 
-    # ---------------- question_validate ----------------
+    # ---------------- question_validate 校验题单节点 ----------------
     async def question_validate(state: ScreeningState) -> dict[str, Any]:
         app = state.get("application_id", "")
         ver = int(state.get("run_version", 1))
@@ -1113,7 +1113,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "question_gen",
         }
 
-    # ---------------- lock_question_set ----------------
+    # ---------------- lock_question_set 题单锁版节点 ----------------
     async def lock_question_set(state: ScreeningState) -> dict[str, Any]:
         app = state.get("application_id", "")
         ver = int(state.get("run_version", 1))

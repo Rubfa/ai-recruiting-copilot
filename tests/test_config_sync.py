@@ -55,7 +55,7 @@ CONFIG_SRC = REPO_ROOT / "config"
 
 
 # --------------------------------------------------------------------------- #
-# helpers
+# 测试辅助函数
 # --------------------------------------------------------------------------- #
 def _copy_config(tmp_path: Path, name: str = "config") -> Path:
     dst = tmp_path / name
@@ -359,7 +359,7 @@ def test_validators_are_importable_and_small_sample_passes():
 
 
 # --------------------------------------------------------------------------- #
-# config_store + RuntimeConfigCache（CFG-01..03 / CFG-12 / CFG-15..20 / CFG-25）
+# config_store + RuntimeConfigCache 缓存契约测试（CFG-01..03 / CFG-12 / CFG-15..20 / CFG-25）
 # --------------------------------------------------------------------------- #
 @pytest.mark.integration
 def test_sync_first_second_change_versions_and_current_rows(tmp_path):

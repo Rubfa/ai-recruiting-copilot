@@ -198,7 +198,7 @@ def _score_answer(answer: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 节点实现（签名统一 (state, bundle) -> partial state dict）
+# 节点实现（统一签名 (state, bundle)，返回局部状态字典）
 # ---------------------------------------------------------------------------
 async def init_interview_node(state: InterviewState, bundle: ConfigBundle) -> dict[str, Any]:
     """初始化：校验 interview_id/persona/题单，冻结 thread_id 与预算。"""

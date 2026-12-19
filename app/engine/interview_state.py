@@ -30,7 +30,7 @@ class InterviewState(TypedDict, total=False):
     hr_decision: dict[str, Any] | None
 
     # ---- 输入（运行开始冻结） ----
-    question_set: dict[str, Any] | None   # QuestionSet.model_dump(mode="json")
+    question_set: dict[str, Any] | None   # QuestionSet.model_dump(mode="json") 序列化结果
     questions: list[dict[str, Any]]       # 归一化题单（[{id, question, dimension_id, ...}]）
 
     # ---- 运行态 ----
@@ -44,15 +44,15 @@ class InterviewState(TypedDict, total=False):
     ending: bool
     total_turns_max: int                  # 总轮次硬上限（init_interview 从配置冻结）
 
-    # ---- analyze_answer ----
+    # ---- analyze_answer 分析回答 ----
     analysis: dict[str, Any] | None
 
-    # ---- plan_turn / validate_turn_plan / fallback_plan ----
+    # ---- plan_turn / validate_turn_plan / fallback_plan 回合规划、校验与兜底 ----
     turn_plan: dict[str, Any] | None       # plan_turn 原始提案
     validated_plan: dict[str, Any] | None  # validate 通过的计划或 fallback 计划
     plan_valid: bool | None
     plan_reasons: list[str]
-    plan_source: str                       # "plan_turn" | "fallback_plan"
+    plan_source: str                       # 计划来源："plan_turn"（原计划）或 "fallback_plan"（兜底计划）
 
     # ---- compose_reply（唯一注入人设风格的位置） ----
     reply: str
@@ -62,19 +62,19 @@ class InterviewState(TypedDict, total=False):
     pending_action: str
     pending_question_id: str | None
     action_history: list[str]             # 每轮生效动作序列（人设无关）
-    answers: list[dict[str, Any]]         # [{turn_no, question_id, answer}]
-    turns: list[dict[str, Any]]           # [{turn_no, question_id, action, answer, reply}]
+    answers: list[dict[str, Any]]         # 回答列表：[{turn_no, question_id, answer}]
+    turns: list[dict[str, Any]]           # 回合列表：[{turn_no, question_id, action, answer, reply}]
 
-    # ---- evaluate_answer / aggregate_dimensions ----
-    question_scores: list[dict[str, Any]]  # [{question_id, score, answer}]
+    # ---- evaluate_answer / aggregate_dimensions 逐题评分与维度聚合 ----
+    question_scores: list[dict[str, Any]]  # 题目得分列表：[{question_id, score, answer}]
     dimensions: dict[str, float | None]
     unexamined_items: list[str]
     scores: list[dict[str, Any]]           # 兼容别名：同 question_scores
 
-    # ---- final_report ----
+    # ---- final_report 终评报告 ----
     final_report: dict[str, Any] | None
 
-    # ---- hr_decide ----
+    # ---- hr_decide HR 终场决策 ----
     hr_pending_rounds: int
     audit: list[dict[str, Any]]
 

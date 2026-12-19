@@ -37,7 +37,7 @@ class Settings:
 
     @property
     def business_db_path(self) -> Path:
-        # sqlite+aiosqlite:///data/recruit.sqlite -> data/recruit.sqlite
+        # 从 sqlite+aiosqlite:///data/recruit.sqlite 解析出本地文件路径 data/recruit.sqlite
         url = self.database_url
         if ":///" in url:
             return Path(url.split(":///", 1)[1])

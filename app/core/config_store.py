@@ -139,7 +139,7 @@ class ItemSyncStatus:
     kind: str
     logical_key: str
     key: str
-    action: str  # inserted | updated | unchanged
+    action: str  # 同步动作：inserted（新插入）/ updated（更新）/ unchanged（未变化）
     version: int
     previous_version: int | None
     sha256: str
