@@ -1,4 +1,4 @@
-"""M1 切片 A：prompts/ 骨架（front-matter、加载器、四个真实可渲染中文模板）。"""
+"""M1 切片 A：prompts/ 骨架（front-matter、加载器、六个真实可渲染中文模板）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,7 +14,14 @@ from app.core.prompts import (
 
 pytestmark = [pytest.mark.m1_contract, pytest.mark.unit]
 
-TEMPLATE_NAMES = ["extract-profile", "match-score", "blue-team-review", "question-gen"]
+TEMPLATE_NAMES = [
+    "extract-profile",
+    "match-score",
+    "blue-team-review",
+    "match-evidence-repair",
+    "question-gen",
+    "question-supplement",
+]
 
 
 def _ctx_for(name: str) -> dict:
@@ -35,6 +42,14 @@ def _ctx_for(name: str) -> dict:
             "initial_scores": {"d01": 7},
             "llm_redacted_text": "姓名：***\n技能：Python\n",
         }
+    if name == "match-evidence-repair":
+        return {
+            "job": {"title": "后端工程师", "must_have": ["Python"]},
+            "rubric_dims": [{"id": "d01", "name": "核心技能匹配"}],
+            "profile_summary": {"skills": {"hard": ["Python"]}},
+            "misses": [{"id": "d01", "score": 7, "gap": "需补证据", "reason": "quote 无法定位"}],
+            "llm_redacted_text": "姓名：***\\n技能：Python\\n",
+        }
     return {
         "job": {"title": "后端工程师", "must_have": ["Python"]},
         "rubric_dims": [{"id": "d01", "name": "核心技能匹配"}],
@@ -44,13 +59,13 @@ def _ctx_for(name: str) -> dict:
         "required_gaps": ["d03"],
         "gap_texts": {"d03": "项目经验不足"},
         "evidence_ids": ["ev:doc:skills:0:10"],
-        "question_round": 0,
-        "previous_errors": [],
+        "question_round": 1 if name == "question-supplement" else 0,
+        "previous_errors": ["题量不足"] if name == "question-supplement" else [],
         "llm_redacted_text": "姓名：***\n技能：Python\n",
     }
 
 
-def test_default_prompts_dir_lists_four_templates() -> None:
+def test_default_prompts_dir_lists_six_templates() -> None:
     loader = PromptLoader()
     names = loader.list_templates()
     assert names == sorted(TEMPLATE_NAMES)
@@ -87,6 +102,8 @@ def test_template_versions_and_changelog_are_exposed() -> None:
     assert loader.prompt_version("match-score") == "match-score@v0.1"
     assert loader.prompt_version("blue-team-review") == "blue-team-review@v0.1"
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
+    assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.1"
+    assert loader.prompt_version("question-supplement") == "question-supplement@v0.1"
 
 
 def test_missing_render_variable_fails_closed() -> None:

@@ -314,6 +314,126 @@ def _print_demo_human(summary: dict[str, Any]) -> None:
     out.write(f"业务库：{summary['db']['business']}\n检查点库：{summary['db']['checkpoint']}\n")
 
 
+DEFAULT_SCREEN_RESUMES = (
+    "tests/fixtures/golden/jd-ai-agent/resumes/res-jd-ai-agent-01.md",
+    "tests/fixtures/golden/jd-ai-agent/resumes/res-jd-ai-agent-05.md",
+    "tests/fixtures/golden/jd-ai-agent/resumes/res-jd-ai-agent-09.md",
+)
+
+
+async def _run_screen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """`recruit screen`：1 个 JD × N 份简历的批量端到端筛选（默认金标 3 份）。"""
+    import tempfile
+
+    from app.core.settings import load_settings
+    from app.engine import ScreeningEngine
+    from app.providers.llm import MockProvider
+    from app.skills import build_registry
+
+    jd_path = Path(args.jd)
+    job = json.loads(jd_path.read_text(encoding="utf-8"))
+    if not isinstance(job, dict):
+        raise ValueError(f"JD 文件顶层必须是对象: {jd_path}")
+
+    resumes: list[str] = list(args.resume) if args.resume else list(DEFAULT_SCREEN_RESUMES)
+    temp_dir: Path | None = None
+    if args.data_dir:
+        data_dir = Path(args.data_dir)
+        if not data_dir.is_absolute():
+            data_dir = Path.cwd() / data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        base = REPO_ROOT / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="screen-", dir=str(base)))
+        data_dir = temp_dir
+    business_db = data_dir / "recruit.sqlite"
+    checkpoint_db = data_dir / "checkpoints.sqlite"
+
+    settings = load_settings()
+    provider = MockProvider()
+    registry = build_registry()
+    results: list[dict[str, Any]] = []
+
+    async with ScreeningEngine(
+        settings,
+        provider=provider,
+        registry=registry,
+        business_db_path=business_db,
+        checkpoint_db_path=checkpoint_db,
+    ) as eng:
+        for idx, resume_path in enumerate(resumes, start=1):
+            stem = Path(resume_path).stem
+            app_id = f"screen-{idx:02d}-{stem}"
+            decision_applied: str | None = None
+            res = await eng.start(app_id, job, resume_path=str(resume_path))
+            gate = (res.interrupt_payload or {}).get("gate") if res.interrupted else None
+            if res.interrupted and gate == "hr_gate":
+                payload: dict[str, Any] = {"decision": args.decision, "reason": args.reason}
+                if args.rerun_from and args.decision == "驳回":
+                    payload["rerun_from"] = args.rerun_from
+                res = await eng.resume(app_id, payload)
+                decision_applied = args.decision
+            sent = await eng.dispatch_notifications()
+            state = res.state or {}
+            mr = state.get("match_report") or {}
+            qs = state.get("question_set") or {}
+            results.append(
+                {
+                    "application_id": app_id,
+                    "resume": str(resume_path),
+                    "thread_id": res.thread_id,
+                    "status": res.status,
+                    "interrupted": res.interrupted,
+                    "total": mr.get("total"),
+                    "score_status": mr.get("score_status"),
+                    "decision_suggestion": mr.get("decision_suggestion"),
+                    "question_set_id": qs.get("id"),
+                    "question_count": len(qs.get("questions") or []),
+                    "question_set_hash": qs.get("hash", ""),
+                    "decision_applied": decision_applied,
+                    "notifications": len(sent or []),
+                }
+            )
+
+    ok = all(
+        r["status"] in TERMINAL_STATUSES
+        or (r["status"] == "awaiting_hr" and args.decision in ("待定", "驳回"))
+        for r in results
+    )
+    summary: dict[str, Any] = {
+        "mode": provider.mode.value,
+        "graph": "scene1:ScreeningGraph",
+        "snapshot_hash": eng.bundle.snapshot.bundle_hash,
+        "registry_calls": list(dict.fromkeys(getattr(registry, "call_log", []))),
+        "job_id": str(job.get("job_id") or ""),
+        "resume_count": len(results),
+        "results": results,
+        "ok": ok,
+        "db": {"business": str(business_db), "checkpoint": str(checkpoint_db)},
+    }
+    if temp_dir is not None:
+        summary["data_dir"] = str(temp_dir)
+    return (0 if ok else 3), summary
+
+
+def _print_screen_human(summary: dict[str, Any]) -> None:
+    out = sys.stdout
+    out.write("=== AI 招聘助手 MVP · screen 批量筛选（Mock LLM 默认，无 Key）===\n")
+    out.write(f"mode={summary.get('mode')}\n")
+    out.write(f"snapshot_hash={summary.get('snapshot_hash')}\n")
+    out.write(f"registry_calls={', '.join(summary.get('registry_calls') or []) or '无'}\n")
+    out.write(f"graph={summary.get('graph')}\n")
+    out.write(f"job_id={summary.get('job_id')}\n")
+    for r in summary.get("results", []):
+        out.write(
+            f"resume={r.get('resume')} app={r.get('application_id')} status={r.get('status')} "
+            f"total={r.get('total')} suggestion={r.get('decision_suggestion')} "
+            f"qset={r.get('question_set_id')} questions={r.get('question_count')}\n"
+        )
+    out.write(f"ok={summary.get('ok')} db={summary.get('db', {}).get('business')}\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recruit",
@@ -335,6 +455,20 @@ def _build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--rerun-from", default=None, choices=("match_draft", "extract_profile"), help="可选：从某阶段重跑")
     demo.add_argument("--data-dir", default=None, help="SQLite 数据目录（省略时在 data/ 下新建临时演示目录，可重复运行）")
     demo.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
+
+    sc = sub.add_parser("screen", help="批量筛选：1 个 JD × N 份简历（默认金标 3 份）端到端运行")
+    sc.add_argument("--jd", default=DEFAULT_JD, help="JD JSON 文件路径（默认金标 jd-ai-agent）")
+    sc.add_argument(
+        "--resume",
+        action="append",
+        default=None,
+        help="简历文件路径（可重复；省略时使用金标 3 份：01/05/09）",
+    )
+    sc.add_argument("--decision", default="通过", choices=DECISIONS, help="HR 挂起时提交的决策（默认 通过）")
+    sc.add_argument("--reason", default="Screen: 证据充分，进入面试", help="HR 决策理由（必填语义）")
+    sc.add_argument("--rerun-from", default=None, choices=("match_draft", "extract_profile"), help="驳回时可选的 Rerun 起点")
+    sc.add_argument("--data-dir", default=None, help="SQLite 数据目录（省略时在 data/ 下新建临时目录）")
+    sc.add_argument("--json", action="store_true", help="输出机器可读 JSON 摘要")
 
     cs = sub.add_parser("config-sync", help="配置同步唯一写入口（先写库 → 后失效 L1/bundle）")
     cs.add_argument("--root", default=None, help="配置目录（默认 CONFIG_DIR 或仓库 config/）")
@@ -373,6 +507,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             vargv.append("--json")
         return int(validate_main(vargv))
+
+    if args.command == "screen":
+        try:
+            code, summary = asyncio.run(_run_screen(args))
+        except Exception as exc:  # noqa: BLE001 - CLI 顶层错误转为退出码与非零证据
+            if args.json:
+                print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+            else:
+                print(f"SCREEN FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"ok": code == 0, **summary}, ensure_ascii=False, indent=2))
+        else:
+            _print_screen_human(summary)
+        return code
 
     if args.command == "demo":
         try:

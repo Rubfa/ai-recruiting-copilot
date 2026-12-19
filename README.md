@@ -6,7 +6,7 @@
 
 **LangGraph 双图编排**（`Scene1Graph` + 按角色 Profile 编译的 `InterviewGraph`，`AsyncSqliteSaver` Checkpointer + `interrupt` 人工门）　｜　**1 Agent Runtime · 多 Skill · RAG · 配置三级缓存**　｜　LLM 只做判断与生成，分数、门槛、预算、校验、回验由代码算
 
-[![Status](https://img.shields.io/badge/status-M0%20signed%20%C2%B7%20M1%20in%20progress-orange)](#当前状态)
+[![Status](https://img.shields.io/badge/status-M0%20signed%20%C2%B7%20M1%20code%20done%20(untested)-orange)](#当前状态)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -23,15 +23,16 @@
 ## 当前状态
 
 > [!IMPORTANT]
-> **2026-12-19：M0-A 已签收（35/35 条 P0 通过，evaluator 窄复核通过）；M1 进行中；M2–M5 未开始。**
-> 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + JSON manifest 驱动注册（7 个 Skill，manifest.json + JSON Schema）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
-> 未实现 / 未验收：FastAPI 服务与前端、真实 LLM / Milvus / MinIO / Redis 接入、M1–M5 功能、`make eval` 真实评测数字、Demo 视频与截图。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
+> **2026-12-19：M0-A 已签收（35/35 条 P0 通过，evaluator 窄复核通过）；M1 代码已完成、未测试/未验收（按用户要求，M1 代码完成后先与评审讨论验收与测试边界，再定测试动作）；M2–M5 未开始。**
+> M0 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + JSON manifest 驱动注册（7 个 Skill，manifest.json + JSON Schema）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L3 + NullCache（L2 Redis 未接）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
+> M1 代码已落地（**未测试、未验收**）：解析器（PDF/DOCX/MD/TXT + 注入检测 + `llm_redacted_text` PII 脱敏视图）、对象存储适配器（MinIO S3 兼容 + 显式本地回退）、真实 OpenAI 兼容 LLM Provider（`httpx` 注入、JSON 修复 ≤2、schema 校验、失败显式报错不静默回退 Mock）、`prompts/` 模板加载器（front-matter 版本 + Jinja2 真实中文初稿，已接入 4 个场景一 Skill + 2 个辅助模板）、证据回验接入脱敏视图（回验切片仍用 `parsed_text` 偏移）、RAG Spike 适配器（Milvus REST 优先、失败显式回退本地种子题库；`config/seed_questions.yaml`；面试鸭参考源默认关闭）、FastAPI 路由（health / jobs / resumes / screenings / decisions / question-sets + 统一错误信封与 `trace_id`）、`app.cli screen`（1 JD × 3 简历端到端）、`scripts/seed_demo.py`、`docker-compose.yml`（Milvus standalone + etcd + MinIO），以及对应测试资产文件（未运行）。
+> 未实现 / 未验收：前端、M2–M5 功能、真实 Redis L2、真实 Milvus / MinIO / 真实 LLM 环境实测、`make eval` 真实评测数字、Demo 视频与截图。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
 
 | 项 | 状态 |
 | --- | --- |
 | 方案（双场景 / 11 维 × 100 分 / 学历 B / 证据闸门 / 人设 E / 面试鸭 A / 飞书 Bot） | 已定稿（Q1–Q5 细节默认值待最终确认） |
 | M0 地基（契约 / 双图 / Skill manifest / Mock 演示 / 金标 / DB schema / 配置缓存 L1+L3） | **M0-A 已签收**（35/35 条 P0 通过；见 `docs/reviews/m0-review-002-recheck.md`） |
-| M1（场景一后端闭环：解析器 / 真实 LLM Provider / Milvus+MinIO / FastAPI） | **进行中 · 未验收** |
+| M1（场景一后端闭环：解析器 / 真实 LLM Provider / Milvus+MinIO / FastAPI） | **代码完成 · 未测试/未验收**（按用户要求先讨论验收与测试边界） |
 | M2–M5（场景二 / 前端 / 评测与飞书 / 交付收口） | **未开始 · 未验收** |
 | 里程碑 | M0 → M5（2026-12-19 → 12-21，12-22 缓冲），见 [里程碑](#里程碑) |
 
@@ -353,7 +354,21 @@ total           = min(100, base_100 + education_bonus)
 
 > [!NOTE]
 > **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
-> **尚未落地**：`make install` / `make up` / `make seed` / `make dev` / `make eval`、`docker-compose.yml`、FastAPI 服务与 `web/` 前端；`make up` 所需的 Milvus / MinIO / Redis 未接入（M0 用本地文件占位与 `NullCache(l2=disabled)`）。完整命令与目标状态见[里程碑](#里程碑)。
+> **M1 代码已落地、未测试/未验收**（按用户要求先讨论验收与测试边界）：`python -m app.cli screen`（1 JD × 3 简历端到端，Mock LLM）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus standalone + etcd + MinIO）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
+> **尚未落地 / 未验收**：`web/` 前端、`make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、`Redis` L2 缓存（`NullCache(l2=disabled)`）、真实 Milvus / MinIO / LLM 环境实测。完整命令与目标状态见[里程碑](#里程碑)。
+
+### M1 已落地 API 路由（代码完成，未测试/未验收）
+
+| 路由 | 说明 |
+| --- | --- |
+| `GET /api/health` | 健康检查（模式、对象存储后端/回退状态；不返回密钥） |
+| `GET/POST /api/jobs` · `GET/PUT/DELETE /api/jobs/{job_id}` | 岗位 CRUD；被 `documents` 引用时删除转为 `archived` |
+| `POST /api/resumes` | multipart 上传简历，`sha256` 幂等（首次 201、重复 200 `idempotent=true`） |
+| `POST /api/screenings` · `GET /api/screenings` · `GET /api/screenings/{application_id}` | 创建筛选（跑到 `hr_gate` 挂起）、列表、快照查询（支持 `run_version`） |
+| `GET /api/screenings/{application_id}/report` · `GET /api/screenings/{application_id}/events` | 匹配报告、事件序列（outbox / hr_decision / run_status / snapshot，非 SSE） |
+| `POST /api/decisions` · `GET /api/decisions` | HR 决策四值 + 非空理由（通过 / 待定 / 驳回 / 淘汰），与 CLI 同一 interrupt/resume 语义 |
+| `GET /api/question-sets/{application_id}` · `GET /api/question-sets/{application_id}/export?format=json\|md` | 题单查询与导出 |
+| 错误信封 | `{"ok": false, "error": {"code", "message", "details"?}, "trace_id"}`，`X-Trace-ID` 透传 |
 
 ### 环境要求
 
@@ -465,12 +480,12 @@ AI_ meeting/
 
 | 目标目录 | M0 实际落地 / 等效映射 | 说明 |
 | --- | --- | --- |
-| `app/api/` | M1 起新增（当前 `app/main.py` 仅转发 CLI 入口 `python -m app.main --help`） | 无 FastAPI 路由可放时不建空目录 |
+| `app/api/` | `app/api/app.py`（FastAPI 适配层：health / jobs / resumes / screenings / decisions / question-sets，统一信封与 `trace_id`）；`app/main.py` 导出 `app` 并保留 CLI 转发 | M1 已落地（代码完成，未测试/未验收） |
 | `app/agent/` | 等效于 `app/engine/interview_graph.py` + `app/engine/interview_state.py` + `app/skills/` | 场景二 12 节点图、人设白名单与「判断节点不读人设」已由 `validate_persona` / `PERSONA_STYLES` / `compose_reply` 承担 |
 | `app/db/` | 等效于 `app/core/db.py`（18 张业务表 DDL / 约束 / 迁移入口：17 张冻结表 + `screening_runs`） | SQLite 访问层单文件承载，避免二次真源 |
 | `config/skills/` | 等效于 `app/skills/manifests/<skill-name>/manifest.json`（7 份，Skill manifest 全 JSON，输入/输出为 JSON Schema，manifest 驱动注册） | manifest 与注册代码同源加载 |
 | `config/personas/` | 等效于 `config/interview.yaml` 的 `personas_whitelist` + `app/engine/interview_graph.py` 的 `PERSONA_STYLES` | M0 只做白名单/风格模板；完整 persona.md 包留 M1 |
-| `prompts/` | M1 才落地（M0 不建空目录；当前 prompt 版本号已随 manifest `prompt_version` 与 `SkillMeta` 输出） | 不制造只有 `.gitkeep` 的空壳 |
+| `prompts/` | `prompts/*.jinja2`（front-matter 含 version/model/changelog，Jinja2 模板 + `app/core/prompts.py` 加载器；4 个场景一模板 + 2 个辅助模板，真实中文初稿） | M1 已落地（代码完成，未测试/未验收） |
 | `app/services/` 下的业务子模块 | 当前 `app/services/` 仅确定性纯函数（`matching` / `retrieval` / `validators` / `ingest`），I/O 编排在 `app/engine/` | 依赖方向保持 `engine → services → domain` |
 
 ## 评测与验收状态
@@ -506,7 +521,7 @@ AI_ meeting/
 | 阶段 · 时间 | 交付物 | 验收信号（目标） | 状态 |
 | --- | --- | --- | --- |
 | M0 规划与地基 · 12-19 上午 | 接口对账清单（`docs/reviews/m0-interface-reconciliation-001.md`）；仓库地基（`pyproject.toml` / `uv.lock` / `.python-version` / `.env.example` / `Makefile`）；金标数据 3 JD × 36 份合成简历（`tests/fixtures/golden/`，`validate_golden --strict` 校验）；Pydantic 领域契约 + 两条 LangGraph 图结构 + AsyncSqliteSaver 跨进程恢复测试；Skill manifest（JSON）驱动注册（7 个）；SQLite 18 表 DDL 与约束（17 张冻结表 + `screening_runs`）；配置三级缓存 L1 + L3 + `NullCache(l2=disabled)` 与 `config-sync`；Mock 演示 CLI（`python -m app.cli demo`） | 计划与 fixtures 落盘；`pytest -o addopts="" -q` 322 passed；demo / config-sync / validate_golden 可跑；**Milvus + MinIO Spike 未做（M0 不接，未验收）** | **M0-A 已签收（35/35 P0 通过，窄复核通过）** |
-| M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `AsyncSqliteSaver`）；解析器；LLM / Mock Provider；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；SQLite / MinIO / Milvus；FastAPI 接口 | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过 | **进行中 · 未验收** |
+| M1 场景一后端闭环 · 12-19 下午–晚 | LangGraph 场景一 `Scene1Graph`（节点 / 条件边 / HR `interrupt` / `AsyncSqliteSaver`）；解析器（含 PII 脱敏视图）；LLM / Mock Provider（真实 Provider fail-closed）；`Scene1Graph` 12 主节点 + 4 辅助（含三路 hard_filter 分支）；`prompts/` 模板接线；对象存储 MinIO/本地回退；RAG Spike 适配器 + 本地种子题库（Milvus 优先、失败显式回退）+ 面试鸭可选参考源；FastAPI 接口；`app.cli screen` 批量筛选；`scripts/seed_demo.py`；`docker-compose.yml` | 命令行对 1 JD × 3 简历端到端产出：结构化画像、11 维评分 + 证据、≥10 题；pytest 通过（待验收阶段执行） | **代码完成 · 未测试/未验收**（按用户要求先讨论验收与测试边界） |
 | M2 场景二后端闭环 · 12-20 上午 | 人设 E 方案（3 角色包、装配器、白名单、锁角快照、独立会话）；LangGraph 场景二 `InterviewGraph`（按角色 Profile 编译、每场独立 `thread_id`、`interrupt` 等回答、Checkpoint 恢复）；有界追问预算；逐题评估；终评报告；SSE | 脚本/接口完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划 / 超额追问的测试通过 | 未开始 |
 | M3 前端 Demo · 12-20 下午–晚 | Vue3 工作台：岗位管理、上传、候选人排行、匹配报告、题库、面试间、评估报告、反馈按钮 | 浏览器实测完整走通两场景；截图 / 录屏素材 | 未开始 |
 | M4 评测与飞轮 + 飞书 · 12-21 上午 | 评测脚本与 `EVAL_REPORT.md`；飞轮反馈检索 + 校准看板；飞书 Bot 事件接入 + 卡片（时间盒 2h，超时降级） | `make eval` 产出指标；注入简历测试通过；飞书卡片发送成功或明确标注未完成 | 未开始 |

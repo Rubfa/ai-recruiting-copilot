@@ -1,0 +1,1455 @@
+"""切片 C：RAG Spike 检索服务（Milvus REST 适配器 + 显式本地种子回退 + 面试鸭可选参考源）。
+
+口径（docs/MODULE_DESIGN.md Mod-03 / Mod-05 / Q5）：
+- 解析、结构化抽取、匹配评分**不得**经过 RAG；RAG 只服务出题参考（kb-search 共享检索）；
+- 向量库主适配器：Milvus 2.4.x standalone（REST API，稠密向量 ANN + pre-filter）；
+  稀疏词法分在同一进程内由同一份 chunk 镜像计算，两路召回后用 ``rrf_merge`` 加权融合，
+  再做确定性重排与 ``cliff_cutoff`` 断崖截断（复用 ``app.services.retrieval`` 纯函数）；
+- Milvus 不可用 / 未配置 / 初始化失败 → 显式回退本地种子适配器 ``LocalSeedVectorStore``，
+  日志与返回结果均携带 ``degraded=True`` 与可读原因，绝不静默假装等价；
+- 种子题库（``config/seed_questions.yaml``）必须带 source / version / status，且入库前通过
+  与生成题同一套 ``validate_question_set`` 校验；检索只返回 status=published；
+- 面试鸭参考源：默认关闭（``MIANSHIYA_ENABLED=false``）；启用后只取标题/标签/难度/链接，
+  绝不读取或存储题解正文；超时 2 秒、最多 5 条、失败跳过并记录原因，不阻塞出题。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Protocol, Sequence
+
+import httpx
+import yaml
+
+from app.core.redaction import redact_text
+from app.domain.enums import QuestionSetStatus
+from app.domain.models import JobSpec, Question, QuestionSet
+from app.services.retrieval import cliff_cutoff, rrf_merge
+from app.services.validators import validate_question_set
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SEED_PATH = REPO_ROOT / "config" / "seed_questions.yaml"
+DEFAULT_COLLECTION = "recruit_knowledge_v1"
+EMBEDDING_DIM = 64
+DEFAULT_RRF_MAX_RESULTS = 10
+DEFAULT_TOP_K = 10
+_MISSING = object()
+
+
+class KnowledgeError(RuntimeError):
+    """知识库检索基础错误。"""
+
+
+class SeedBankError(KnowledgeError):
+    """种子题库非法或未通过统一 validator（fail-closed）。"""
+
+
+class VectorStoreError(KnowledgeError):
+    """向量库适配器不可用或返回非法响应（调用方需显式降级）。"""
+
+
+# --------------------------------------------------------------------------- #
+# 数据结构
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class SeedQuestionRecord:
+    """种子题库单条记录（带来源、版本、状态与统一校验后的题目模型）。"""
+
+    question_id: str
+    question: Question
+    reference_answer: str
+    scoring_rubric: dict[str, str]
+    difficulty: str
+    category: str
+    tags: dict[str, Any]
+    source: str
+    source_question_url: str
+    status: str
+    version: int
+    job_family: str = ""
+
+    def to_question(self) -> Question:
+        return self.question.model_copy(deep=True)
+
+
+@dataclass(frozen=True)
+class ChunkRecord:
+    """可检索 chunk（chunk_id 为幂等主键）。"""
+
+    chunk_id: str
+    doc_id: str
+    doc_type: str
+    source_id: str
+    text: str
+    status: str = "published"
+    question_id: str = ""
+    job_family: str = ""
+    version: int = 1
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "doc_id": self.doc_id,
+            "doc_type": self.doc_type,
+            "source_id": self.source_id,
+            "text": self.text,
+            "status": self.status,
+            "question_id": self.question_id,
+            "job_family": self.job_family,
+            "version": self.version,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class VectorStoreInfo:
+    """检索后端选择事实（谁在用、是否降级、原因）。"""
+
+    backend: str
+    fallback: bool
+    degraded: bool
+    fallback_reason: str = ""
+    collection: str = ""
+    indexed_count: int = 0
+    mianshiya_enabled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "fallback": self.fallback,
+            "degraded": self.degraded,
+            "fallback_reason": self.fallback_reason,
+            "collection": self.collection,
+            "indexed_count": self.indexed_count,
+            "mianshiya_enabled": self.mianshiya_enabled,
+        }
+
+
+@dataclass(frozen=True)
+class ReferenceItem:
+    """出题参考条目（只含标题/标签/难度/链接等安全字段，题库参考另带 source 标识）。"""
+
+    source: str
+    source_question_id: str
+    title: str
+    tags: tuple[str, ...] = ()
+    difficulty: str = ""
+    url: str = ""
+    score: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "source_question_id": self.source_question_id,
+            "title": self.title,
+            "tags": list(self.tags),
+            "difficulty": self.difficulty,
+            "source_question_url": self.url,
+            "score": round(float(self.score), 6),
+        }
+
+
+@dataclass(frozen=True)
+class RetrievalResult:
+    """一次检索的完整结果（含融合、断崖与降级事实）。"""
+
+    query: str
+    hits: list[dict[str, Any]] = field(default_factory=list)
+    backend: str = "local"
+    degraded: bool = False
+    degraded_reason: str = ""
+    cliff: dict[str, Any] = field(default_factory=dict)
+    filters: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query": self.query,
+            "hits": self.hits,
+            "backend": self.backend,
+            "degraded": self.degraded,
+            "degraded_reason": self.degraded_reason,
+            "cliff": self.cliff,
+            "filters": self.filters,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 种子题库加载 + 统一 validator
+# --------------------------------------------------------------------------- #
+def seed_path_default() -> Path:
+    return DEFAULT_SEED_PATH
+
+
+def _load_yaml_mapping(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SeedBankError(f"读取种子题库失败 {path}: {exc}") from exc
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise SeedBankError(f"种子题库 YAML 解析失败 {path}: {redact_text(str(exc))}") from exc
+    if not isinstance(data, dict):
+        raise SeedBankError(f"种子题库顶层必须是 mapping: {path}")
+    return data
+
+
+def _seed_job_spec(records: Sequence[SeedQuestionRecord]) -> JobSpec:
+    """由种子题引用构造校验用岗位（must_have 取全部引用并集）。"""
+    must_have: list[str] = []
+    for rec in records:
+        for ref in rec.question.must_have_refs:
+            if ref not in must_have:
+                must_have.append(ref)
+    if not must_have:
+        must_have = ["通用能力"]
+    return JobSpec(job_id="seed-bank", title="种子题库校验岗位", must_have=must_have)
+
+
+def load_seed_questions(
+    path: str | Path | None = None,
+    *,
+    questions_cfg: Mapping[str, Any] | None = None,
+) -> list[SeedQuestionRecord]:
+    """加载并严格校验种子题库；任何字段缺失/非法/重复或 validator 不通过都抛 SeedBankError。"""
+    seed_path = Path(path) if path is not None else DEFAULT_SEED_PATH
+    data = _load_yaml_mapping(seed_path)
+    items = data.get("questions")
+    if not isinstance(items, list) or not items:
+        raise SeedBankError(f"种子题库缺少非空 questions 列表: {seed_path}")
+
+    cfg: dict[str, Any]
+    if questions_cfg is None:
+        from app.core.config import load_config
+
+        cfg = dict(load_config().questions)
+    else:
+        cfg = dict(questions_cfg)
+
+    records: list[SeedQuestionRecord] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise SeedBankError(f"种子题第 {idx} 条必须是对象")
+        qid = str(item.get("question_id") or "").strip()
+        if not qid:
+            raise SeedBankError(f"种子题第 {idx} 条缺少 question_id")
+        if qid in seen_ids:
+            raise SeedBankError(f"种子题 question_id 重复: {qid}")
+        seen_ids.add(qid)
+        status = str(item.get("status") or "").strip()
+        if status not in ("draft", "published", "retired"):
+            raise SeedBankError(f"种子题 {qid} status 非法: {status!r}（只允许 draft/published/retired）")
+        source = str(item.get("source") or "").strip()
+        if not source:
+            raise SeedBankError(f"种子题 {qid} 缺少 source")
+        version = item.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise SeedBankError(f"种子题 {qid} version 必须为正整数")
+        question_text = item.get("question")
+        if not isinstance(question_text, str) or not question_text.strip():
+            raise SeedBankError(f"种子题 {qid} question 为空")
+        rubric = item.get("scoring_rubric")
+        if not isinstance(rubric, dict) or not all(
+            isinstance(rubric.get(k), str) and rubric.get(k, "").strip()
+            for k in ("excellent", "pass", "fail")
+        ):
+            raise SeedBankError(f"种子题 {qid} scoring_rubric 必须含非空 excellent/pass/fail")
+        reference_answer = item.get("reference_answer")
+        if not isinstance(reference_answer, str) or not reference_answer.strip():
+            raise SeedBankError(f"种子题 {qid} reference_answer 为空")
+        tags = item.get("tags")
+        if not isinstance(tags, dict):
+            raise SeedBankError(f"种子题 {qid} tags 必须是对象")
+        job_families = tags.get("job_family") or []
+        if isinstance(job_families, str):
+            job_families = [job_families]
+        if not isinstance(job_families, list):
+            raise SeedBankError(f"种子题 {qid} tags.job_family 必须是数组")
+        try:
+            question = Question.model_validate(
+                {
+                    "id": qid,
+                    "question": question_text,
+                    "category": item.get("category"),
+                    "why_this_candidate": item.get("why_this_candidate", ""),
+                    "assess_points": item.get("assess_points", []),
+                    "difficulty": item.get("difficulty"),
+                    "anchors": item.get("anchors"),
+                    "follow_ups": item.get("follow_ups", []),
+                    "reference_answer_outline": reference_answer,
+                    "must_have_refs": item.get("must_have_refs", []),
+                    "target_gaps": item.get("target_gaps", []),
+                    "resume_refs": item.get("resume_refs", []),
+                    "evidence_refs": item.get("evidence_refs", []),
+                    "source_question_id": str(item.get("source_question_id") or qid),
+                    "source_question_url": str(item.get("source_question_url") or ""),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - Pydantic 校验错误统一转 SeedBankError
+            raise SeedBankError(f"种子题 {qid} 字段不合法: {redact_text(str(exc))}") from exc
+        records.append(
+            SeedQuestionRecord(
+                question_id=qid,
+                question=question,
+                reference_answer=reference_answer,
+                scoring_rubric=dict(rubric),
+                difficulty=str(item.get("difficulty") or ""),
+                category=str(item.get("category") or ""),
+                tags=dict(tags),
+                source=source,
+                source_question_url=str(item.get("source_question_url") or ""),
+                status=status,
+                version=int(version),
+                job_family=str(job_families[0]) if job_families else "",
+            )
+        )
+
+    # 与生成题同一套 validator：用种子全集（仅 published）构造题单做确定性校验
+    published = [r for r in records if r.status == "published"]
+    if published:
+        job = _seed_job_spec(published)
+        qset = QuestionSet(
+            id="seed-bank",
+            job_id=job.job_id,
+            version=1,
+            status=QuestionSetStatus.PUBLISHED,
+            questions=[r.question for r in published],
+            coverage_json={
+                "must_have": {m: [] for m in job.must_have},
+                "gaps": {},
+            },
+            config_snapshot={"source": "seed_questions.yaml"},
+        )
+        known = {e for r in published for e in r.question.evidence_refs}
+        result = validate_question_set(qset, job, cfg, required_gaps=[], known_evidence_ids=known)
+        if not result.passed:
+            raise SeedBankError("种子题库未通过统一题单 validator: " + "；".join(result.errors))
+    return records
+
+
+def seed_records_to_chunks(records: Sequence[SeedQuestionRecord]) -> list[ChunkRecord]:
+    """种子题 → 检索 chunk（仅含题面、考察点、参考答案要点与标签；不含 PII）。"""
+    chunks: list[ChunkRecord] = []
+    for rec in records:
+        q = rec.question
+        parts = [
+            q.question,
+            "考察点：" + "；".join(q.assess_points),
+            "参考答案要点：" + rec.reference_answer,
+            "标签：" + "、".join(str(t) for t in (rec.tags.get("skills") or [])),
+        ]
+        text = "\n".join(p for p in parts if p.strip())
+        chunks.append(
+            ChunkRecord(
+                chunk_id=f"seed:{rec.question_id}",
+                doc_id=f"doc:{rec.question_id}",
+                doc_type="question",
+                source_id=rec.source,
+                text=text,
+                status=rec.status,
+                question_id=rec.question_id,
+                job_family=rec.job_family,
+                version=rec.version,
+                metadata={
+                    "title": q.question,
+                    "tags": rec.tags,
+                    "difficulty": rec.difficulty,
+                    "category": rec.category,
+                    "source_question_id": rec.question_id,
+                    "source_question_url": rec.source_question_url,
+                    "must_have_refs": list(q.must_have_refs),
+                },
+            )
+        )
+    return chunks
+
+
+# --------------------------------------------------------------------------- #
+# 确定性嵌入 / 稀疏词法（零外部模型依赖，用于本地回退与候选重排）
+# --------------------------------------------------------------------------- #
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9_+#.\-]*", re.IGNORECASE)
+
+
+def _tokens(text: str) -> list[str]:
+    """轻量 token 化：英文/数字词 + CJK 单字与二元组（不依赖分词模型）。"""
+    lowered = text.lower()
+    toks = _WORD_RE.findall(lowered)
+    cjk = [ch for ch in lowered if "\u4e00" <= ch <= "\u9fff"]
+    toks.extend(cjk)
+    toks.extend(cjk[i] + cjk[i + 1] for i in range(len(cjk) - 1))
+    return toks
+
+
+def dense_embed(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
+    """哈希投影的确定性稠密向量（L2 归一化；仅本地适配器使用，不冒充 BGE-M3）。"""
+    vec = [0.0] * dim
+    for tok in _tokens(text):
+        digest = hashlib.md5(tok.encode("utf-8")).digest()
+        idx = int.from_bytes(digest[:4], "big") % dim
+        sign = 1.0 if digest[4] % 2 == 0 else -1.0
+        vec[idx] += sign
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [round(v / norm, 8) for v in vec]
+
+
+def sparse_weights(text: str) -> dict[str, float]:
+    """稀疏词法权重（词频 L2 归一化）。"""
+    counts: dict[str, float] = {}
+    for tok in _tokens(text):
+        counts[tok] = counts.get(tok, 0.0) + 1.0
+    norm = math.sqrt(sum(v * v for v in counts.values())) or 1.0
+    return {k: round(v / norm, 8) for k, v in counts.items()}
+
+
+def cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b):
+        return 0.0
+    return float(sum(x * y for x, y in zip(a, b)))
+
+
+def sparse_dot(a: Mapping[str, float], b: Mapping[str, float]) -> float:
+    if len(a) > len(b):
+        a, b = b, a
+    return float(sum(v * b.get(k, 0.0) for k, v in a.items()))
+
+
+def _lexical_overlap(query: str, text: str) -> float:
+    """查询与文档的确定性词法重合率（0–1），作为重排特征。"""
+    qa = set(_tokens(query))
+    tb = set(_tokens(text))
+    if not qa or not tb:
+        return 0.0
+    return len(qa & tb) / len(qa)
+
+
+# --------------------------------------------------------------------------- #
+# 过滤与融合（本地与 Milvus 共用）
+# --------------------------------------------------------------------------- #
+def _filter_values(value: Any) -> set[str]:
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {str(v) for v in value if str(v)}
+    return {str(value)}
+
+
+def matches_filters(chunk: ChunkRecord, filters: Mapping[str, Any] | None) -> bool:
+    """pre-filter：question 文档默认只允许 status=published；支持 doc_type/status/job_family/skills。"""
+    filters = filters or {}
+    if chunk.doc_type == "question" and chunk.status != "published":
+        return False
+    for key, val in filters.items():
+        if val is None or val == "" or val == []:
+            continue
+        allowed = _filter_values(val)
+        if key == "doc_type":
+            if chunk.doc_type not in allowed:
+                return False
+        elif key == "status":
+            if chunk.status not in allowed:
+                return False
+        elif key == "question_id":
+            if chunk.question_id not in allowed:
+                return False
+        elif key == "job_family":
+            # 岗位族为软过滤：记录未标注 job_family 也保留，避免误伤跨族题
+            if chunk.job_family and chunk.job_family not in allowed:
+                return False
+        elif key == "skills":
+            tags = chunk.metadata.get("tags") or {}
+            skills = tags.get("skills") if isinstance(tags, dict) else None
+            have = {str(s) for s in (skills or [])}
+            if have and not (have & allowed):
+                return False
+        else:
+            meta_val = chunk.metadata.get(key)
+            if meta_val is None or str(meta_val) not in allowed:
+                return False
+    return True
+
+
+def _rag_params(rag_cfg: Mapping[str, Any] | None) -> tuple[dict[str, float], int, dict[str, Any]]:
+    cfg = dict(rag_cfg or {})
+    weights_raw = cfg.get("weights") or {}
+    dense_w = float(weights_raw.get("dense", 0.5))
+    sparse_w = float(weights_raw.get("sparse", 0.5))
+    if dense_w < 0 or sparse_w < 0 or dense_w + sparse_w <= 0:
+        raise KnowledgeError("rag.weights 非法：需非负且合计 > 0")
+    rrf_k = int(cfg.get("rrf_k", 60))
+    cliff_cfg = dict(cfg.get("cliff") or {})
+    return {"dense": dense_w, "sparse": sparse_w}, rrf_k, cliff_cfg
+
+
+def _fuse_rankings(
+    *,
+    query: str,
+    dense_ranked: list[dict[str, Any]],
+    sparse_ranked: list[dict[str, Any]],
+    rag_cfg: Mapping[str, Any] | None,
+    max_results: int = DEFAULT_RRF_MAX_RESULTS,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """加权 RRF 融合 → 确定性重排（归一化到 0–1）→ 断崖截断。"""
+    weights, rrf_k, cliff_cfg = _rag_params(rag_cfg)
+    merged = rrf_merge(
+        [dense_ranked, sparse_ranked],
+        [weights["dense"], weights["sparse"]],
+        rrf_k=rrf_k,
+        max_results=max_results,
+        id_key="chunk_id",
+    )
+    max_rrf = (weights["dense"] + weights["sparse"]) / (rrf_k + 1)
+    for item in merged:
+        norm = float(item.get("rrf_score", 0.0)) / max_rrf if max_rrf > 0 else 0.0
+        lex = _lexical_overlap(query, str(item.get("text", "")))
+        item["dense_score"] = round(float(item.get("dense_score", 0.0)), 6)
+        item["sparse_score"] = round(float(item.get("sparse_score", 0.0)), 6)
+        item["rerank_score"] = round(0.85 * norm + 0.15 * lex, 6)
+        item["score"] = item["rerank_score"]
+    cliff = cliff_cutoff(merged, cliff_cfg)
+    meta = {
+        "cutoff_at": cliff.cutoff_at,
+        "reason": cliff.reason,
+        "rrf_k": rrf_k,
+        "weights": weights,
+        "candidate_count": len(merged),
+        "kept": len(cliff.kept),
+    }
+    return cliff.kept, meta
+
+
+# --------------------------------------------------------------------------- #
+# 本地种子适配器（显式回退，不冒充 Milvus/BGE-M3）
+# --------------------------------------------------------------------------- #
+class LocalSeedVectorStore:
+    """本地种子题库适配器：确定性哈希嵌入 + 稀疏词法 + RRF + 断崖。"""
+
+    backend = "local_seed"
+
+    def __init__(self, chunks: Iterable[ChunkRecord] | None = None) -> None:
+        self._chunks: dict[str, ChunkRecord] = {}
+        self._dense: dict[str, list[float]] = {}
+        self._sparse: dict[str, dict[str, float]] = {}
+        self._indexed_versions: dict[str, int] = {}
+        if chunks is not None:
+            self.index_docs(list(chunks))
+
+    @property
+    def indexed_count(self) -> int:
+        return len(self._chunks)
+
+    def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
+        """幂等 upsert：同 chunk_id 且内容/版本一致则不重复写；返回写入统计。"""
+        inserted = 0
+        updated = 0
+        unchanged = 0
+        for chunk in chunks:
+            prev = self._chunks.get(chunk.chunk_id)
+            if prev is not None and prev == chunk:
+                unchanged += 1
+                continue
+            if prev is None:
+                inserted += 1
+            else:
+                updated += 1
+            self._chunks[chunk.chunk_id] = chunk
+            self._dense[chunk.chunk_id] = dense_embed(chunk.text)
+            self._sparse[chunk.chunk_id] = sparse_weights(chunk.text)
+            self._indexed_versions[chunk.chunk_id] = chunk.version
+        return {
+            "backend": self.backend,
+            "inserted": inserted,
+            "updated": updated,
+            "unchanged": unchanged,
+            "total": len(self._chunks),
+        }
+
+    def index_seed_bank(
+        self,
+        path: str | Path | None = None,
+        *,
+        records: Sequence[SeedQuestionRecord] | None = None,
+    ) -> dict[str, Any]:
+        recs = list(records) if records is not None else load_seed_questions(path)
+        return self.index_docs(seed_records_to_chunks(recs))
+
+    def search(
+        self,
+        query: str,
+        *,
+        filters: Mapping[str, Any] | None = None,
+        top_k: int = DEFAULT_TOP_K,
+        rag_cfg: Mapping[str, Any] | None = None,
+        degraded_reason: str = "使用本地种子适配器（确定性强但非 Milvus/BGE-M3 等价能力）",
+        backend: str | None = None,
+    ) -> RetrievalResult:
+        return self._search_impl(
+            query,
+            filters=filters,
+            top_k=top_k,
+            rag_cfg=rag_cfg,
+            degraded_reason=degraded_reason,
+            backend=backend or self.backend,
+        )
+
+    def _search_impl(
+        self,
+        query: str,
+        *,
+        filters: Mapping[str, Any] | None,
+        top_k: int,
+        rag_cfg: Mapping[str, Any] | None,
+        degraded_reason: str,
+        backend: str,
+        extra_dense: list[dict[str, Any]] | None = None,
+    ) -> RetrievalResult:
+        if not query or not query.strip():
+            raise KnowledgeError("检索 query 不能为空")
+        top_k = max(1, int(top_k))
+        candidate_ids = [cid for cid, chunk in self._chunks.items() if matches_filters(chunk, filters)]
+        q_dense = dense_embed(query)
+        q_sparse = sparse_weights(query)
+
+        dense_ranked: list[dict[str, Any]] = []
+        if extra_dense:
+            dense_ranked = [dict(d) for d in extra_dense if d.get("chunk_id") in set(candidate_ids)]
+        if not dense_ranked:
+            scored: list[tuple[float, str]] = []
+            for cid in candidate_ids:
+                scored.append((cosine(q_dense, self._dense[cid]), cid))
+            scored.sort(key=lambda t: (-t[0], t[1]))
+            dense_ranked = [
+                {**self._chunks[cid].to_dict(), "dense_score": score}
+                for score, cid in scored
+            ]
+
+        sparse_scored: list[tuple[float, str]] = []
+        for cid in candidate_ids:
+            sparse_scored.append((sparse_dot(q_sparse, self._sparse[cid]), cid))
+        sparse_scored.sort(key=lambda t: (-t[0], t[1]))
+        sparse_by_id: dict[str, float] = {cid: score for score, cid in sparse_scored}
+        sparse_ranked: list[dict[str, Any]] = []
+        for score, cid in sparse_scored:
+            if score <= 0:
+                continue
+            sparse_ranked.append({**self._chunks[cid].to_dict(), "sparse_score": score})
+
+        # 稠密候选缺失的 chunk 用本地稀疏分补齐（用于融合展示）
+        seen_dense = {d["chunk_id"] for d in dense_ranked}
+        for cid in candidate_ids:
+            if cid not in seen_dense:
+                dense_ranked.append({**self._chunks[cid].to_dict(), "dense_score": 0.0})
+        for item in dense_ranked:
+            item["sparse_score"] = sparse_by_id.get(item["chunk_id"], 0.0)
+
+        max_results = max(top_k * 2, DEFAULT_RRF_MAX_RESULTS)
+        kept, cliff_meta = _fuse_rankings(
+            query=query,
+            dense_ranked=dense_ranked,
+            sparse_ranked=sparse_ranked,
+            rag_cfg=rag_cfg,
+            max_results=max_results,
+        )
+        hits = kept[:top_k]
+        return RetrievalResult(
+            query=query,
+            hits=hits,
+            backend=backend,
+            degraded=degraded_reason != "",
+            degraded_reason=degraded_reason,
+            cliff=cliff_meta,
+            filters=dict(filters or {}),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Milvus 2.4.x REST 适配器（稠密 ANN + pre-filter；稀疏词法由本地镜像计算）
+# --------------------------------------------------------------------------- #
+class MilvusVectorStore:
+    """Milvus 2.4.x REST 适配器（httpx；无需 pymilvus）。
+
+    说明（诚实口径）：
+    - 本适配器通过 Milvus REST API 做集合管理与稠密 ANN 检索（pre-filter 下推）；
+    - 稀疏词法路在进程内对同一批 chunk 镜像计算，随后与稠密路做加权 RRF + 断崖；
+      这样在 M1 Spike 时间盒内避免引入 pymilvus / sparse 索引配置的重依赖；
+    - 任何 HTTP/协议/集合错误都抛 ``VectorStoreError``（带状态码与响应片段），由上层显式降级。
+    """
+
+    backend = "milvus"
+
+    def __init__(
+        self,
+        uri: str,
+        *,
+        collection: str = DEFAULT_COLLECTION,
+        dim: int = EMBEDDING_DIM,
+        timeout: float = 10.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        if not uri or not uri.strip():
+            raise VectorStoreError("MilvusVectorStore 需要非空 MILVUS_URI")
+        self.uri = uri.rstrip("/")
+        self.collection = collection
+        self.dim = dim
+        self._client = client or httpx.Client(base_url=self.uri, timeout=timeout)
+        self._owns_client = client is None
+        self._mirror: dict[str, ChunkRecord] = {}
+        self._mirror_dense: dict[str, list[float]] = {}
+        self._mirror_sparse: dict[str, dict[str, float]] = {}
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    # ---- 底层 REST 调用 ----
+    def _post(self, path: str, payload: dict[str, Any]) -> Any:
+        try:
+            resp = self._client.post(path, json=payload)
+        except httpx.HTTPError as exc:
+            raise VectorStoreError(f"Milvus 请求失败 {path}: {type(exc).__name__}: {redact_text(str(exc))}") from exc
+        if resp.status_code >= 400:
+            raise VectorStoreError(
+                f"Milvus HTTP {resp.status_code} {path}: {redact_text(resp.text[:200])}"
+            )
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise VectorStoreError(f"Milvus 响应非 JSON {path}: {redact_text(resp.text[:200])}") from exc
+        if isinstance(body, dict) and int(body.get("code", 0) or 0) != 0:
+            raise VectorStoreError(
+                f"Milvus 返回错误 code={body.get('code')} message={redact_text(str(body.get('message', ''))[:200])}"
+            )
+        return body.get("data") if isinstance(body, dict) else body
+
+    def health(self) -> bool:
+        self._post("/v2/vectordb/collections/list", {})
+        return True
+
+    def has_collection(self) -> bool:
+        data = self._post("/v2/vectordb/collections/has", {"collectionName": self.collection})
+        if isinstance(data, dict):
+            return bool(data.get("has"))
+        return bool(data)
+
+    def ensure_collection(self) -> None:
+        if self.has_collection():
+            return
+        payload = {
+            "collectionName": self.collection,
+            "schema": {
+                "autoId": False,
+                "enableDynamicField": True,
+                "fields": [
+                    {"fieldName": "chunk_id", "dataType": "VarChar", "isPrimaryKey": True, "maxLength": 128},
+                    {"fieldName": "dense_vector", "dataType": "FloatVector", "dim": self.dim},
+                    {"fieldName": "text", "dataType": "VarChar", "maxLength": 16384},
+                    {"fieldName": "doc_type", "dataType": "VarChar", "maxLength": 32},
+                    {"fieldName": "status", "dataType": "VarChar", "maxLength": 16},
+                    {"fieldName": "question_id", "dataType": "VarChar", "maxLength": 128},
+                    {"fieldName": "job_family", "dataType": "VarChar", "maxLength": 64},
+                    {"fieldName": "doc_json", "dataType": "VarChar", "maxLength": 16384},
+                ],
+            },
+            "indexParams": [
+                {
+                    "metricType": "COSINE",
+                    "fieldName": "dense_vector",
+                    "indexName": "dense_idx",
+                    "params": {"index_type": "AUTOINDEX", "nlist": 128},
+                }
+            ],
+        }
+        self._post("/v2/vectordb/collections/create", payload)
+        logger.info("Milvus 集合已创建 collection=%s dim=%s", self.collection, self.dim)
+
+    def _row_of(self, chunk: ChunkRecord) -> dict[str, Any]:
+        return {
+            "chunk_id": chunk.chunk_id,
+            "dense_vector": dense_embed(chunk.text, self.dim),
+            "text": chunk.text[:16000],
+            "doc_type": chunk.doc_type,
+            "status": chunk.status,
+            "question_id": chunk.question_id,
+            "job_family": chunk.job_family,
+            "doc_json": json.dumps(chunk.to_dict(), ensure_ascii=False, sort_keys=True)[:16000],
+        }
+
+    def _parse_row(self, raw: Mapping[str, Any]) -> ChunkRecord:
+        if "doc_json" in raw and isinstance(raw.get("doc_json"), str):
+            try:
+                obj = json.loads(raw["doc_json"])
+                if isinstance(obj, dict) and obj.get("chunk_id"):
+                    return ChunkRecord(
+                        chunk_id=str(obj["chunk_id"]),
+                        doc_id=str(obj.get("doc_id", "")),
+                        doc_type=str(obj.get("doc_type", "")),
+                        source_id=str(obj.get("source_id", "")),
+                        text=str(obj.get("text", "")),
+                        status=str(obj.get("status", "")),
+                        question_id=str(obj.get("question_id", "")),
+                        job_family=str(obj.get("job_family", "")),
+                        version=int(obj.get("version", 1)),
+                        metadata=dict(obj.get("metadata") or {}),
+                    )
+            except (ValueError, TypeError):
+                pass
+        return ChunkRecord(
+            chunk_id=str(raw.get("chunk_id", "")),
+            doc_id=str(raw.get("doc_id", "")),
+            doc_type=str(raw.get("doc_type", "")),
+            source_id=str(raw.get("source_id", "")),
+            text=str(raw.get("text", "")),
+            status=str(raw.get("status", "")),
+            question_id=str(raw.get("question_id", "")),
+            job_family=str(raw.get("job_family", "")),
+            version=int(raw.get("version", 1)),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+
+    def load_mirror(self) -> int:
+        """从 Milvus 拉取全部 chunk 到本地镜像，用于稀疏词法路与结果字段补全。"""
+        data = self._post(
+            "/v2/vectordb/entities/query",
+            {
+                "collectionName": self.collection,
+                "filter": 'doc_type in ["question","knowledge","jd"]',
+                "outputFields": ["chunk_id", "doc_json"],
+                "limit": 1000,
+            },
+        )
+        rows = data if isinstance(data, list) else (data or {}).get("records", []) if isinstance(data, dict) else []
+        mirror: dict[str, ChunkRecord] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            chunk = self._parse_row(row)
+            if chunk.chunk_id:
+                mirror[chunk.chunk_id] = chunk
+        self._mirror = mirror
+        self._mirror_dense = {cid: dense_embed(c.text, self.dim) for cid, c in mirror.items()}
+        self._mirror_sparse = {cid: sparse_weights(c.text) for cid, c in mirror.items()}
+        return len(mirror)
+
+    def _parse_search_ids(self, data: Any) -> list[str]:
+        rows: list[Any]
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            rows = data[0]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+        ids: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cid = row.get("chunk_id") or (row.get("entity") or {}).get("chunk_id") or row.get("id")
+            if cid:
+                ids.append(str(cid))
+        return ids
+
+    def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
+        """幂等 upsert：按 chunk_id 先删后插（delete+insert 在集合内原子性有限，失败抛错交由上层降级）。"""
+        items = list(chunks)
+        if not items:
+            return {"backend": self.backend, "inserted": 0, "updated": 0, "unchanged": 0, "total": len(self._mirror)}
+        self.ensure_collection()
+        ids = [c.chunk_id for c in items]
+        inserted = 0
+        unchanged = 0
+        new_items: list[ChunkRecord] = []
+        for chunk in items:
+            prev = self._mirror.get(chunk.chunk_id)
+            if prev is not None and prev == chunk:
+                unchanged += 1
+                continue
+            new_items.append(chunk)
+        if not new_items:
+            return {"backend": self.backend, "inserted": 0, "updated": 0, "unchanged": unchanged, "total": len(self._mirror)}
+        filter_expr = "chunk_id in [" + ",".join(json.dumps(i, ensure_ascii=False) for i in ids) + "]"
+        self._post("/v2/vectordb/entities/delete", {"collectionName": self.collection, "filter": filter_expr})
+        rows = [self._row_of(c) for c in new_items]
+        self._post("/v2/vectordb/entities/insert", {"collectionName": self.collection, "data": rows})
+        inserted = len(new_items)
+        for chunk in new_items:
+            self._mirror[chunk.chunk_id] = chunk
+            self._mirror_dense[chunk.chunk_id] = dense_embed(chunk.text, self.dim)
+            self._mirror_sparse[chunk.chunk_id] = sparse_weights(chunk.text)
+        return {
+            "backend": self.backend,
+            "inserted": inserted,
+            "updated": 0,
+            "unchanged": unchanged,
+            "total": len(self._mirror),
+        }
+
+    def index_seed_bank(
+        self,
+        path: str | Path | None = None,
+        *,
+        records: Sequence[SeedQuestionRecord] | None = None,
+    ) -> dict[str, Any]:
+        recs = list(records) if records is not None else load_seed_questions(path)
+        return self.index_docs(seed_records_to_chunks(recs))
+
+    def _build_filter_expr(self, filters: Mapping[str, Any] | None) -> str:
+        clauses: list[str] = []
+        filters = filters or {}
+        if filters.get("doc_type"):
+            vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["doc_type"])))
+            clauses.append(f"doc_type in [{vals}]")
+        if filters.get("status"):
+            vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["status"])))
+            clauses.append(f"status in [{vals}]")
+        else:
+            # question 文档只允许 published：其余文档类型不受限
+            clauses.append('(doc_type != "question" or status == "published")')
+        if filters.get("question_id"):
+            vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["question_id"])))
+            clauses.append(f"question_id in [{vals}]")
+        if filters.get("job_family"):
+            vals = ", ".join(json.dumps(v, ensure_ascii=False) for v in sorted(_filter_values(filters["job_family"])))
+            clauses.append(f'(job_family == "" or job_family in [{vals}])')
+        return " and ".join(clauses) or 'chunk_id != ""'
+
+    def search(
+        self,
+        query: str,
+        *,
+        filters: Mapping[str, Any] | None = None,
+        top_k: int = DEFAULT_TOP_K,
+        rag_cfg: Mapping[str, Any] | None = None,
+    ) -> RetrievalResult:
+        if not query or not query.strip():
+            raise KnowledgeError("检索 query 不能为空")
+        top_k = max(1, int(top_k))
+        expr = self._build_filter_expr(filters)
+        data = self._post(
+            "/v2/vectordb/entities/search",
+            {
+                "collectionName": self.collection,
+                "data": [dense_embed(query, self.dim)],
+                "annsField": "dense_vector",
+                "limit": max(top_k * 3, 20),
+                "filter": expr,
+                "outputFields": ["chunk_id", "doc_json"],
+            },
+        )
+        dense_ids = self._parse_search_ids(data)
+        # 稀疏路：本地镜像按同一 filter 过滤后打分（镜像缺失时显式告警，不伪造结果）
+        candidate_ids = [cid for cid, chunk in self._mirror.items() if matches_filters(chunk, filters)]
+        q_sparse = sparse_weights(query)
+        sparse_scored = sorted(
+            ((sparse_dot(q_sparse, self._mirror_sparse[cid]), cid) for cid in candidate_ids),
+            key=lambda t: (-t[0], t[1]),
+        )
+        dense_seen: set[str] = set()
+        dense_ranked: list[dict[str, Any]] = []
+        for rank, cid in enumerate(dense_ids):
+            if cid in dense_seen or cid not in self._mirror:
+                continue
+            dense_seen.add(cid)
+            dense_ranked.append({**self._mirror[cid].to_dict(), "dense_score": round(1.0 / (rank + 1), 6)})
+        sparse_ranked = [
+            {**self._mirror[cid].to_dict(), "sparse_score": round(score, 6)}
+            for score, cid in sparse_scored
+            if score > 0
+        ]
+        local_view = LocalSeedVectorStore()
+        local_view._chunks = dict(self._mirror)
+        local_view._dense = dict(self._mirror_dense)
+        local_view._sparse = dict(self._mirror_sparse)
+        return local_view._search_impl(
+            query,
+            filters=filters,
+            top_k=top_k,
+            rag_cfg=rag_cfg,
+            degraded_reason="",
+            backend="milvus",
+            extra_dense=dense_ranked,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 检索服务（运行期显式降级）+ 构建工厂
+# --------------------------------------------------------------------------- #
+class KnowledgeRetriever:
+    """运行期检索入口：优先主适配器；运行期失败时显式回退本地并标记 degraded。"""
+
+    def __init__(
+        self,
+        primary: Any,
+        local: LocalSeedVectorStore,
+        info: VectorStoreInfo,
+        *,
+        rag_cfg: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.primary = primary
+        self.local = local
+        self.info = info
+        self.rag_cfg = dict(rag_cfg or {})
+
+    def search(
+        self,
+        query: str,
+        *,
+        filters: Mapping[str, Any] | None = None,
+        top_k: int = DEFAULT_TOP_K,
+        rag_cfg: Mapping[str, Any] | None = None,
+    ) -> RetrievalResult:
+        cfg = rag_cfg if rag_cfg is not None else self.rag_cfg
+        if self.primary is not None and not self.info.fallback:
+            try:
+                result = self.primary.search(query, filters=filters, top_k=top_k, rag_cfg=cfg)
+                return RetrievalResult(
+                    query=result.query,
+                    hits=result.hits,
+                    backend="milvus",
+                    degraded=False,
+                    degraded_reason="",
+                    cliff=result.cliff,
+                    filters=result.filters,
+                )
+            except Exception as exc:  # noqa: BLE001 - 运行期降级必须可见且不阻断主线
+                reason = f"Milvus 检索失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+                logger.warning("kb-search degraded=true reason=%s", reason)
+                fallback = self.local.search(
+                    query, filters=filters, top_k=top_k, rag_cfg=cfg, degraded_reason=reason, backend="local_seed"
+                )
+                fallback.degraded_reason = reason
+                return fallback
+        reason = self.info.fallback_reason or "主向量库未启用，使用本地种子适配器（显式降级）"
+        logger.warning("kb-search degraded=true backend=local_seed reason=%s", reason)
+        return self.local.search(
+            query, filters=filters, top_k=top_k, rag_cfg=cfg, degraded_reason=reason, backend="local_seed"
+        )
+
+    def index_seed_bank(
+        self,
+        path: str | Path | None = None,
+        *,
+        records: Sequence[SeedQuestionRecord] | None = None,
+    ) -> dict[str, Any]:
+        recs = list(records) if records is not None else load_seed_questions(path)
+        local_stats = self.local.index_docs(seed_records_to_chunks(recs))
+        if self.primary is not None and not self.info.fallback:
+            try:
+                stats = self.primary.index_seed_bank(path, records=recs)
+                stats["fallback"] = False
+                stats["degraded"] = False
+                return stats
+            except Exception as exc:  # noqa: BLE001 - 索引失败显式回退并记录
+                reason = f"Milvus 索引失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+                logger.warning("kb-search index degraded=true reason=%s", reason)
+                self.info = VectorStoreInfo(
+                    backend="local_seed",
+                    fallback=True,
+                    degraded=True,
+                    fallback_reason=reason,
+                    collection=self.info.collection,
+                    indexed_count=local_stats.get("total", 0),
+                    mianshiya_enabled=self.info.mianshiya_enabled,
+                )
+                result = dict(local_stats)
+                result.update({"fallback": True, "degraded": True, "fallback_reason": reason})
+                return result
+        result = dict(local_stats)
+        result.update(
+            {
+                "fallback": True,
+                "degraded": True,
+                "fallback_reason": self.info.fallback_reason,
+                "backend": "local_seed",
+                "total": self.local.indexed_count,
+            }
+        )
+        return result
+
+
+def _load_rag_cfg(settings: Any | None = None) -> dict[str, Any]:
+    try:
+        from app.core.config import load_config
+
+        cfg_root = getattr(settings, "config_dir", None) if settings is not None else None
+        bundle = load_config(cfg_root)
+        rag = bundle.settings.get("rag") if isinstance(bundle.settings, dict) else None
+        return dict(rag) if isinstance(rag, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - 配置加载失败退回保底参数并记录
+        logger.warning("加载 rag 配置失败，使用保底参数: %s", redact_text(str(exc)))
+        return {"weights": {"dense": 0.5, "sparse": 0.5}, "rrf_k": 60, "cliff": {}}
+
+
+def build_knowledge_retriever(
+    settings: Any | None = None,
+    *,
+    seed_path: str | Path | None = None,
+    rag_cfg: Mapping[str, Any] | None = None,
+    client: httpx.Client | None = None,
+    records: Sequence[SeedQuestionRecord] | None = None,
+) -> tuple[KnowledgeRetriever, VectorStoreInfo]:
+    """构建检索服务：配置了 MILVUS_URI 则尝试 Milvus（失败显式回退），否则本地种子适配器。"""
+    if settings is None:
+        from app.core.settings import load_settings
+
+        settings = load_settings()
+    cfg = dict(rag_cfg) if rag_cfg is not None else _load_rag_cfg(settings)
+    recs = list(records) if records is not None else load_seed_questions(seed_path)
+    local = LocalSeedVectorStore(seed_records_to_chunks(recs))
+    milvus_uri = getattr(settings, "milvus_uri", None)
+    collection = getattr(settings, "milvus_collection", DEFAULT_COLLECTION) or DEFAULT_COLLECTION
+    mianshiya_enabled = bool(getattr(settings, "mianshiya_enabled", False))
+
+    if not milvus_uri:
+        reason = "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）"
+        logger.warning("kb-search backend=local_seed fallback=true degraded=true reason=%s", reason)
+        info = VectorStoreInfo(
+            backend="local_seed",
+            fallback=True,
+            degraded=True,
+            fallback_reason=reason,
+            collection=collection,
+            indexed_count=local.indexed_count,
+            mianshiya_enabled=mianshiya_enabled,
+        )
+        return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
+
+    try:
+        primary = MilvusVectorStore(milvus_uri, collection=collection, client=client)
+        primary.health()
+        primary.ensure_collection()
+        primary.load_mirror()
+        primary.index_seed_bank(seed_path, records=recs)
+        primary.load_mirror()
+        logger.info(
+            "kb-search backend=milvus fallback=false degraded=false collection=%s indexed=%s",
+            collection,
+            len(primary._mirror),  # noqa: SLF001 - 读取适配器镜像计数用于状态汇报
+        )
+        info = VectorStoreInfo(
+            backend="milvus",
+            fallback=False,
+            degraded=False,
+            fallback_reason="",
+            collection=collection,
+            indexed_count=len(primary._mirror),  # noqa: SLF001
+            mianshiya_enabled=mianshiya_enabled,
+        )
+        return KnowledgeRetriever(primary, local, info, rag_cfg=cfg), info
+    except Exception as exc:  # noqa: BLE001 - 初始化失败必须显式回退并记录原因
+        reason = f"Milvus 初始化失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        logger.warning("kb-search backend=local_seed fallback=true degraded=true reason=%s", reason)
+        info = VectorStoreInfo(
+            backend="local_seed",
+            fallback=True,
+            degraded=True,
+            fallback_reason=reason,
+            collection=collection,
+            indexed_count=local.indexed_count,
+            mianshiya_enabled=mianshiya_enabled,
+        )
+        return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
+
+
+# --------------------------------------------------------------------------- #
+# 出题参考源：本地题库（默认）+ 面试鸭（可选，默认关闭，只取标题/标签/难度/链接）
+# --------------------------------------------------------------------------- #
+class QuestionReferenceSource(Protocol):
+    def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]: ...
+
+
+class LocalBankReferenceSource:
+    """本地已入库（status=published）题目的参考方向（来自检索服务 hits）。"""
+
+    def __init__(self, retriever: KnowledgeRetriever) -> None:
+        self.retriever = retriever
+
+    def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]:
+        result = self.retriever.search(
+            query,
+            filters={"doc_type": "question", "status": "published"},
+            top_k=max(1, min(int(limit), 5)),
+        )
+        items: list[ReferenceItem] = []
+        for hit in result.hits:
+            meta = dict(hit.get("metadata") or {})
+            title = str(meta.get("title") or hit.get("text", "").splitlines()[0][:200])
+            tags_obj = meta.get("tags") or {}
+            raw_tags = tags_obj.get("skills") if isinstance(tags_obj, dict) else []
+            items.append(
+                ReferenceItem(
+                    source="seed_bank",
+                    source_question_id=str(hit.get("question_id") or ""),
+                    title=title,
+                    tags=tuple(str(t) for t in (raw_tags or [])),
+                    difficulty=str(meta.get("difficulty") or ""),
+                    url=str(meta.get("source_question_url") or ""),
+                    score=float(hit.get("score", 0.0)),
+                )
+            )
+        return items[:limit]
+
+
+class MianshiyaSource:
+    """面试鸭只读参考源 A 方案：默认关闭；只取标题/标签/难度/链接，绝不读取题解正文。"""
+
+    # 白名单字段：只允许从响应中抽取标题、标签、难度、链接；题解/答案/解析类字段一律丢弃
+    _ALLOWED_TITLE_KEYS = ("title", "question", "questionTitle", "name")
+    _ALLOWED_TAG_KEYS = ("tags", "tagList", "tagNames", "label")
+    _ALLOWED_DIFFICULTY_KEYS = ("difficulty", "level", "difficultyLevel")
+    _ALLOWED_ID_KEYS = ("questionId", "id", "question_id", "uuid")
+    _ALLOWED_URL_KEYS = ("url", "link", "questionUrl", "href")
+
+    def __init__(
+        self,
+        base_url: str = "https://www.mianshiya.com",
+        *,
+        timeout_seconds: float = 2.0,
+        max_results: int = 5,
+        enabled: bool = False,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = max(0.1, float(timeout_seconds))
+        self.max_results = max(1, min(int(max_results), 5))
+        self.enabled = bool(enabled)
+        self._client = client
+        self.last_error: str = ""
+
+    def _headers(self) -> dict[str, str]:
+        return {"Accept": "application/json", "User-Agent": "ai-recruiting-copilot/0.1 (+reference-only)"}
+
+    def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]:
+        if not self.enabled:
+            return []
+        if not query or not query.strip():
+            return []
+        cap = max(1, min(int(limit), self.max_results, 5))
+        params = {"keyword": query.strip()[:100], "pageSize": cap, "pageNum": 1}
+        try:
+            if self._client is not None:
+                resp = self._client.get(
+                    f"{self.base_url}/api/question/search", params=params, timeout=self.timeout_seconds, headers=self._headers()
+                )
+            else:
+                with httpx.Client(timeout=self.timeout_seconds, headers=self._headers()) as client:
+                    resp = client.get(f"{self.base_url}/api/question/search", params=params)
+        except httpx.TimeoutException:
+            self._fail("请求超时（>%.1fs），已跳过面试鸭参考源" % self.timeout_seconds)
+            return []
+        except httpx.HTTPError as exc:
+            self._fail(f"网络错误 {type(exc).__name__}: {redact_text(str(exc))[:120]}，已跳过面试鸭参考源")
+            return []
+        if resp.status_code >= 400:
+            self._fail(f"HTTP {resp.status_code}，已跳过面试鸭参考源")
+            return []
+        try:
+            payload = resp.json()
+        except ValueError:
+            self._fail("响应非 JSON，已跳过面试鸭参考源")
+            return []
+        if isinstance(payload, dict) and payload.get("code") not in (None, 0, 200, "0", "200"):
+            if str(payload.get("code")) == "40102":
+                self._fail("接口返回 40102（权限不足），已跳过面试鸭参考源")
+                return []
+            self._fail(f"接口返回非成功码 {payload.get('code')}，已跳过面试鸭参考源")
+            return []
+        records = self._extract_records(payload)
+        out: list[ReferenceItem] = []
+        for rec in records:
+            if len(out) >= cap:
+                break
+            item = self._extract_item(rec)
+            if item is not None:
+                out.append(item)
+        return out
+
+    def _fail(self, reason: str) -> None:
+        self.last_error = reason
+        logger.warning("mianshiya 参考源降级跳过: %s", reason)
+
+    def _extract_records(self, payload: Any) -> list[dict[str, Any]]:
+        if isinstance(payload, list):
+            return [r for r in payload if isinstance(r, dict)]
+        if not isinstance(payload, dict):
+            return []
+        data = payload.get("data")
+        if isinstance(data, list):
+            return [r for r in data if isinstance(r, dict)]
+        if isinstance(data, dict):
+            for key in ("records", "list", "items", "rows", "questions"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [r for r in val if isinstance(r, dict)]
+        for key in ("records", "list", "items", "questions"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        return []
+
+    def _extract_item(self, rec: Mapping[str, Any]) -> ReferenceItem | None:
+        title = ""
+        for key in self._ALLOWED_TITLE_KEYS:
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                title = val.strip()[:200]
+                break
+        if not title:
+            return None
+        raw_tags: list[str] = []
+        for key in self._ALLOWED_TAG_KEYS:
+            val = rec.get(key)
+            if isinstance(val, list):
+                for t in val:
+                    if isinstance(t, str) and t.strip():
+                        raw_tags.append(t.strip()[:40])
+                    elif isinstance(t, dict):
+                        name = t.get("name") or t.get("title") or t.get("tagName")
+                        if isinstance(name, str) and name.strip():
+                            raw_tags.append(name.strip()[:40])
+                break
+            if isinstance(val, str) and val.strip():
+                raw_tags = [s.strip()[:40] for s in re.split(r"[,，、]", val) if s.strip()]
+                break
+        difficulty = ""
+        for key in self._ALLOWED_DIFFICULTY_KEYS:
+            val = rec.get(key)
+            if isinstance(val, (str, int)) and str(val).strip():
+                difficulty = str(val).strip()[:20]
+                break
+        qid = ""
+        for key in self._ALLOWED_ID_KEYS:
+            val = rec.get(key)
+            if isinstance(val, (str, int)) and str(val).strip():
+                qid = str(val).strip()[:80]
+                break
+        url = ""
+        for key in self._ALLOWED_URL_KEYS:
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                url = val.strip()[:500]
+                break
+        if not url and qid:
+            url = f"{self.base_url}/question/{qid}"
+        return ReferenceItem(
+            source="mianshiya",
+            source_question_id=qid or f"mianshiya-{abs(hash(title)) % 10**8}",
+            title=title,
+            tags=tuple(dict.fromkeys(raw_tags))[:8],
+            difficulty=difficulty,
+            url=url,
+            score=0.0,
+        )
+
+
+class CompositeReferenceSource:
+    """本地题库（必选）+ 面试鸭（可选，失败跳过不阻断）。"""
+
+    def __init__(self, local: QuestionReferenceSource, mianshiya: MianshiyaSource | None = None) -> None:
+        self.local = local
+        self.mianshiya = mianshiya
+
+    def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]:
+        cap = max(1, min(int(limit), 5))
+        local_items = self.local.search(query, limit=cap)
+        extra: list[ReferenceItem] = []
+        if self.mianshiya is not None and self.mianshiya.enabled:
+            try:
+                extra = self.mianshiya.search(query, limit=cap)
+            except Exception as exc:  # noqa: BLE001 - 面试鸭失败必须跳过，不阻断主线
+                logger.warning("mianshiya 参考源异常跳过: %s", redact_text(str(exc))[:160])
+                extra = []
+        seen = {(i.source, i.source_question_id) for i in local_items}
+        merged = list(local_items)
+        for item in extra:
+            key = (item.source, item.source_question_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+        return merged[:cap]
+
+
+def build_reference_source(
+    settings: Any | None = None,
+    *,
+    retriever: KnowledgeRetriever | None = None,
+    client: httpx.Client | None = None,
+) -> tuple[CompositeReferenceSource, dict[str, Any]]:
+    """构造出题参考源：本地题库默认；面试鸭仅当 MIANSHIYA_ENABLED=true 才启用。"""
+    if settings is None:
+        from app.core.settings import load_settings
+
+        settings = load_settings()
+    if retriever is None:
+        retriever, _ = build_knowledge_retriever(settings)
+    local = LocalBankReferenceSource(retriever)
+    enabled = bool(getattr(settings, "mianshiya_enabled", False))
+    timeout = float(getattr(settings, "mianshiya_timeout_seconds", 2.0) or 2.0)
+    max_results = int(getattr(settings, "mianshiya_max_results", 5) or 5)
+    base_url = str(getattr(settings, "mianshiya_base_url", "https://www.mianshiya.com") or "")
+    mianshiya = MianshiyaSource(
+        base_url,
+        timeout_seconds=timeout,
+        max_results=max_results,
+        enabled=enabled,
+        client=client,
+    ) if enabled else None
+    info = {
+        "local_bank": True,
+        "mianshiya_enabled": enabled,
+        "mianshiya_timeout_seconds": timeout,
+        "mianshiya_max_results": max(1, min(max_results, 5)),
+    }
+    if enabled:
+        logger.info("reference_source mianshiya=enabled timeout=%.1fs max_results=%s（只取标题/标签/难度/链接）", timeout, info["mianshiya_max_results"])
+    else:
+        logger.info("reference_source mianshiya=disabled（默认关闭，仅使用本地题库）")
+    return CompositeReferenceSource(local, mianshiya), info
+
+
+# --------------------------------------------------------------------------- #
+# 供 question-gen 节点调用的轻量入口（失败不阻断出题，但记录显式原因）
+# --------------------------------------------------------------------------- #
+def build_reference_query(job: Mapping[str, Any] | None, required_gaps: Iterable[str] = (), gap_texts: Mapping[str, Any] | None = None) -> str:
+    job = job or {}
+    parts: list[str] = [str(job.get("title") or ""), str(job.get("domain") or "")]
+    parts.extend(str(m) for m in (job.get("must_have") or []))
+    parts.extend(str(g) for g in required_gaps)
+    if gap_texts:
+        parts.extend(str(v) for v in gap_texts.values())
+    return " ".join(p for p in parts if p).strip()[:500]
+
+
+def reference_hits_for_question(
+    *,
+    job: Mapping[str, Any] | None,
+    required_gaps: Iterable[str] = (),
+    gap_texts: Mapping[str, Any] | None = None,
+    settings: Any | None = None,
+    limit: int = 5,
+    retriever: KnowledgeRetriever | None = None,
+    source: QuestionReferenceSource | None = None,
+) -> list[dict[str, Any]]:
+    """构造出题参考命中（仅安全字段）；任何失败返回空并记录 warning，不阻断出题。"""
+    try:
+        query = build_reference_query(job, required_gaps, gap_texts)
+        if not query:
+            return []
+        if settings is None:
+            from app.core.settings import load_settings
+
+            settings = load_settings()
+        if retriever is None:
+            retriever, _ = build_knowledge_retriever(settings)
+        if source is None:
+            source, _ = build_reference_source(settings, retriever=retriever)
+        items = source.search(query, limit=limit)
+        return [item.to_dict() for item in items]
+    except Exception as exc:  # noqa: BLE001 - 参考检索失败不阻断出题
+        logger.warning("kb-search 参考检索失败，降级为空参考: %s", redact_text(str(exc))[:200])
+        return []

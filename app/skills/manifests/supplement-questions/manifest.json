@@ -62,6 +62,17 @@
         "items": {
           "type": "string"
         }
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端从 parsed_text 生成）"
+      },
+      "reference_hits": {
+        "type": "array",
+        "description": "kb-search 出题参考命中（仅安全字段：source/source_question_id/title/tags/difficulty/source_question_url）；为空表示无参考、自研新题",
+        "items": {
+          "type": "object"
+        }
       }
     }
   },

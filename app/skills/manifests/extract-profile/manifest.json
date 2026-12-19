@@ -34,6 +34,10 @@
         "items": {
           "type": "string"
         }
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端从 parsed_text 生成）"
       }
     }
   },

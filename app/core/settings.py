@@ -70,6 +70,13 @@ class Settings:
     minio_secret_key: str | None = field(default=None, repr=False)
     minio_bucket: str = "recruit"
     minio_secure: bool = False
+    # ---- M1 切片 C：RAG Spike（Milvus REST）与面试鸭可选参考源（默认关闭）----
+    milvus_uri: str | None = None
+    milvus_collection: str = "recruit_knowledge_v1"
+    mianshiya_enabled: bool = False
+    mianshiya_base_url: str = "https://www.mianshiya.com"
+    mianshiya_timeout_seconds: float = 2.0
+    mianshiya_max_results: int = 5
 
     @property
     def business_db_path(self) -> Path:
@@ -108,4 +115,11 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         minio_secret_key=os.environ.get("MINIO_SECRET_KEY") or None,
         minio_bucket=os.environ.get("MINIO_BUCKET") or "recruit",
         minio_secure=(os.environ.get("MINIO_SECURE") or "").strip().lower() in ("1", "true", "yes"),
+        milvus_uri=os.environ.get("MILVUS_URI") or None,
+        milvus_collection=os.environ.get("MILVUS_COLLECTION") or "recruit_knowledge_v1",
+        mianshiya_enabled=(os.environ.get("MIANSHIYA_ENABLED") or "false").strip().lower()
+        in ("1", "true", "yes"),
+        mianshiya_base_url=os.environ.get("MIANSHIYA_BASE_URL") or "https://www.mianshiya.com",
+        mianshiya_timeout_seconds=_env_float("MIANSHIYA_TIMEOUT_SECONDS") or 2.0,
+        mianshiya_max_results=_env_int("MIANSHIYA_MAX_RESULTS") or 5,
     )

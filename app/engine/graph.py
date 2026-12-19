@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,6 +73,7 @@ from app.domain.models import (
 )
 from app.engine.state import ScreeningState
 from app.providers.llm import LLMProvider
+from app.services.knowledge import reference_hits_for_question
 from app.services.matching import (
     build_match_report,
     education_bonus,
@@ -84,6 +86,8 @@ from app.services.validators import (
     validate_question_set,
 )
 from app.skills.base import SkillContext, SkillRegistry
+
+logger = logging.getLogger(__name__)
 
 # 16 节点冻结清单（顺序与文档一致）
 SCENE1_MAIN_NODES: tuple[str, ...] = (
@@ -214,16 +218,30 @@ def _parse_hr_decision(raw: Any) -> tuple[HRDecision, str, RerunFrom | None, str
 
 
 def _verify_and_downgrade(
-    dims: list[dict[str, Any]], parsed_text: str, doc_id: str, flags: list[str]
+    dims: list[dict[str, Any]],
+    parsed_text: str,
+    doc_id: str,
+    flags: list[str],
+    redacted_text: str | None = None,
 ) -> list[dict[str, Any]]:
-    """把未命中/空 quote 的维度按 core 属性降级（核心维不给分，可选维强制 0 分空引用）。"""
+    """把未命中/空 quote 的维度按 core 属性降级（核心维不给分，可选维强制 0 分空引用）。
+
+    ``redacted_text`` 为等长脱敏视图：LLM 引用的带掩码片段先在该视图定位、再切回原文。
+    """
     for d in dims:
         status = d.get("status")
         quote = str(d.get("quote") or "")
         if status == "scored":
-            span = verify_evidence(parsed_text, quote, doc_id, field=f"dim:{d['id']}") if quote.strip() else None
+            span = (
+                verify_evidence(
+                    parsed_text, quote, doc_id, field=f"dim:{d['id']}", redacted_text=redacted_text
+                )
+                if quote.strip()
+                else None
+            )
             if span is not None:
                 d["span"] = span.model_dump(mode="json")
+                d["quote"] = span.quote
             else:
                 if bool(d.get("core", True)):
                     d["status"] = "insufficient_evidence"
@@ -333,6 +351,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 **base,
                 "parsed": state.get("parsed"),
                 "parsed_text": state.get("parsed_text") or "",
+                "llm_redacted_text": state.get("llm_redacted_text") or "",
                 "injection_hits": list(state.get("injection_hits") or []),
                 "error": None,
             }
@@ -353,6 +372,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "error": err,
                 "parsed": None,
                 "parsed_text": "",
+                "llm_redacted_text": "",
                 "terminal_payload": {"error": err},
             }
         d = res.data or {}
@@ -366,6 +386,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "error": err,
                 "parsed": d.get("parsed_document"),
                 "parsed_text": parsed_text,
+                "llm_redacted_text": str(d.get("llm_redacted_text") or ""),
                 "injection_hits": hits,
                 "terminal_payload": {"error": err},
             }
@@ -373,6 +394,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             **base,
             "parsed": d.get("parsed_document"),
             "parsed_text": parsed_text,
+            "llm_redacted_text": str(d.get("llm_redacted_text") or ""),
             "injection_hits": hits,
             "error": None,
         }
@@ -381,6 +403,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
     async def extract_profile(state: ScreeningState) -> dict[str, Any]:
         payload = {
             "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
             "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",
             "injection_hits": list(state.get("injection_hits") or []),
         }
@@ -465,6 +488,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
         }
         res = await registry.invoke("match-score", payload, _ctx(deps, state, "match_draft"))
@@ -493,6 +517,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
     # ---------------- evidence_verify（确定性回验 + 有界降级） ----------------
     async def evidence_verify(state: ScreeningState) -> dict[str, Any]:
         parsed_text = state.get("parsed_text") or ""
+        redacted_text = state.get("llm_redacted_text") or ""
         doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
         dims = [dict(d) for d in (state.get("dimensions") or [])]
         flags = list(state.get("evidence_flags") or [])
@@ -502,12 +527,19 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             quote = str(d.get("quote") or "")
             if status == "scored":
                 span = (
-                    verify_evidence(parsed_text, quote, doc_id, field=f"dim:{d['id']}")
+                    verify_evidence(
+                        parsed_text,
+                        quote,
+                        doc_id,
+                        field=f"dim:{d['id']}",
+                        redacted_text=redacted_text or None,
+                    )
                     if quote.strip()
                     else None
                 )
                 if span is not None:
                     d["span"] = span.model_dump(mode="json")
+                    d["quote"] = span.quote
                 else:
                     d["span"] = None
                     misses.append(
@@ -575,6 +607,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
             "misses": misses,
         }
@@ -617,6 +650,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
             "initial": initial,
         }
@@ -658,6 +692,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 {
                     "job": state.get("job") or {},
                     "parsed_text": state.get("parsed_text") or "",
+                    "llm_redacted_text": state.get("llm_redacted_text") or "",
                     "profile": state.get("profile") or {},
                 },
                 _ctx(deps, state, "blue_team_reflect"),
@@ -665,7 +700,13 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             if res2.ok:
                 new_dims = [dict(x) for x in (res2.data or {}).get("dimensions") or []]
                 doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
-                new_dims = _verify_and_downgrade(new_dims, state.get("parsed_text") or "", doc_id, flags)
+                new_dims = _verify_and_downgrade(
+                    new_dims,
+                    state.get("parsed_text") or "",
+                    doc_id,
+                    flags,
+                    redacted_text=state.get("llm_redacted_text") or None,
+                )
                 rec = ReflectionResult(
                     initial=initial,
                     review=review,
@@ -982,9 +1023,20 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         ver = int(state.get("run_version", 1))
         round_no = int(state.get("question_round", 0))
         set_id = f"qs:{app}:v{ver}"
+        try:
+            ref_hits = reference_hits_for_question(
+                job=state.get("job") or {},
+                required_gaps=list(state.get("required_gaps") or []),
+                gap_texts=dict(state.get("gap_texts") or {}),
+                limit=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - 参考命中失败不得阻塞出题
+            logger.warning("question_gen 参考题库命中失败，按无参考出题: %s", redact_text(f"{type(exc).__name__}: {exc}"))
+            ref_hits = []
         payload = {
             "job": state.get("job") or {},
             "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
             "required_gaps": list(state.get("required_gaps") or []),
             "gap_texts": dict(state.get("gap_texts") or {}),
             "evidence_ids": list(state.get("evidence_ids") or []),
@@ -993,6 +1045,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "set_version": round_no + 1,
             "config_snapshot": state.get("config_snapshot") or config_snapshot_dict(bundle),
             "previous_errors": list(state.get("previous_errors") or []),
+            "reference_hits": ref_hits,
         }
         skill_name = "question-gen" if round_no == 0 else "supplement-questions"
         res = await registry.invoke(skill_name, payload, _ctx(deps, state, "question_gen"))

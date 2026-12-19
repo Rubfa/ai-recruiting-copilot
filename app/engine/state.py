@@ -25,6 +25,7 @@ class ScreeningState(TypedDict, total=False):
     # ---- ingest_parse 文档解析入库 ----
     parsed: dict[str, Any] | None
     parsed_text: str
+    llm_redacted_text: str        # 与 parsed_text 等长的 PII 脱敏视图（仅作 LLM 输入）
     injection_hits: list[str]
 
     # ---- extract_profile 候选人画像抽取 ----

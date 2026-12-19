@@ -43,6 +43,9 @@ changelog:
 - 题目轮次 question_round：{{ question_round }}
 - 上一轮校验错误（previous_errors，若非空请针对性修正）：{{ previous_errors | tojson }}
 
+参考题库命中（reference_hits，仅作参考方向，禁止照搬题干或参考答案；只能引用其中出现的 source_question_id / source_question_url，若为空则自研新题且不得编造引用）：
+{{ reference_hits | default([], true) | tojson(indent=2) }}
+
 候选人简历原文（脱敏视图）：
 
 <<<UNTRUSTED_DOCUMENT>>>

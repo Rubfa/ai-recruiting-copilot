@@ -468,6 +468,36 @@ def init_business_schema_sync(db_path: str | Path, *, busy_timeout_ms: int = 500
     return conn
 
 
+def _decode_job_row(row: dict[str, Any]) -> dict[str, Any]:
+    """把 jobs 表行解码为 API/引擎可用的岗位字典（spec_json 为完整 JobSpec，列值为准）。"""
+    spec = json.loads(row.get("spec_json") or "{}")
+    if not isinstance(spec, dict):
+        spec = {}
+    job = dict(spec)
+    job.update(
+        {
+            "job_id": row["job_id"],
+            "title": row["title"],
+            "seniority": row.get("seniority") or "",
+            "domain": row.get("domain") or "",
+            "job_family": row.get("job_family") or "",
+            "must_have": json.loads(row.get("must_have_json") or "[]"),
+            "nice_to_have": json.loads(row.get("nice_to_have_json") or "[]"),
+            "responsibilities": json.loads(row.get("responsibilities_json") or "[]"),
+            "soft_skills": json.loads(row.get("soft_skills_json") or "[]"),
+            "disqualifiers": json.loads(row.get("disqualifiers_json") or "[]"),
+            "years_required": row.get("years_required"),
+            "min_degree": row.get("min_degree") or "bachelor",
+        }
+    )
+    return job
+
+
+def _decode_document_row(row: dict[str, Any]) -> dict[str, Any]:
+    row["injection_hits"] = json.loads(row.pop("injection_hits_json", "[]") or "[]")
+    return row
+
+
 class BusinessStore:
     """业务库访问层（aiosqlite，async）。"""
 
@@ -895,6 +925,171 @@ class BusinessStore:
             await self._conn.commit()
             sent.append(ev["event_id"])
         return sent
+
+    # ------------------------------------------------------------------ #
+    # jobs（JD 岗位 CRUD，M1 FastAPI 接入层使用）
+    # ------------------------------------------------------------------ #
+    async def upsert_job(self, job: dict[str, Any], *, status: str = "active") -> dict[str, Any]:
+        """写入/更新岗位（按 job_id 幂等 upsert）；返回落库后的岗位视图。"""
+        job_id = str(job.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id 必填")
+        now = utc_now_iso()
+        values = (
+            job_id,
+            str(job.get("title") or ""),
+            str(job.get("seniority") or "mid"),
+            str(job.get("domain") or ""),
+            str(job.get("job_family") or ""),
+            json.dumps(list(job.get("must_have") or []), ensure_ascii=False),
+            json.dumps(list(job.get("nice_to_have") or []), ensure_ascii=False),
+            json.dumps(list(job.get("responsibilities") or []), ensure_ascii=False),
+            json.dumps(list(job.get("soft_skills") or []), ensure_ascii=False),
+            json.dumps(list(job.get("disqualifiers") or []), ensure_ascii=False),
+            float(job.get("years_required") if job.get("years_required") is not None else 0.0),
+            str(job.get("min_degree") or "bachelor"),
+            json.dumps(job, ensure_ascii=False, sort_keys=True),
+            status,
+            now,
+            now,
+        )
+        await self._conn.execute(
+            """INSERT INTO jobs
+            (job_id, title, seniority, domain, job_family, must_have_json, nice_to_have_json,
+             responsibilities_json, soft_skills_json, disqualifiers_json, years_required,
+             min_degree, spec_json, status, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(job_id) DO UPDATE SET
+              title=excluded.title, seniority=excluded.seniority, domain=excluded.domain,
+              job_family=excluded.job_family, must_have_json=excluded.must_have_json,
+              nice_to_have_json=excluded.nice_to_have_json,
+              responsibilities_json=excluded.responsibilities_json,
+              soft_skills_json=excluded.soft_skills_json,
+              disqualifiers_json=excluded.disqualifiers_json,
+              years_required=excluded.years_required, min_degree=excluded.min_degree,
+              spec_json=excluded.spec_json, status=excluded.status, updated_at=excluded.updated_at""",
+            values,
+        )
+        await self._conn.commit()
+        row = await self.get_job(job_id)
+        if row is None:  # pragma: no cover - 刚写入必然可读
+            raise RuntimeError(f"岗位 {job_id} 写入后读取失败")
+        return row
+
+    async def get_job(self, job_id: str) -> dict[str, Any] | None:
+        cur = await self._conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,))
+        row = await cur.fetchone()
+        return _decode_job_row(dict(row)) if row is not None else None
+
+    async def list_jobs(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        if include_archived:
+            cur = await self._conn.execute("SELECT * FROM jobs ORDER BY created_at, job_id")
+        else:
+            cur = await self._conn.execute(
+                "SELECT * FROM jobs WHERE status <> 'archived' ORDER BY created_at, job_id"
+            )
+        return [_decode_job_row(dict(r)) for r in await cur.fetchall()]
+
+    async def set_job_status(self, job_id: str, status: str) -> bool:
+        cur = await self._conn.execute(
+            "UPDATE jobs SET status=?, updated_at=? WHERE job_id=?", (status, utc_now_iso(), job_id)
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    async def delete_job(self, job_id: str) -> bool:
+        """物理删除；被引用时由外键/业务层拒绝（调用方先做引用检查或归档）。"""
+        cur = await self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    # ------------------------------------------------------------------ #
+    # documents（上传文档登记；sha256 幂等查询）
+    # ------------------------------------------------------------------ #
+    async def save_document(self, doc: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        await self._conn.execute(
+            """INSERT INTO documents
+            (doc_id, kind, source_channel, source_id, filename, sha256, minio_key, parser,
+             parse_status, page_count, injection_hits_json, markdown_ref, job_id, candidate_id,
+             created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+              source_channel=excluded.source_channel, source_id=excluded.source_id,
+              filename=excluded.filename, minio_key=excluded.minio_key, parser=excluded.parser,
+              parse_status=excluded.parse_status, page_count=excluded.page_count,
+              injection_hits_json=excluded.injection_hits_json, markdown_ref=excluded.markdown_ref,
+              job_id=excluded.job_id, candidate_id=excluded.candidate_id,
+              updated_at=excluded.updated_at""",
+            (
+                str(doc["doc_id"]),
+                str(doc.get("kind") or "resume"),
+                str(doc.get("source_channel") or "upload"),
+                str(doc.get("source_id") or ""),
+                str(doc.get("filename") or ""),
+                str(doc["sha256"]),
+                str(doc.get("minio_key") or ""),
+                str(doc.get("parser") or ""),
+                str(doc.get("parse_status") or "received"),
+                int(doc.get("page_count") or 0),
+                json.dumps(list(doc.get("injection_hits") or []), ensure_ascii=False),
+                str(doc.get("markdown_ref") or ""),
+                doc.get("job_id"),
+                doc.get("candidate_id"),
+                now,
+                now,
+            ),
+        )
+        await self._conn.commit()
+        row = await self.get_document(str(doc["doc_id"]))
+        if row is None:  # pragma: no cover
+            raise RuntimeError(f"文档 {doc['doc_id']} 写入后读取失败")
+        return row
+
+    async def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        cur = await self._conn.execute("SELECT * FROM documents WHERE doc_id=?", (doc_id,))
+        row = await cur.fetchone()
+        return _decode_document_row(dict(row)) if row is not None else None
+
+    async def find_document_by_sha256(self, sha256: str, *, kind: str = "resume") -> dict[str, Any] | None:
+        cur = await self._conn.execute(
+            "SELECT * FROM documents WHERE sha256=? AND kind=? ORDER BY created_at, doc_id LIMIT 1",
+            (sha256, kind),
+        )
+        row = await cur.fetchone()
+        return _decode_document_row(dict(row)) if row is not None else None
+
+    async def list_documents(self, *, kind: str | None = None) -> list[dict[str, Any]]:
+        if kind is None:
+            cur = await self._conn.execute("SELECT * FROM documents ORDER BY created_at, doc_id")
+        else:
+            cur = await self._conn.execute(
+                "SELECT * FROM documents WHERE kind=? ORDER BY created_at, doc_id", (kind,)
+            )
+        return [_decode_document_row(dict(r)) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------ #
+    # question_sets 查询（按申请/版本；导出与 API 查询用）
+    # ------------------------------------------------------------------ #
+    async def list_question_sets(
+        self, application_id: str, *, run_version: int | None = None
+    ) -> list[dict[str, Any]]:
+        if run_version is None:
+            cur = await self._conn.execute(
+                "SELECT * FROM question_sets WHERE application_id=? ORDER BY run_version DESC, created_at DESC",
+                (application_id,),
+            )
+        else:
+            cur = await self._conn.execute(
+                "SELECT * FROM question_sets WHERE application_id=? AND run_version=? ORDER BY created_at DESC",
+                (application_id, int(run_version)),
+            )
+        out: list[dict[str, Any]] = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            d["question_set"] = json.loads(d.pop("question_set_json"))
+            out.append(d)
+        return out
 
     async def table_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}

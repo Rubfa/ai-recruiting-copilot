@@ -1,0 +1,387 @@
+# 种子题库（M1 切片 C）：已验证的公开题库最小种子集
+# 口径（MODULE_DESIGN Mod-03 / Q5）：
+# - 每条记录必须带 source / version / status；只有 status=published 可被检索；
+# - 入库前通过与生成题同一套 validator（app.services.validators.validate_question_set），
+#   题量 10、难度配额 基础 4 / 进阶 4 / 挑战 2，覆盖全部 must_have 声明项；
+# - 本文件是合成种子题（source=seed_bank，链接为保留域名 example.invalid），
+#   不含任何外部题库/题解正文；真实题库接入前必须走同一校验并保留来源与版本。
+version: "0.1.0"
+status: "proposed"
+questions:
+  - question_id: "seed-s01"
+    question: "Python 中 list 与 tuple 的核心区别是什么？在什么场景下应优先选择 tuple？"
+    reference_answer: "list 可变、tuple 不可变且可哈希；tuple 适合作为常量集合、字典键或需要防止意外修改的数据结构，list 适合同构元素的增删改场景。"
+    scoring_rubric:
+      excellent: "准确说明可变性、哈希性与内存/语义差异，并给出字典键、函数返回多值、配置常量等具体取舍场景。"
+      pass: "能说清可变与不可变的基本区别，并给出至少一个合理使用场景。"
+      fail: "把两者混为一谈或只能复述语法而说不出不可变性带来的影响。"
+    difficulty: "基础"
+    category: "技术深挖"
+    why_this_candidate: "岗位要求扎实的 Python 工程能力，本题用于确认候选人对基础数据结构的理解是否准确。"
+    assess_points:
+      - "可变性差异与哈希性"
+      - "使用场景的取舍判断"
+    anchors:
+      "5": "同时说明可变性、可哈希性与使用场景，并能延伸到字典键或无副作用默认值。"
+      "3": "能正确说明可变与不可变的区别，并给出一个合理场景。"
+      "1": "混淆两者差异或无法说明为什么需要不可变对象。"
+    reference_answer_outline: "先讲可变性差异，再讲可哈希性与内存布局影响，最后给出常量集合、字典键、防误改等使用场景。"
+    follow_ups:
+      - "如果把 tuple 放入 set，需要满足什么前提？"
+      - "为什么函数默认参数不建议使用可变对象？"
+    must_have_refs:
+      - "Python 工程能力"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s01:rubric"
+    tags:
+      job_family: ["ai-agent", "fusion-data", "ai-fullstack"]
+      skills: ["Python"]
+      topic: "基础数据结构"
+    source: "seed_bank"
+    source_question_id: "seed-s01"
+    source_question_url: "https://example.invalid/seed/seed-s01"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s02"
+    question: "请解释 SQL 中 LEFT JOIN 与 INNER JOIN 的差异，并举例说明何时应该使用 LEFT JOIN。"
+    reference_answer: "INNER JOIN 只返回两表匹配成功的行；LEFT JOIN 保留左表全部行，右表无匹配时补 NULL，适合统计缺失关联（如未下单用户、无评分记录）的场景。"
+    scoring_rubric:
+      excellent: "能区分匹配语义与行数变化，并指出 WHERE 中对右表列过滤会退化为 INNER JOIN 的常见陷阱。"
+      pass: "正确说明两种连接的行保留差异，并给出一个合理业务例子。"
+      fail: "认为两者等价或说不出 NULL 补齐的含义。"
+    difficulty: "基础"
+    category: "技术深挖"
+    why_this_candidate: "岗位需要 SQL 与数据分析能力，连接语义是数据口径正确性的基本盘。"
+    assess_points:
+      - "连接语义与行保留差异"
+      - "右表过滤条件的位置陷阱"
+    anchors:
+      "5": "说清语义差异、行数影响与 WHERE/ON 过滤陷阱，并给出零值补齐或缺失关联的例子。"
+      "3": "能正确区分两者并说明 LEFT JOIN 保留左表全部行。"
+      "1": "混淆两种连接或忽略右表补 NULL 的机制。"
+    reference_answer_outline: "先定义 INNER JOIN 与 LEFT JOIN 的结果集差异，再说明 WHERE 过滤右表列导致左连接退化的陷阱，最后举业务统计例子。"
+    follow_ups:
+      - "如果在 WHERE 中加了右表字段等于某值的条件，LEFT JOIN 结果会怎样？"
+      - "如何统计从未下过单的用户数量？"
+    must_have_refs:
+      - "SQL 与数据分析"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s02:rubric"
+    tags:
+      job_family: ["ai-agent", "fusion-data", "ai-fullstack"]
+      skills: ["SQL"]
+      topic: "表连接语义"
+    source: "seed_bank"
+    source_question_id: "seed-s02"
+    source_question_url: "https://example.invalid/seed/seed-s02"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s03"
+    question: "在 FastAPI 中如何定义带路径参数和查询参数的 GET 接口？请说明为什么推荐用 Pydantic 模型声明查询参数。"
+    reference_answer: "用路径装饰器与函数参数声明路径/查询参数；Pydantic 模型（Query 绑定模型）可集中做类型转换、默认值、范围校验和文档生成，减少手写校验。"
+    scoring_rubric:
+      excellent: "能给出可运行示例，说明类型转换、校验错误响应与 OpenAPI 文档收益，并提到查询参数模型的用法或限制。"
+      pass: "能正确声明路径与查询参数，并说明 Pydantic 负责类型与校验。"
+      fail: "无法写出基本接口定义或不知道参数如何校验。"
+    difficulty: "基础"
+    category: "技术深挖"
+    why_this_candidate: "岗位需要 FastAPI 后端服务设计能力，本题验证接口声明与参数校验基本功。"
+    assess_points:
+      - "路径参数与查询参数声明"
+      - "Pydantic 校验与文档收益"
+    anchors:
+      "5": "示例可运行，能说明类型转换、自动 422 校验、OpenAPI 文档与查询参数模型的好处。"
+      "3": "能正确声明参数并说明 Pydantic 做类型与校验。"
+      "1": "参数写法错误或无法说明校验由谁完成。"
+    reference_answer_outline: "先写接口签名，再解释 FastAPI 基于类型注解做转换与校验，最后说明 Pydantic 模型集中声明查询参数的价值。"
+    follow_ups:
+      - "如果查询参数很多，如何避免函数签名过长？"
+      - "FastAPI 默认的校验失败状态码是多少？"
+    must_have_refs:
+      - "FastAPI 后端服务设计"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s03:rubric"
+    tags:
+      job_family: ["ai-agent", "ai-fullstack"]
+      skills: ["FastAPI"]
+      topic: "接口与参数校验"
+    source: "seed_bank"
+    source_question_id: "seed-s03"
+    source_question_url: "https://example.invalid/seed/seed-s03"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s04"
+    question: "Vue3 中 ref 与 reactive 有什么区别？请各举一个适合使用的场景。"
+    reference_answer: "ref 可包装任意类型，脚本中通过 .value 访问，模板自动解包；reactive 基于 Proxy 返回对象响应式代理，适合组织多个相关字段，但解构会丢失响应性且不能代理基本类型。"
+    scoring_rubric:
+      excellent: "说清 .value 访问、模板解包、解构失活与替换引用问题，并给出表单对象与计数/单值等合理场景。"
+      pass: "能说明两者基本差异与 .value 的使用方式，并各给一个场景。"
+      fail: "误以为 reactive 能代理基本类型或不知道 ref 需要 .value。"
+    difficulty: "基础"
+    category: "技术深挖"
+    why_this_candidate: "岗位要求 Vue3 与 TypeScript 前端开发能力，响应式基础直接关系到组件状态管理质量。"
+    assess_points:
+      - "ref 与 reactive 的访问与响应机制"
+      - "解构失活与替换引用等边界"
+    anchors:
+      "5": "讲清访问方式、模板解包、解构失活与整体替换问题，场景选择合理。"
+      "3": "能正确说明基本差异与 .value 用法，并给出合理场景。"
+      "1": "混淆两者能力或无法说出响应式失效的常见原因。"
+    reference_answer_outline: "先讲 ref 包装任意类型与 .value/模板解包，再讲 reactive 基于 Proxy 的对象语义与解构失活，最后给出场景例子。"
+    follow_ups:
+      - "为什么解构 reactive 对象后会丢失响应性？"
+      - "在 TypeScript 中如何给 ref 标注泛型类型？"
+    must_have_refs:
+      - "Vue3 与 TypeScript 前端开发"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s04:rubric"
+    tags:
+      job_family: ["ai-fullstack"]
+      skills: ["Vue3", "TypeScript"]
+      topic: "响应式基础"
+    source: "seed_bank"
+    source_question_id: "seed-s04"
+    source_question_url: "https://example.invalid/seed/seed-s04"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s05"
+    question: "在 LangGraph 中，StateGraph 的状态更新与 interrupt/resume 机制如何配合实现人工审批门？请说明持久化检查点为什么必不可少。"
+    reference_answer: "节点返回部分状态更新并按 reducer 合并；审批门调用 interrupt 挂起并把状态写入 checkpointer；HR 决策通过 Command(resume=...) 从同一 thread 恢复，持久化检查点保证跨进程与重启后可恢复且不重复产生副作用。"
+    scoring_rubric:
+      excellent: "说清状态合并、interrupt 挂起与 Command 恢复数据流，并指出检查点是跨进程恢复和幂等的关键，能提到副作用与中断的分离。"
+      pass: "能说明 interrupt 挂起后由 resume 携带决策继续执行，并能指出需要持久化状态。"
+      fail: "把 interrupt 当成普通返回值或认为无需持久化也能恢复。"
+    difficulty: "进阶"
+    category: "技术深挖"
+    why_this_candidate: "岗位核心是 LangGraph 编排与有界 Agent，人工审批门是场景一确定性的关键设计点。"
+    assess_points:
+      - "状态更新与 reducer 合并"
+      - "interrupt/resume 数据流"
+      - "检查点持久化与副作用隔离"
+    anchors:
+      "5": "完整描述状态合并、挂起恢复与检查点幂等，并举例说明中断前不写业务库的副作用隔离。"
+      "3": "能说明 interrupt 挂起与 resume 恢复的基本过程，并提到持久化必要性。"
+      "1": "误认为 interrupt 立即返回结果或忽略检查点作用。"
+    reference_answer_outline: "先说明 StateGraph 节点返回部分状态并合并，再描述 interrupt 挂起、Command(resume) 恢复与 thread_id 隔离，最后强调 checkpointer 持久化与中断前零副作用。"
+    follow_ups:
+      - "如果服务在 interrupt 后重启，如何继续同一次审批？"
+      - "为什么 thread_id 需要按 application 与 run_version 隔离？"
+    must_have_refs:
+      - "LangGraph 与 Agent 编排"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s05:rubric"
+    tags:
+      job_family: ["ai-agent"]
+      skills: ["LangGraph", "Python"]
+      topic: "人工审批门与持久化"
+    source: "seed_bank"
+    source_question_id: "seed-s05"
+    source_question_url: "https://example.invalid/seed/seed-s05"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s06"
+    question: "请设计一个 RAG 检索链路：如何组合稠密检索、稀疏检索、RRF 融合与断崖截断？并说明如何防止检索结果把生成模型带偏。"
+    reference_answer: "稠密与稀疏各自召回后按权重用 RRF 融合，再重排；断崖截断在相邻分数差超过阈值时提前截断，控制上下文噪声；通过 pre-filter 限定 published、引用可追溯、Prompt 中标注仅作参考禁止照搬，并以覆盖清单约束生成。"
+    scoring_rubric:
+      excellent: "能说清双路召回、加权 RRF、重排与断崖阈值的配合，并提出 pre-filter、引用校验、Prompt 防带偏等工程手段。"
+      pass: "能说明 hybrid 检索与 RRF 的基本原理，并给出至少一个防带偏措施。"
+      fail: "只会说调用向量库相似度检索，无法解释融合或噪声控制。"
+    difficulty: "进阶"
+    category: "场景设计"
+    why_this_candidate: "岗位涉及 RAG 检索与评测，需要候选人能设计稳健链路而不是只调接口。"
+    assess_points:
+      - "双路召回与加权 RRF"
+      - "断崖截断与噪声控制"
+      - "Prompt 边界与引用校验"
+    anchors:
+      "5": "链路完整、参数可解释，并覆盖过滤、重排、断崖阈值与引用回验等防带偏设计。"
+      "3": "能描述稠密+稀疏召回、RRF 融合与至少一种防带偏措施。"
+      "1": "只提单一向量检索，或认为扩大 TopK 就能解决噪声。"
+    reference_answer_outline: "先做 pre-filter 再双路召回，按权重 RRF 融合并重排，用绝对/相对差做断崖截断；最后说明引用校验、Prompt 数据边界与覆盖约束如何防带偏。"
+    follow_ups:
+      - "断崖截断的绝对差和相对差阈值分别起什么作用？"
+      - "如果检索结果与岗位无关但分数很高，哪道防线能拦住？"
+    must_have_refs:
+      - "RAG 检索与评测"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s06:rubric"
+    tags:
+      job_family: ["ai-agent", "fusion-data"]
+      skills: ["RAG", "Milvus"]
+      topic: "检索融合与降噪"
+    source: "seed_bank"
+    source_question_id: "seed-s06"
+    source_question_url: "https://example.invalid/seed/seed-s06"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s07"
+    question: "请结合你参与过的项目，说明如何用 SQL 窗口函数分析留存或漏斗转化，并验证统计口径的准确性。"
+    reference_answer: "用窗口函数按用户分区计算首次行为、行号或累计值，构造留存或漏斗指标；通过明细抽样回算、分母定义对齐、边界日期与重复数据检查来验证口径，并与业务口径文档交叉核对。"
+    scoring_rubric:
+      excellent: "能给出窗口函数写法与分区逻辑，说明留存/漏斗的分母与时间窗定义，并展示多层口径校验方法。"
+      pass: "能说明窗口函数用途，并给出至少一种口径验证方式。"
+      fail: "只会写 GROUP BY 聚合，无法解释留存/漏斗如何按用户序列计算。"
+    difficulty: "进阶"
+    category: "项目经历"
+    why_this_candidate: "岗位需要数据分析和指标口径意识，考察候选人是否能把 SQL 技能落到真实业务校验中。"
+    assess_points:
+      - "窗口函数分区与排序逻辑"
+      - "留存/漏斗口径定义"
+      - "结果校验与回算方法"
+    anchors:
+      "5": "写出关键窗口逻辑并讲清分母、时间窗与明细回算校验，能指出常见口径误区。"
+      "3": "能使用窗口函数完成用户序列计算并给出一种校验手段。"
+      "1": "无法区分解集级聚合与用户级序列计算，或完全不提口径验证。"
+    reference_answer_outline: "先定义行为事件与时间窗，用 ROW_NUMBER/SUM OVER 按用户分区计算序列，再构造留存或漏斗指标，最后用明细回算与分母对齐验证口径。"
+    follow_ups:
+      - "如何排除测试账号或重复埋点对留存指标的影响？"
+      - "漏斗中每一步的转化率分母应该如何定义？"
+    must_have_refs:
+      - "SQL 与数据分析"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s07:rubric"
+    tags:
+      job_family: ["fusion-data", "ai-agent"]
+      skills: ["SQL"]
+      topic: "窗口函数与指标口径"
+    source: "seed_bank"
+    source_question_id: "seed-s07"
+    source_question_url: "https://example.invalid/seed/seed-s07"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s08"
+    question: "请设计一个高并发简历解析服务：上传接口如何保证幂等？解析失败和超时如何隔离与重试？"
+    reference_answer: "按文件内容 sha256 做幂等键，同内容重复上传复用记录；上传与解析解耦，超时与异常分类记录状态并限制重试次数，失败原因可查询且不污染后续流程，必要时人工介入。"
+    scoring_rubric:
+      excellent: "能说清 sha256 幂等键、状态机、超时/异常分类、重试预算与失败可观测性，并考虑并发写入与去重。"
+      pass: "能提出基于内容哈希的幂等方案，并说明异步解析与失败重试的基本隔离。"
+      fail: "只提加锁或直接同步解析，没有幂等与失败隔离思路。"
+    difficulty: "进阶"
+    category: "场景设计"
+    why_this_candidate: "岗位后端需要处理简历批量上传，考察幂等、隔离与失败可见性的工程能力。"
+    assess_points:
+      - "上传幂等键与重复请求处理"
+      - "解析失败/超时隔离与重试预算"
+      - "状态可观测与人工兜底"
+    anchors:
+      "5": "覆盖 sha256 幂等、异步状态机、分类重试与失败可见，并讨论并发写入与不重复计费/记录。"
+      "3": "能说明内容哈希幂等与异步解析的基本重试隔离。"
+      "1": "没有幂等概念，或把异常全部吞掉直接返回成功。"
+    reference_answer_outline: "上传先算 sha256 并 upsert 文档记录；解析任务异步执行并维护状态机；对可重试错误做有界重试，不可重试错误落明确状态；全程记录错误并可查询。"
+    follow_ups:
+      - "同内容简历被不同候选人重复上传时，幂等键应该怎么设计？"
+      - "解析超时后重试多次仍失败，系统应该如何对外暴露状态？"
+    must_have_refs:
+      - "FastAPI 后端服务设计"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s08:rubric"
+    tags:
+      job_family: ["ai-agent", "ai-fullstack"]
+      skills: ["FastAPI", "Python"]
+      topic: "幂等与失败隔离"
+    source: "seed_bank"
+    source_question_id: "seed-s08"
+    source_question_url: "https://example.invalid/seed/seed-s08"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s09"
+    question: "如果 Milvus 向量库在演示现场不可用，你会如何设计 RAG 检索的显式降级方案？请从错误可见性、索引幂等和数据一致性三方面说明。"
+    reference_answer: "检索层抽象为端口，主适配器失败时显式回退到本地种子适配器，并在响应、日志与元数据中标记 degraded 与原因；索引按 chunk 唯一键幂等写入，降级期间读多写少且保证同一内容不重复；配置与快照记录当前使用的检索后端，避免把降级结果误报为等价能力。"
+    scoring_rubric:
+      excellent: "能从端口抽象、显式降级与可观测性三方面展开，说明幂等索引键、错误传播边界及能力降级需如实标注。"
+      pass: "能提出回退到本地适配器并记录降级原因，同时说明幂等写入的基本做法。"
+      fail: "静默吞掉错误继续运行，或认为降级后检索能力完全等价。"
+    difficulty: "挑战"
+    category: "场景设计"
+    why_this_candidate: "岗位要求 RAG 检索与评测，且明确降级能力可见；本题验证候选人的故障设计与诚实性。"
+    assess_points:
+      - "检索端口与显式回退"
+      - "错误可见与降级标记"
+      - "索引幂等与数据一致性"
+    anchors:
+      "5": "方案完整涵盖端口抽象、显式回退、错误上报、幂等键与快照标注，并讨论恢复后的重建与一致性校验。"
+      "3": "能给出显式回退与幂等写入方案，并提到需要记录降级原因。"
+      "1": "主张静默回退或忽略失败后的数据一致性。"
+    reference_answer_outline: "定义 VectorStorePort 与本地种子实现；主实现失败时记录错误并显式切换；索引以 chunk_id 幂等 upsert；响应与日志携带 degraded 与原因，配置快照记录后端。"
+    follow_ups:
+      - "Milvus 恢复后，如何确认索引与配置快照一致？"
+      - "降级期间写入的数据在恢复后如何处理？"
+    must_have_refs:
+      - "RAG 检索与评测"
+      - "LangGraph 与 Agent 编排"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s09:rubric"
+    tags:
+      job_family: ["ai-agent"]
+      skills: ["RAG", "Milvus"]
+      topic: "降级与可观测性"
+    source: "seed_bank"
+    source_question_id: "seed-s09"
+    source_question_url: "https://example.invalid/seed/seed-s09"
+    status: "published"
+    version: 1
+
+  - question_id: "seed-s10"
+    question: "请描述一次你主导的前后端联调与性能优化：如何定位瓶颈、制定灰度验证方案，并量化优化效果？"
+    reference_answer: "先用监控与链路数据定位瓶颈（接口耗时、渲染卡顿、慢查询），提出最小改动并设定验收指标；通过小流量灰度或开关控制发布，对比关键指标与错误率，确认无回归后全量并记录结论。"
+    scoring_rubric:
+      excellent: "能给出定位证据、优化手段、灰度开关与对比指标，说明如何排除环境差异并防止回退。"
+      pass: "能描述一次具体优化，说明瓶颈定位方法与前后量化对比。"
+      fail: "只讲主观感受没有数据，或没有任何验证与回滚意识。"
+    difficulty: "挑战"
+    category: "项目经历"
+    why_this_candidate: "岗位需要 Vue3/TypeScript 与 FastAPI 联调能力，本题考察候选人的性能分析与灰度发布经验。"
+    assess_points:
+      - "瓶颈定位与证据链"
+      - "灰度验证与回滚方案"
+      - "优化效果的量化指标"
+    anchors:
+      "5": "从证据定位、最小改动、灰度指标到回滚与复盘形成闭环，并给出可核对的量化结果。"
+      "3": "能说明瓶颈定位方式、优化措施与前后指标对比。"
+      "1": "没有度量数据或无视发布风险与回归验证。"
+    reference_answer_outline: "先展示监控/火焰图/慢查询定位证据，再说明优化方案与最小改动，随后设计灰度开关与对比指标，最后给出结果与复盘。"
+    follow_ups:
+      - "灰度期间哪些指标触发回滚？阈值如何确定？"
+      - "如果优化后某条链路变慢，如何确认不是测量偏差？"
+    must_have_refs:
+      - "Vue3 与 TypeScript 前端开发"
+      - "FastAPI 后端服务设计"
+    target_gaps: []
+    resume_refs: []
+    evidence_refs:
+      - "seed:seed-s10:rubric"
+    tags:
+      job_family: ["ai-fullstack"]
+      skills: ["Vue3", "FastAPI", "TypeScript"]
+      topic: "联调与灰度量化"
+    source: "seed_bank"
+    source_question_id: "seed-s10"
+    source_question_url: "https://example.invalid/seed/seed-s10"
+    status: "published"
+    version: 1

@@ -6,7 +6,7 @@
   "scenario": "scenario1",
   "description": "对回验失败的维度定向重新取证（只接受 misses id）",
   "handler": "_repair_evidence",
-  "prompt_version": "repair-evidence@v0.1",
+  "prompt_version": "match-evidence-repair@v0.1",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 1024,
@@ -59,6 +59,10 @@
             }
           }
         }
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端从 parsed_text 生成）"
       }
     }
   },

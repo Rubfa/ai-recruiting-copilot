@@ -2,9 +2,9 @@
 
 设计约束（R-08）：
 - 不预置任何"简历 ID -> 结果"的映射表；所有输出只依赖当次 input_data
-  （job、parsed_text、profile、rubric、required_gaps、evidence_ids 等）。
-- 所有 quote 只能从当次 parsed_text 的现有行中截取（负例标记除外，
-  用于验证回验/降级链路真实生效）。
+  （job、llm_redacted_text/parsed_text、profile、rubric、required_gaps、evidence_ids 等）。
+- 所有 quote 只能从当次文本（优先 llm_redacted_text 脱敏视图，缺省回退 parsed_text）的现有行中截取
+  （负例标记除外，用于验证回验/降级链路真实生效）。
 - 输出 JSON 形态与真实 LLM 约定一致：未经验证的原始判断（raw）。
 """
 from __future__ import annotations
@@ -135,19 +135,35 @@ def _fallback_first(lines: list[str]) -> str:
 # --------------------------------------------------------------------------- #
 # 1) 简历画像抽取（模拟 LLM 结构化输出；quote 为当次文本原行）
 # --------------------------------------------------------------------------- #
+def _doc_text(inp: dict[str, Any]) -> str:
+    """取 LLM 应看到的简历文本：优先脱敏视图 llm_redacted_text，缺省回退 parsed_text。"""
+    redacted = inp.get("llm_redacted_text")
+    if isinstance(redacted, str) and redacted:
+        return redacted
+    return str(inp.get("parsed_text") or "")
+
+
 def _extract_profile(inp: dict[str, Any]) -> dict[str, Any]:
-    text = str(inp.get("parsed_text") or "")
+    text = _doc_text(inp)
     lines = _lines(text)
     markers = find_mock_markers(text)
 
     name = "候选人"
+    section_headers = ("教育背景", "工作经历", "项目经历", "技能", "专业技能", "自我评价", "求职意向", "基本信息")
     for ln in lines[:4]:
         cleaned = ln.lstrip("#").strip()
-        if cleaned and "简历" not in cleaned and "Resume" not in cleaned and len(cleaned) <= 24:
-            # 首行只有姓名的情况最常见；避免把含联系方式的行当姓名
-            if not EMAIL_RE.search(cleaned) and not PHONE_RE.search(cleaned):
-                name = cleaned
-                break
+        if not cleaned or len(cleaned) > 24 or "简历" in cleaned or "Resume" in cleaned:
+            continue
+        # 到正文分节标题即停止：说明前面的姓名区域已被掩码或缺失，不再把后续内容误当姓名
+        if cleaned in section_headers:
+            break
+        # 跳过联系方式/受保护字段等标签行，以及被脱敏掩码过的姓名行，避免把掩码当姓名
+        if any(tag in cleaned for tag in ("电话", "邮箱", "手机", "Email", "email", "Phone", "@", "*")):
+            continue
+        if EMAIL_RE.search(cleaned) or PHONE_RE.search(cleaned):
+            continue
+        name = cleaned
+        break
 
     contact_parts: list[str] = []
     m_email = EMAIL_RE.search(text)
@@ -239,7 +255,7 @@ def _extract_profile(inp: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 def _score_dimensions(inp: dict[str, Any]) -> list[dict[str, Any]]:
     job = inp.get("job") or {}
-    text = str(inp.get("parsed_text") or "")
+    text = _doc_text(inp)
     profile = inp.get("profile") or {}
     rubric_dims: list[dict[str, Any]] = list(inp.get("rubric_dims") or inp.get("dimensions") or [])
     lines = _lines(text)
@@ -430,7 +446,7 @@ def degree_fallback(lines: list[str]) -> str:
 # 3) 蓝军独立复评
 # --------------------------------------------------------------------------- #
 def _blue_team_review(inp: dict[str, Any]) -> dict[str, Any]:
-    text = str(inp.get("parsed_text") or "")
+    text = _doc_text(inp)
     markers = find_mock_markers(text)
     dims = _score_dimensions(inp)
     scores: dict[str, float | None] = {
@@ -447,7 +463,7 @@ def _blue_team_review(inp: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 def _build_questions(inp: dict[str, Any]) -> list[dict[str, Any]]:
     job = inp.get("job") or {}
-    text = str(inp.get("parsed_text") or "")
+    text = _doc_text(inp)
     markers = find_mock_markers(text)
     round_no = int(inp.get("round", 0))
     quota: dict[str, int] = dict(inp.get("difficulty_quota") or {"基础": 4, "进阶": 4, "挑战": 2})
