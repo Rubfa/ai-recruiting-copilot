@@ -15,6 +15,7 @@ import logging
 import re
 from typing import Any
 
+from app.core.error_summary import sanitize_schema_feedback
 from app.core.prompts import PromptError, PromptLoader, RenderedPrompt
 from app.domain.enums import (
     DegreeLevel,
@@ -77,7 +78,7 @@ from app.skills.manifest import (
 _PROMPT_LOADER = PromptLoader()
 logger = logging.getLogger(__name__)
 # 证据 v2 抽取器版本（写入 bundle.extractor_version 与审计元数据；模板版本单独记录）
-RESUME_EXTRACTOR_VERSION = "resume-extract@1.0.0"
+RESUME_EXTRACTOR_VERSION = "resume-extract@1.0.1"
 
 
 def _render_prompt(
@@ -579,34 +580,88 @@ async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOu
         },
         ctx,
     )
-    raw, tokens, model = await call_llm_json(
-        ctx,
-        purpose="resume_extract",
-        system_prompt=rendered.system,
-        user_prompt=rendered.user,
-        input_data=llm_input,
-    )
-    try:
-        result = extract_and_validate(
-            raw,
-            doc_id=doc_id,
-            parsed_text=parsed_text,
-            llm_redacted_text=redacted_text,
-            sections=sections,
-            extractor_version=RESUME_EXTRACTOR_VERSION,
-            # 运行时快照 versions 以配置项逻辑键为键且值为条目版本号；taxonomy 语义版本以 YAML 为准
-            taxonomy_version=str((ctx.bundle.taxonomy or {}).get("version", "")),
-            taxonomy_hash=str(
-                (ctx.bundle.raw_sha256 or {}).get("rubrics/resume_taxonomy.yaml", "")
-            ),
-        )
-    except ResumeEvidenceValidationError as exc:
-        raise SkillExecutionError(exc.code, exc.message, retryable=False) from exc
+    # 校验失败最多重试 1 次：仅对 RESUME_EVIDENCE_SCHEMA_INVALID 重试（COVERAGE/EXTRA 等业务错误
+    # 不重试，立即显式失败）；错误摘要仅 loc+reason 且脱敏，不修改 input_data/template_schema，
+    # 不放松校验，不静默降级或 Mock 兜底；重试计数/摘要只落 evidence_meta 运行态审计。
+    attempt = 0
+    total_tokens = 0
+    model = ""
+    retry_suffix = ""
+    retry_count = 0
+    retry_error_code = ""
+    retry_error_summary = ""
+    while True:
+        attempt += 1
+        user_prompt = rendered.user + retry_suffix
+        try:
+            raw, tokens, model = await call_llm_json(
+                ctx,
+                purpose="resume_extract",
+                system_prompt=rendered.system,
+                user_prompt=user_prompt,
+                input_data=llm_input,
+            )
+            total_tokens += tokens
+        except SkillExecutionError as exc:
+            # 前序/本轮已发生的 LLM tokens 如实累加，失败路径审计不得归零
+            exc.tokens = total_tokens + int(exc.tokens or 0)
+            exc.model = exc.model or model
+            exc.prompt_version = exc.prompt_version or rendered.prompt_version
+            exc.prompt_hash = exc.prompt_hash or rendered.prompt_hash
+            raise
+        try:
+            result = extract_and_validate(
+                raw,
+                doc_id=doc_id,
+                parsed_text=parsed_text,
+                llm_redacted_text=redacted_text,
+                sections=sections,
+                extractor_version=RESUME_EXTRACTOR_VERSION,
+                # 运行时快照 versions 以配置项逻辑键为键且值为条目版本号；taxonomy 语义版本以 YAML 为准
+                taxonomy_version=str((ctx.bundle.taxonomy or {}).get("version", "")),
+                taxonomy_hash=str(
+                    (ctx.bundle.raw_sha256 or {}).get("rubrics/resume_taxonomy.yaml", "")
+                ),
+                retry_count=retry_count,
+                retry_error_code=retry_error_code,
+                retry_error_summary=retry_error_summary,
+            )
+            break
+        except ResumeEvidenceValidationError as exc:
+            if exc.code == "RESUME_EVIDENCE_SCHEMA_INVALID" and attempt == 1:
+                retry_count = 1
+                retry_error_code = exc.code
+                # 摘要仅由 loc+reason 构成并再次脱敏（剥引号字面量/PII/截断），不含 exc.message 全文
+                summary = sanitize_schema_feedback(exc.loc_reason_summary(), max_len=240)
+                retry_error_summary = summary
+                retry_suffix = (
+                    "\n\n【上一次输出未通过 resume-template-v1 校验，请修正后重新输出完整 JSON】\n"
+                    f"错误码：{exc.code}\n"
+                    f"错误摘要（仅字段定位与原因，已脱敏）：{summary}\n"
+                    "硬性要求：可选 list[str] 字段（education.highlights、"
+                    "work_experience.responsibilities/achievements/tech_stack、"
+                    "project_experience.responsibilities/achievements/tech_stack/links、"
+                    "publications.items[].authors、patents.items[].authors、"
+                    "extraction_meta.missing_sections/warnings）无内容时输出 []；"
+                    "skills.groups[].items 为必填非空字符串数组（present=true 时至少 1 个非空字符串），"
+                    "禁止 null 或空数组；禁止把任何 list[str] 字段输出成对象、数字、布尔或混合数组；"
+                    "未知顶层/条目字段禁止输出；只输出一个 JSON 对象。\n"
+                )
+                continue
+            raise SkillExecutionError(
+                exc.code,
+                exc.message,
+                retryable=False,
+                tokens=total_tokens,
+                model=model,
+                prompt_version=rendered.prompt_version,
+                prompt_hash=rendered.prompt_hash,
+            ) from exc
     catalog = result["evidence_catalog"]
     return SkillOutcome(
         data=result,
         evidence_refs=[str(item["evidence_id"]) for item in catalog],
-        tokens=tokens,
+        tokens=total_tokens,
         model=model,
         prompt_version=rendered.prompt_version,
         prompt_hash=rendered.prompt_hash,

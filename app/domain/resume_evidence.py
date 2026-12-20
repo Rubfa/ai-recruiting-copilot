@@ -56,14 +56,52 @@ SLOT_NAMES: tuple[str, ...] = (
     "self_evaluation",
 )
 
+# 各槽位条目/分组中类型为 list[str] 的字段（与模板资产 field_types 保持单一真源对齐）。
+# 服务端仅对这些字段做确定性无损归一：单字符串→单元素数组、可选字段 null→[]；
+# 对象/数字/混合数组原样交给 Pydantic strict 校验显式失败，绝不静默丢弃。
+SLOT_LIST_FIELDS: dict[str, tuple[str, ...]] = {
+    "education": ("highlights",),
+    "work_experience": ("responsibilities", "achievements", "tech_stack"),
+    "project_experience": ("responsibilities", "achievements", "tech_stack", "links"),
+    "skills": ("items",),
+    "publications": ("authors",),
+    "patents": ("authors",),
+}
+
+# 审计元数据中允许为空的 list[str] 字段（null 归一为 []）。
+EXTRACTION_META_LIST_FIELDS: tuple[str, ...] = ("missing_sections", "warnings")
+
+# list[str] 字段中明确要求非空（不允许 null→[] 降级）的字段：skills.groups[].items。
+NON_EMPTY_LIST_FIELDS: frozenset[tuple[str, str]] = frozenset({("skills", "items")})
 
 class ResumeEvidenceValidationError(Exception):
-    """简历证据领域模型/校验失败（结构化错误码，供 Skill 映射）。"""
+    """简历证据领域模型/校验失败（结构化错误码，供 Skill 映射）。
 
-    def __init__(self, code: str, message: str) -> None:
+    ``issues`` 仅保存脱敏后的字段定位与安全原因（loc/reason），不得包含模型输出原文或 PII，
+    供重试反馈与审计摘要复用。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        issues: list[dict[str, str]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.issues = list(issues or [])
+
+    def loc_reason_summary(self, max_len: int = 600) -> str:
+        """返回仅含 loc+reason 的脱敏错误摘要；无具体 issue 时用固定兜底。"""
+        parts = [
+            f"{str(item.get('loc') or '<root>')}: {str(item.get('reason') or 'invalid')}".strip()
+            for item in self.issues[:8]
+        ]
+        if not parts:
+            parts = ["<root>: schema 校验未通过"]
+        return "; ".join(parts)[:max_len]
 
 
 class _StrictModel(BaseModel):
@@ -86,9 +124,8 @@ class FieldEvidence(EvidenceQuote):
 def _validate_evidence_fields(evidence: list[FieldEvidence], allowed: tuple[str, ...], owner: str) -> None:
     for idx, ev in enumerate(evidence):
         if ev.field not in allowed:
-            raise ValueError(
-                f"{owner}.evidence[{idx}].field={ev.field!r} 不在允许枚举 {list(allowed)} 内"
-            )
+            # 安全原因：只报定位与原因，不回显模型输出值（避免 PII/原文进入错误摘要与重试提示）
+            raise ValueError(f"{owner}.evidence[{idx}].field 不在允许枚举内")
 
 
 def _validate_present_items(present: bool, items: list[Any], owner: str) -> None:
@@ -449,13 +486,9 @@ class ResumeEvidenceBundle(_StrictModel):
     @model_validator(mode="after")
     def _check_versions(self) -> "ResumeEvidenceBundle":
         if self.schema_version and self.schema_version != SCHEMA_VERSION:
-            raise ValueError(
-                f"schema_version 回显不一致: {self.schema_version!r} != {SCHEMA_VERSION!r}"
-            )
+            raise ValueError("schema_version 回显不一致")
         if self.template_version and self.template_version != TEMPLATE_VERSION:
-            raise ValueError(
-                f"template_version 回显不一致: {self.template_version!r} != {TEMPLATE_VERSION!r}"
-            )
+            raise ValueError("template_version 回显不一致")
         return self
 
 
@@ -463,16 +496,20 @@ def validate_resume_bundle(raw: Any) -> ResumeEvidenceBundle:
     """将 LLM 原始 JSON 严格校验为 ResumeEvidenceBundle（失败抛结构化错误）。"""
     if not isinstance(raw, dict):
         raise ResumeEvidenceValidationError(
-            "RESUME_EVIDENCE_SCHEMA_INVALID", "简历证据输出顶层必须是对象"
+            "RESUME_EVIDENCE_SCHEMA_INVALID",
+            "简历证据输出顶层必须是对象",
+            issues=[{"loc": "<root>", "reason": "顶层必须是对象"}],
         )
     try:
         return ResumeEvidenceBundle.model_validate(raw)
     except ValidationError as exc:
-        details: list[str] = []
+        issues: list[dict[str, str]] = []
         for err in exc.errors()[:8]:
             loc = ".".join(str(x) for x in err.get("loc", ())) or "<root>"
-            details.append(f"{loc}: {err.get('msg', 'invalid')}")
+            issues.append({"loc": loc, "reason": str(err.get("msg", "invalid"))})
+        details = [f"{item['loc']}: {item['reason']}" for item in issues]
         raise ResumeEvidenceValidationError(
             "RESUME_EVIDENCE_SCHEMA_INVALID",
             "简历证据输出不符合 resume-template-v1: " + "; ".join(details)[:600],
+            issues=issues,
         ) from exc

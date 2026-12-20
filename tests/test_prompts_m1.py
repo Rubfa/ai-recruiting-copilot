@@ -219,8 +219,9 @@ def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) ->
     loader = PromptLoader()
     tpl = loader.load(name)
     # F-07：question-supplement 升 v0.2（整份重出 + previous_questions）；
-    # S3：match-score / match-evidence-repair 升 v0.2（仅输出 evidence_ids，后端回填主引用），其余模板 v0.1
-    if name in {"question-supplement", "match-score", "match-evidence-repair"}:
+    # S3：match-score / match-evidence-repair 升 v0.2（仅输出 evidence_ids，后端回填主引用）；
+    # P0：resume-extract 升 v0.2（显式声明 list[str] 字段与空数组语义），其余模板 v0.1
+    if name in {"question-supplement", "match-score", "match-evidence-repair", "resume-extract"}:
         expected_version = "v0.2"
     else:
         expected_version = "v0.1"
@@ -266,7 +267,7 @@ def test_template_versions_and_changelog_are_exposed() -> None:
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
     assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.2"
     assert loader.prompt_version("question-supplement") == "question-supplement@v0.2"
-    assert loader.prompt_version("resume-extract") == "resume-extract@v0.1"
+    assert loader.prompt_version("resume-extract") == "resume-extract@v0.2"
     assert loader.prompt_version("evidence-audit") == "evidence-audit@v0.1"
     for interview_name in (
         "interview_answer_analyze",

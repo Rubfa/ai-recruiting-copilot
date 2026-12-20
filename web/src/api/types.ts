@@ -99,6 +99,10 @@ export interface ScreeningRow {
   /** M3 最小读模型补充：简历文件名与岗位名称（便于排行展示） */
   filename?: string
   job_title?: string
+  /** 运行失败时的后端脱敏错误摘要（前缀:错误码:固定中文提示），前端只按错误码展示固定文案 */
+  error?: string | null
+  /** 已落库最终载荷（含脱敏后的 error 摘要） */
+  final_payload?: { error?: string | null; [key: string]: unknown }
 }
 
 export interface ScreeningListQuery {

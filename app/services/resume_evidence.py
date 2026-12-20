@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from functools import lru_cache
@@ -18,8 +19,11 @@ from typing import Any
 
 from app.domain.models import EvidenceSpan
 from app.domain.resume_evidence import (
+    EXTRACTION_META_LIST_FIELDS,
+    NON_EMPTY_LIST_FIELDS,
     SCHEMA_VERSION,
     SLOT_EVIDENCE_FIELDS,
+    SLOT_LIST_FIELDS,
     SLOT_NAMES,
     TEMPLATE_VERSION,
     ExtraSection,
@@ -74,8 +78,12 @@ def build_resume_extraction_input(
     sections: list[dict[str, Any]],
     template: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """构造 LLM 输入：仅 doc_id + 脱敏章节切片 + 模板摘要；绝不包含整篇原文/job/offset。"""
-    schema = template if template is not None else load_resume_template()
+    """构造 LLM 输入：仅 doc_id + 脱敏章节切片 + 模板摘要；绝不包含整篇原文/job/offset。
+
+    冻结模板资产原字节不改、不注入额外键；list[str] 字段声明与归一规则由代码侧
+    ``SLOT_LIST_FIELDS``/``EXTRACTION_META_LIST_FIELDS`` 与 Prompt 规则 11 共同承载。
+    """
+    schema = copy.deepcopy(template if template is not None else load_resume_template())
     return {
         "doc_id": doc_id,
         "sections": [
@@ -389,6 +397,66 @@ def _rebuild_slots(
     return bundle.model_copy(update=updates), catalog, unverified_by_reason, used_sections
 
 
+def _normalize_list_field(
+    slot: str,
+    field: str,
+    value: Any,
+) -> Any:
+    """对单个 list[str] 字段做确定性无损归一。
+
+    - 单字符串 → 单元素字符串数组（不切分、不编造；例如 "Python, FastAPI" 仍是一个元素）；
+    - None → []（仅允许空数组的可选字段；skills.items 为必填非空字段，保留 None 让 strict 校验显式失败）；
+    - 数组/对象/数字等一律原样返回，由 Pydantic strict 校验决定是否显式失败（对象/数字/混合数组 fail-closed）。
+    """
+    # 必填非空字段（skills.groups[].items）不做任何归一：None/空串/单字符串均交给 strict 显式失败。
+    if (slot, field) in NON_EMPTY_LIST_FIELDS:
+        return value
+    if isinstance(value, str):
+        # 空串/纯空白→[]；非空字符串→单元素数组（不切分、不编造）
+        return [value] if value.strip() else []
+    if value is None:
+        return []
+    return value
+
+
+def normalize_resume_bundle_lists(raw: dict[str, Any]) -> dict[str, Any]:
+    """对 LLM 输出的 list[str] 字段做确定性无损归一（输入不修改，返回独立副本）。
+
+    只处理已声明为 list[str] 的字段：
+    - education.items[].highlights
+    - work_experience.items[].responsibilities/achievements/tech_stack
+    - project_experience.items[].responsibilities/achievements/tech_stack/links
+    - skills.groups[].items（必填非空，null 不归一为 []）
+    - publications.items[].authors、patents.items[].authors
+    - extraction_meta.missing_sections/warnings
+
+    任何非 list[str] 字段、对象/数字/混合数组元素均不做转换或丢弃；后续严格校验仍会显式失败。
+    """
+    if not isinstance(raw, dict):
+        return raw  # 顶层非对象交给 extract_and_validate 显式报错
+    out: dict[str, Any] = copy.deepcopy(raw)
+    for slot, fields in SLOT_LIST_FIELDS.items():
+        slot_value = out.get(slot)
+        if not isinstance(slot_value, dict):
+            continue
+        collection_key = "groups" if slot == "skills" else "items"
+        entries = slot_value.get(collection_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for field in fields:
+                if field in entry:
+                    entry[field] = _normalize_list_field(slot, field, entry[field])
+    meta = out.get("extraction_meta")
+    if isinstance(meta, dict):
+        for field in EXTRACTION_META_LIST_FIELDS:
+            if field in meta:
+                meta[field] = _normalize_list_field("extraction_meta", field, meta[field])
+    return out
+
+
 def extract_and_validate(
     raw: dict[str, Any],
     *,
@@ -399,22 +467,31 @@ def extract_and_validate(
     extractor_version: str = "",
     taxonomy_version: str = "",
     taxonomy_hash: str = "",
+    retry_count: int = 0,
+    retry_error_code: str = "",
+    retry_error_summary: str = "",
 ) -> dict[str, Any]:
     """校验 LLM 输出、章节内回验、覆盖守恒与 extra_sections 兜底。
 
     任何结构/覆盖错误抛 ``ResumeEvidenceValidationError``（不会静默吞掉）；
     单条 quote 不可回验只丢弃该证据并计入 unverified。
+    list[str] 字段先做确定性无损归一（单字符串→单元素数组、可选 null→[]），再做严格校验。
+    ``retry_count``/``retry_error_code``/``retry_error_summary`` 为服务端运行态重试审计，
+    只落 evidence_meta（不改 strict/frozen 的 bundle.extraction_meta），摘要仅 loc+reason 且已脱敏。
     """
     if not isinstance(raw, dict):
         raise ResumeEvidenceValidationError(
-            "RESUME_EVIDENCE_SCHEMA_INVALID", "简历证据输出顶层必须是对象"
+            "RESUME_EVIDENCE_SCHEMA_INVALID",
+            "简历证据输出顶层必须是对象",
+            issues=[{"loc": "<root>", "reason": "顶层必须是对象"}],
         )
     if raw.get("extra_sections") not in (None, []):
         raise ResumeEvidenceValidationError(
             "RESUME_EVIDENCE_EXTRA_SECTIONS_FORBIDDEN",
             "extra_sections 只允许后端按章节原文补齐，LLM 不得自造",
+            issues=[{"loc": "extra_sections", "reason": "必须为空数组，由后端按章节原文补齐"}],
         )
-    bundle = validate_resume_bundle(raw)
+    bundle = validate_resume_bundle(normalize_resume_bundle_lists(raw))
 
     ok, reason, total_chars, covered_chars, sections_meta, backend_extra = validate_section_coverage(
         parsed_text, sections
@@ -463,6 +540,11 @@ def extract_and_validate(
         "coverage_gap_sections": coverage_gaps,
         "total_chars": total_chars,
         "covered_chars": covered_chars,
+        # 重试审计：只落 evidence_meta（不改 strict/frozen 的 bundle.extraction_meta），
+        # 仅计数/错误码/脱敏 loc+reason 摘要（无原文/PII）
+        "retry_count": int(retry_count),
+        "retry_error_code": str(retry_error_code),
+        "retry_error_summary": str(retry_error_summary),
     }
     coverage = {
         "ok": True,

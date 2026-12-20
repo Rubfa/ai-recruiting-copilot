@@ -23,6 +23,7 @@ import { createScreening, getScreeningReport, listJobs, listScreenings, uploadRe
 import { ApiClientError, errorMessage } from '@/api/client'
 import type { JobRecord, MatchReport, ScreeningRow } from '@/api/types'
 import { RUBRIC_DIMENSIONS, flagLabel } from '@/utils/rubric'
+import { rowErrorText } from '@/utils/screeningError'
 
 const route = useRoute()
 const router = useRouter()
@@ -231,8 +232,8 @@ async function refresh(): Promise<void> {
     jobs.value = jobsData.jobs || []
     rows.value = screeningsData.screenings || []
     // 列表读模型暂未带 11 维明细；逐条读取报告用于排行榜的维度/Flag 筛选（失败静默降级）。
-    // 硬门槛拦截在规则层直接终结，没有匹配报告，跳过后端请求避免控制台无意义的 404。
-    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education'])
+    // 硬门槛拦截/运行失败在规则层直接终结，没有匹配报告，跳过后端请求避免控制台无意义的 404。
+    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error'])
     const entries = await Promise.all(
       rows.value.map(async (row) => {
         if (noReportStatuses.has(String(row.status || ''))) {
@@ -886,7 +887,16 @@ onMounted(async () => {
                 </div>
                 <span v-else class="muted">无</span>
               </td>
-              <td class="cell-status"><StatusPill :status="row.status" size="sm" /></td>
+              <td class="cell-status">
+                <StatusPill :status="row.status" size="sm" />
+                <p
+                  v-if="rowErrorText(row)"
+                  class="row-error-text"
+                  :data-testid="`candidate-error-${row.application_id}-${row.run_version}`"
+                >
+                  {{ rowErrorText(row) }}
+                </p>
+              </td>
               <td class="cell-actions">
                 <el-button text type="primary" size="small" :icon="DocumentAdd" @click="goReport(row)">
                   报告
@@ -1290,6 +1300,17 @@ onMounted(async () => {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--c-text-secondary);
+}
+
+/* 运行失败时的脱敏错误摘要：只展示错误码与短中文提示，允许换行但不撑破表格。 */
+.row-error-text {
+  margin: 6px 0 0;
+  max-width: 220px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--c-danger);
+  white-space: normal;
+  word-break: break-word;
 }
 
 .job-cell {

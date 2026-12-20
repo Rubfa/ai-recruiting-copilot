@@ -236,7 +236,8 @@ async def test_six_llm_skills_report_prompt_loader_versions(bundle):
         assert res.ok, res.error
         assert res.meta.mode == "mock"
         assert res.meta.prompt_version == loader.prompt_version(template), skill
-        if template in {"question-supplement", "match-score", "match-evidence-repair"}:
+        if template in {"question-supplement", "match-score", "match-evidence-repair", "resume-extract"}:
+            # resume-extract 自 P0 起升版 v0.2（显式声明 list[str] 字段与空数组语义）
             expected_version = "v0.2"
         else:
             expected_version = "v0.1"

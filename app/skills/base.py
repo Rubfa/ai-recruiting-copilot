@@ -20,13 +20,31 @@ from app.skills.manifest import validate_payload
 
 
 class SkillExecutionError(Exception):
-    """Skill 内部可预期失败（入参非法 / LLM 输出结构非法等）。"""
+    """Skill 内部可预期失败（入参非法 / LLM 输出结构非法等）。
 
-    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+    ``tokens``/``model``/``prompt_version``/``prompt_hash`` 用于失败路径审计：
+    已发生的 LLM 调用 token 必须如实进入 SkillMeta / step_runs，不得因失败记为 0。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        tokens: int = 0,
+        model: str = "",
+        prompt_version: str = "",
+        prompt_hash: str = "",
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.tokens = int(tokens or 0)
+        self.model = str(model or "")
+        self.prompt_version = str(prompt_version or "")
+        self.prompt_hash = str(prompt_hash or "")
 
 
 @dataclass
@@ -104,10 +122,20 @@ async def call_llm_json(
         parsed = json.loads(resp.content)
     except (json.JSONDecodeError, TypeError) as exc:
         raise SkillExecutionError(
-            "LLM_BAD_JSON", f"LLM 输出不是合法 JSON: {str(exc)[:160]}", retryable=True
+            "LLM_BAD_JSON",
+            f"LLM 输出不是合法 JSON: {str(exc)[:160]}",
+            retryable=True,
+            tokens=int(resp.tokens),
+            model=str(resp.model),
         ) from exc
     if not isinstance(parsed, dict):
-        raise SkillExecutionError("LLM_BAD_SCHEMA", "LLM 输出 JSON 顶层必须是对象", retryable=True)
+        raise SkillExecutionError(
+            "LLM_BAD_SCHEMA",
+            "LLM 输出 JSON 顶层必须是对象",
+            retryable=True,
+            tokens=int(resp.tokens),
+            model=str(resp.model),
+        )
     return parsed, int(resp.tokens), str(resp.model)
 
 
@@ -215,8 +243,16 @@ class SkillRegistry:
                 asset_sha256=(spec.asset_sha256 if spec else ""),
             )
 
-        def _fail(spec: SkillSpec | None, err: SkillError) -> SkillResult:
-            meta = _meta(spec)
+        def _fail(
+            spec: SkillSpec | None,
+            err: SkillError,
+            *,
+            model: str = "",
+            tokens: int = 0,
+            pv: str = "",
+            ph: str = "",
+        ) -> SkillResult:
+            meta = _meta(spec, model=model, tokens=tokens, pv=pv, ph=ph)
             _emit(meta, ok=False, error=err)
             return SkillResult(ok=False, error=err, meta=meta, trace_id=ctx.trace_id)
 
@@ -248,7 +284,14 @@ class SkillRegistry:
         try:
             outcome = await spec.handler(payload, ctx)
         except SkillExecutionError as exc:
-            return _fail(spec, SkillError(code=exc.code, message=exc.message, retryable=exc.retryable))
+            return _fail(
+                spec,
+                SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
+                model=exc.model,
+                tokens=exc.tokens,
+                pv=exc.prompt_version,
+                ph=exc.prompt_hash,
+            )
         except LLMProviderError as exc:
             return _fail(spec, SkillError(code=exc.code, message=exc.message, retryable=exc.retryable))
         except Exception as exc:  # noqa: BLE001 - 统一返回协议：内部错误也必须结构化

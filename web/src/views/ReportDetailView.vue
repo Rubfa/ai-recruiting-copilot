@@ -44,6 +44,7 @@ import type {
   ScreeningView,
 } from '@/api/types'
 import { degreeLabel, flagLabel, runStatusLabel } from '@/utils/rubric'
+import { formatScreeningError } from '@/utils/screeningError'
 
 type DecisionKind = '通过' | '待定' | '驳回' | '淘汰'
 
@@ -206,7 +207,8 @@ const nonActionableReason = computed(() => {
     return '题单校验未通过：该运行已终止，没有可执行的 HR 决策。'
   }
   if (status === 'error') {
-    return '运行失败：请先排查运行错误，当前没有可执行的 HR 决策。'
+    // 只展示后端脱敏后的错误码与固定短中文提示，不渲染原始异常或简历内容。
+    return `运行失败：${formatScreeningError(view.value?.error)} 当前没有可执行的 HR 决策。`
   }
   if (gate && gate.passed === false) {
     return '硬门槛未通过：当前没有可执行的 HR 决策。'
@@ -513,9 +515,11 @@ async function load(version?: number): Promise<void> {
       fallbackView && Number(fallbackView.run_version) === target
         ? fallbackView
         : await getScreening(applicationId.value, target)
-    // 硬门槛环节直接终结的运行没有匹配报告：跳过报告请求，避免无意义的 404 控制台噪音。
+    // 硬门槛环节/运行失败直接终结的运行没有匹配报告：跳过报告请求，避免无意义的 404 控制台噪音。
     const skipReport =
-      viewData.status === 'rejected_hard_gate' || viewData.status === 'needs_manual_education'
+      viewData.status === 'rejected_hard_gate' ||
+      viewData.status === 'needs_manual_education' ||
+      viewData.status === 'error'
     const [reportData, decisionData] = await Promise.all([
       skipReport
         ? Promise.resolve(null)
@@ -548,7 +552,11 @@ async function load(version?: number): Promise<void> {
     report.value = reportData?.report || viewData.match_report || null
     decisions.value = decisionData.decisions || []
     if (!report.value) {
-      error.value = '匹配报告尚未生成，请稍后刷新或检查筛选运行状态。'
+      // status=error 时展示后端脱敏错误摘要（错误码 + 固定短中文提示），其余状态保留原提示。
+      error.value =
+        viewData.status === 'error'
+          ? `运行失败：${formatScreeningError(viewData.error)}`
+          : '匹配报告尚未生成，请稍后刷新或检查筛选运行状态。'
     }
     activeDecision.value = ''
     decisionReason.value = ''

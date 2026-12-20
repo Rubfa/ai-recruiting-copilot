@@ -14,9 +14,42 @@ import {
   UploadFilled,
 } from '@element-plus/icons-vue'
 import ModeBadge from '@/components/ModeBadge.vue'
+import { useHealth } from '@/composables/useHealth'
 
 const route = useRoute()
 const router = useRouter()
+// 顶栏环境标签与页脚说明跟随 /api/health 的实际运行模式，避免真实 LLM 模式下仍声称 Mock/本地演示。
+const { state: healthState, mode: healthMode, isMock } = useHealth()
+const envChip = computed(() => {
+  if (healthState.loading && !healthState.data) {
+    return { label: '环境检测中', title: '正在读取后端健康检查以确认运行模式' }
+  }
+  if (!healthState.data) {
+    return { label: '环境未确认', title: '健康检查失败，无法确认当前运行模式' }
+  }
+  if (isMock.value) {
+    return { label: '本地演示环境', title: '当前为 Mock 模式：数据写入本机 SQLite，不调用真实 LLM 服务' }
+  }
+  if (healthMode.value === 'real') {
+    return { label: '真实服务环境', title: '当前已连接真实 LLM 服务；数据写入本机 SQLite，不连接其他外部服务' }
+  }
+  return { label: '环境未确认', title: '后端返回未知运行模式，无法确认当前是否调用真实服务' }
+})
+const footerNote = computed(() => {
+  if (healthState.loading && !healthState.data) {
+    return '正在检测后端运行模式；分数与硬门槛始终由确定性代码计算。'
+  }
+  if (!healthState.data) {
+    return '后端运行模式未确认；分数与硬门槛由确定性代码计算，不代表真实招聘结论。'
+  }
+  if (isMock.value) {
+    return '本演示仅使用模拟数据与 Mock LLM，不代表真实招聘结论。'
+  }
+  if (healthMode.value === 'real') {
+    return '当前使用真实 LLM 服务；分数与硬门槛由确定性代码计算，不代表真实招聘结论。'
+  }
+  return '运行模式未确认；分数与硬门槛由确定性代码计算，不代表真实招聘结论。'
+})
 
 interface NavItem {
   label: string
@@ -109,9 +142,9 @@ function navigate(item: NavItem): void {
       </div>
 
       <div class="topbar-right">
-        <span class="env-chip" title="当前为本地演示环境：数据写入本机 SQLite，不连接真实外部服务">
+        <span class="env-chip" :title="envChip.title" data-testid="shell-env-chip">
           <span class="env-dot" aria-hidden="true"></span>
-          本地演示环境
+          {{ envChip.label }}
         </span>
         <ModeBadge />
       </div>
@@ -157,7 +190,7 @@ function navigate(item: NavItem): void {
         </RouterView>
         <footer class="content-foot">
           <span>识才 · AI 招聘助手</span>
-          <span>本演示仅使用模拟数据与 Mock LLM，不代表真实招聘结论。</span>
+          <span data-testid="shell-footer-note">{{ footerNote }}</span>
         </footer>
       </main>
     </div>

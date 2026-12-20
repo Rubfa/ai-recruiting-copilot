@@ -12,6 +12,6 @@
   - `extra_sections` 仅由后端按未归类章节原文补齐，LLM 输出非空直接拒绝；全部章节连续互斥覆盖 `[0, len(parsed_text))`，长度之和守恒。
   - `schema_version`/`template_version` 回显不一致 fail-closed；后端最终以配置值覆盖并写入 `extractor_version`。
   - `extraction_meta`/摘要只作审计，不能作为评分证据。
-- **版本资产**：`prompt_version=resume-extract@v0.1`；冻结模板资产 `app/skills/assets/resume-template-v1.json` 为代码资产（不进 config_items），其 sha256 记录在 manifest `asset_sha256`、抽取审计元数据与报告元数据。
+- **版本资产**：`prompt_version=resume-extract@v0.2`；冻结模板资产 `app/skills/assets/resume-template-v1.json` 为代码资产（不进 config_items），其 sha256 记录在 manifest `asset_sha256`、抽取审计元数据与报告元数据。
 - **失败语义**：schema/覆盖/LLM 输出非法 → Skill 返回结构化错误（如 `RESUME_EVIDENCE_SCHEMA_INVALID` / `RESUME_EVIDENCE_COVERAGE_INVALID`），图节点将 `match_draft` 置 `status=ERROR`；单条 quote 不可回验只丢弃并计数，不吞掉结构错误。
 - **Mock**：`MockProvider` 的 `resume_extract` 分支按输入 `sections` 确定性生成合法 bundle（不固定吐 JSON），并支持负例标记（见 `app/providers/mock_engine.py`）。

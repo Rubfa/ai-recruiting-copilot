@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterator
 
 from app.core.redaction import redact_text
 from app.domain.models import utc_now_iso
+from app.core.error_summary import sanitize_schema_feedback
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +358,10 @@ def _summarize_result(result: Any) -> dict[str, Any]:
             "coverage_gap_count": int(ev_meta.get("coverage_gap_count") or 0),
             "total_chars": int(ev_meta.get("total_chars") or 0),
             "covered_chars": int(ev_meta.get("covered_chars") or 0),
+            # 重试审计白名单：只保留计数/错误码/脱敏 loc+reason 摘要，不含原文/quote/PII
+            "retry_count": int(ev_meta.get("retry_count") or 0),
+            "retry_error_code": _redact_short(ev_meta.get("retry_error_code") or "", 80),
+            "retry_error_summary": sanitize_schema_feedback(ev_meta.get("retry_error_summary") or "", max_len=240),
         }
     audit = result.get("evidence_audit")
     if isinstance(audit, dict):

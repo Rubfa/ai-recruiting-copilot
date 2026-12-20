@@ -40,6 +40,7 @@ from app.core.object_store import (
     build_object_store,
     persist_parsed_document,
 )
+from app.core.error_summary import summarize_run_error
 from app.core.redaction import redact_text
 from app.core.settings import Settings, load_settings
 from app.domain.enums import DegreeLevel, DocumentKind, HRDecision, RerunFrom
@@ -306,7 +307,8 @@ def _screening_view(result: EngineResult) -> dict[str, Any]:
         "rag_status": state.get("rag_status")
         or (state.get("question_set") or {}).get("rag_status")
         or get_last_rag_status(),
-        "error": state.get("error"),
+        # 运行错误对外只返回「前缀:错误码:固定短中文提示」脱敏摘要，不回显原始错误正文/PII。
+        "error": summarize_run_error(state.get("error")),
         "validation_errors": state.get("validation_errors") or [],
     }
 
@@ -351,7 +353,8 @@ def _snapshot_view(
         "rag_status": values.get("rag_status")
         or (values.get("question_set") or {}).get("rag_status")
         or get_last_rag_status(),
-        "error": values.get("error"),
+        # 运行错误对外只返回脱敏摘要；run_row 已由 _decode_run_row 同步脱敏 final_payload.error。
+        "error": summarize_run_error(values.get("error")),
         "validation_errors": values.get("validation_errors") or [],
         "run": run_row,
     }
@@ -364,11 +367,15 @@ def _decode_run_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
     raw = out.pop("final_payload_json", None)
     if raw:
         try:
-            out["final_payload"] = json.loads(raw)
+            payload = json.loads(raw)
         except (TypeError, ValueError):
-            out["final_payload"] = {}
+            payload = {}
     else:
-        out["final_payload"] = {}
+        payload = {}
+    if isinstance(payload, dict) and "error" in payload:
+        # 落库的 final_payload.error 可能是内部错误原文；API 读模型统一收敛为脱敏摘要。
+        payload = {**payload, "error": summarize_run_error(payload.get("error"))}
+    out["final_payload"] = payload if isinstance(payload, dict) else {}
     return out
 
 

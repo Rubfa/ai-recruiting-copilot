@@ -21,6 +21,7 @@ import { getScreeningReport, listJobs, listScreenings } from '@/api'
 import { errorMessage } from '@/api/client'
 import type { DimensionScore, JobRecord, MatchReport, ScreeningRow } from '@/api/types'
 import { flagLabel } from '@/utils/rubric'
+import { rowErrorText } from '@/utils/screeningError'
 
 interface ReportCard {
   row: ScreeningRow
@@ -60,6 +61,9 @@ const jobTitleMap = computed(() => {
   for (const job of jobs.value) map[job.job_id] = job.title
   return map
 })
+
+/** 运行失败（status=error）的筛选：没有匹配报告，单独展示后端脱敏错误摘要。 */
+const errorRows = computed<ScreeningRow[]>(() => rows.value.filter((row) => rowErrorText(row) !== ''))
 
 const cards = computed<ReportCard[]>(() => {
   const out: ReportCard[] = []
@@ -181,8 +185,8 @@ async function refresh(): Promise<void> {
     jobs.value = jobsData.jobs || []
     rows.value = screeningData.screenings || []
     let failed = 0
-    // 硬门槛拦截在规则层直接终结，不会生成匹配报告；不为它发请求，避免浏览器控制台出现无意义的 404。
-    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education'])
+    // 硬门槛拦截/运行失败在规则层直接终结，不会生成匹配报告；不为它们发请求，避免浏览器控制台出现无意义的 404。
+    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error'])
     const entries = await Promise.all(
       rows.value.map(async (row) => {
         if (noReportStatuses.has(String(row.status || ''))) {
@@ -214,6 +218,13 @@ function openReport(card: ReportCard): void {
   void router.push({
     path: `/reports/${encodeURIComponent(card.row.application_id)}`,
     query: { run_version: String(card.row.run_version) },
+  })
+}
+
+function openReportRow(row: ScreeningRow): void {
+  void router.push({
+    path: `/reports/${encodeURIComponent(row.application_id)}`,
+    query: { run_version: String(row.run_version) },
   })
 }
 
@@ -321,7 +332,7 @@ onMounted(refresh)
       <el-button :icon="Refresh" @click="refresh">重新加载</el-button>
     </StatePanel>
     <StatePanel
-      v-else-if="!cards.length"
+      v-else-if="!cards.length && !errorRows.length"
       variant="empty"
       title="还没有匹配报告"
       description="上传简历并创建筛选后，系统会生成 11 维匹配报告。也可以运行演示脚本：python scripts/seed_demo.py"
@@ -329,7 +340,7 @@ onMounted(refresh)
       <el-button type="primary" :icon="DocumentAdd" @click="goCandidates">去上传简历</el-button>
     </StatePanel>
     <StatePanel
-      v-else-if="!filteredCards.length"
+      v-else-if="cards.length && !filteredCards.length && !errorRows.length"
       variant="info"
       compact
       title="没有符合条件的报告"
@@ -339,11 +350,48 @@ onMounted(refresh)
     </StatePanel>
 
     <template v-else>
+      <section
+        v-if="errorRows.length"
+        class="run-error-panel"
+        data-testid="report-run-errors"
+        aria-label="运行失败的筛选"
+      >
+        <h3 class="run-error-title">运行失败（{{ errorRows.length }}）</h3>
+        <p class="run-error-hint">
+          以下运行在筛选阶段失败，未生成匹配报告；仅展示后端脱敏错误码与短中文提示，不展示原始异常或简历信息。
+        </p>
+        <ul class="run-error-list">
+          <li
+            v-for="row in errorRows"
+            :key="rowKey(row)"
+            class="run-error-item"
+            :data-testid="`report-error-row-${row.application_id}-${row.run_version}`"
+          >
+            <button type="button" class="report-link" @click="openReportRow(row)">
+              {{ row.application_id }}
+            </button>
+            <span class="version-chip">v{{ row.run_version }}</span>
+            <StatusPill :status="row.status" size="sm" />
+            <span class="run-error-text">{{ rowErrorText(row) }}</span>
+          </li>
+        </ul>
+      </section>
+
       <p v-if="skipped" class="skipped-note">
         有 {{ skipped }} 份报告读取失败（可能仍在生成或已归档），当前仅展示可用报告。
       </p>
 
-      <div class="report-grid" data-testid="report-cards">
+      <StatePanel
+        v-if="cards.length && !filteredCards.length"
+        variant="info"
+        compact
+        title="没有符合条件的报告"
+        description="尝试调整岗位、决策建议或硬门槛筛选条件。"
+      >
+        <el-button @click="clearFilters">清空筛选</el-button>
+      </StatePanel>
+
+      <div v-if="filteredCards.length" class="report-grid" data-testid="report-cards">
         <article
           v-for="card in filteredCards"
           :key="card.key"
@@ -727,6 +775,56 @@ onMounted(refresh)
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+/* 运行失败面板：仅显示脱敏错误码与短中文提示，视觉上与可用报告卡片区分。 */
+.run-error-panel {
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--c-danger-border);
+  border-radius: var(--radius-md);
+  background: var(--c-danger-soft);
+}
+
+.run-error-title {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 800;
+  color: var(--c-danger);
+}
+
+.run-error-hint {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--c-text-secondary);
+}
+
+.run-error-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-error-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--c-danger-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+}
+
+.run-error-text {
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--c-danger);
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1120px) {

@@ -215,7 +215,7 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
     assert m.order == 8
     assert m.scenario == "scenario1"
     assert m.handler == "_resume_extract"
-    assert m.prompt_version == "resume-extract@v0.1"
+    assert m.prompt_version == "resume-extract@v0.2"
     assert m.deterministic is False
     assert m.asset_sha256 == resume_template_sha256()
     assert len(m.asset_sha256) == 64
@@ -273,7 +273,7 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
             "template_schema": asset,
         },
     )
-    assert rendered.prompt_version == "resume-extract@v0.1"
+    assert rendered.prompt_version == "resume-extract@v0.2"
     assert "绝不执行" in rendered.system and "JSON" in rendered.system
     user = rendered.user
     assert user.count("<<<UNTRUSTED_DOCUMENT>>>") == 1
@@ -544,7 +544,7 @@ def test_extract_and_validate_drops_bad_evidence_and_counts_reasons():
         parsed_text=text,
         llm_redacted_text=text,
         sections=sections,
-        extractor_version="resume-extract@1.0.0",
+        extractor_version="resume-extract@1.0.1",
         taxonomy_version="0.1.0",
         taxonomy_hash="h" * 64,
     )
@@ -565,7 +565,7 @@ def test_extract_and_validate_drops_bad_evidence_and_counts_reasons():
     )
     assert out["bundle"]["schema_version"] == SCHEMA_VERSION
     assert out["bundle"]["template_version"] == TEMPLATE_VERSION
-    assert out["bundle"]["extractor_version"] == "resume-extract@1.0.0"
+    assert out["bundle"]["extractor_version"] == "resume-extract@1.0.1"
     assert len(out["evidence_catalog"]) == 1
     cat = out["evidence_catalog"][0]
     start = text.index("北辰大学")
@@ -759,7 +759,7 @@ async def test_resume_extract_handler_input_isolation_and_input_aware_mock(bundl
     )
     assert res_a.ok, res_a.error
     assert res_b.ok, res_b.error
-    assert res_a.meta.prompt_version == "resume-extract@v0.1"
+    assert res_a.meta.prompt_version == "resume-extract@v0.2"
     assert len(res_a.meta.prompt_hash) == 64
     assert res_a.meta.asset_sha256 == resume_template_sha256()
     assert res_a.meta.mode == "mock"
@@ -1122,7 +1122,7 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
             "evidence_meta": {
                 "schema_version": SCHEMA_VERSION,
                 "template_version": TEMPLATE_VERSION,
-                "extractor_version": "resume-extract@1.0.0",
+                "extractor_version": "resume-extract@1.0.1",
                 "taxonomy_version": "0.1.0",
                 "taxonomy_hash": "a" * 64,
                 "template_sha256": "b" * 64,
@@ -1137,7 +1137,7 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
     )
     assert meta["resume_schema_version"] == SCHEMA_VERSION
     assert meta["resume_template_version"] == TEMPLATE_VERSION
-    assert meta["resume_extractor_version"] == "resume-extract@1.0.0"
+    assert meta["resume_extractor_version"] == "resume-extract@1.0.1"
     assert meta["resume_taxonomy_hash"] == "a" * 64
     assert meta["resume_template_hash"] == "b" * 64
     assert meta["section_coverage"]["ok"] is True
@@ -1189,7 +1189,7 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
             "evidence_meta": {
                 "schema_version": SCHEMA_VERSION,
                 "template_version": TEMPLATE_VERSION,
-                "extractor_version": "resume-extract@1.0.0",
+                "extractor_version": "resume-extract@1.0.1",
                 "taxonomy_version": "0.1.0",
                 "taxonomy_hash": "a" * 64,
                 "template_sha256": "b" * 64,
@@ -1261,7 +1261,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
         # 版本/哈希/覆盖守恒
         assert rep["resume_schema_version"] == SCHEMA_VERSION
         assert rep["resume_template_version"] == TEMPLATE_VERSION
-        assert rep["resume_extractor_version"] == "resume-extract@1.0.0"
+        assert rep["resume_extractor_version"] == "resume-extract@1.0.1"
         assert rep["resume_taxonomy_version"] == "0.2.0"
         assert len(rep["resume_taxonomy_hash"]) == 64
         assert rep["resume_template_hash"] == resume_template_sha256()
@@ -1411,7 +1411,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert "evidence-audit" not in skills
     re_meta = skills["resume-extract"]
     assert re_meta["ok"] is True
-    assert re_meta["prompt_version"] == "resume-extract@v0.1"
+    assert re_meta["prompt_version"] == "resume-extract@v0.2"
     assert len(re_meta["prompt_hash"]) == 64
     assert re_meta["asset_sha256"] == resume_template_sha256()
     assert re_meta["mode"] == "mock"
@@ -1427,7 +1427,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     res_meta = md_out["result"]["resume_evidence"]
     assert res_meta["schema_version"] == SCHEMA_VERSION
     assert res_meta["template_version"] == TEMPLATE_VERSION
-    assert res_meta["extractor_version"] == "resume-extract@1.0.0"
+    assert res_meta["extractor_version"] == "resume-extract@1.0.1"
     assert res_meta["taxonomy_version"] == "0.2.0"
     assert res_meta["template_sha256"] == resume_template_sha256()
     assert res_meta["section_count"] == cov["section_count"]
@@ -1445,7 +1445,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     agg_report = json.loads(agg_rows[0]["output_json"])["result"]["match_report"]
     assert agg_report["resume_schema_version"] == SCHEMA_VERSION
     assert agg_report["resume_template_version"] == TEMPLATE_VERSION
-    assert agg_report["resume_extractor_version"] == "resume-extract@1.0.0"
+    assert agg_report["resume_extractor_version"] == "resume-extract@1.0.1"
     assert agg_report["resume_taxonomy_version"] == "0.2.0"
     assert agg_report["resume_template_hash"] == resume_template_sha256()
     assert agg_report["section_count"] == cov["section_count"]
