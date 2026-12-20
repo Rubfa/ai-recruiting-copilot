@@ -468,4 +468,3 @@ def test_api_cli_interview_service_bundle_hash_consistent(
     code, summary = asyncio.run(cli._run_demo(args))
     assert code == 0, summary
     assert summary["snapshot_hash"] == expected_hash
-
