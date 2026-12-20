@@ -102,7 +102,9 @@ def _validate_present_items(present: bool, items: list[Any], owner: str) -> None
 # 各槽位条目
 # --------------------------------------------------------------------------- #
 class BasicInfoItem(_StrictModel):
-    field: str = Field(min_length=1)
+    # basic_info.{field} 作为 catalog evidence_id 的字段段，禁止 '.'、':' 与换行，避免
+    # 分隔歧义（P2-3）；枚举不限制，与模板 field_constraints 保持一致。
+    field: str = Field(min_length=1, max_length=64, pattern=r"^[^.:\r\n]+$")
     value: str = Field(min_length=1)
     evidence: list[EvidenceQuote] = Field(default_factory=list)
 

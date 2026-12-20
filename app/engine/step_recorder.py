@@ -354,6 +354,7 @@ def _summarize_result(result: Any) -> dict[str, Any]:
             "evidence_unverified_count": int(ev_meta.get("evidence_unverified_count") or 0),
             "unverified_by_reason": {str(k): int(v) for k, v in unverified.items()},
             "coverage_ok": bool(ev_meta.get("coverage_ok")),
+            "coverage_gap_count": int(ev_meta.get("coverage_gap_count") or 0),
             "total_chars": int(ev_meta.get("total_chars") or 0),
             "covered_chars": int(ev_meta.get("covered_chars") or 0),
         }

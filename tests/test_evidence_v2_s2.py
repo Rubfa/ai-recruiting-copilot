@@ -7,7 +7,7 @@
 - MockProvider 输入感知且负例可构造；空简历/空章节/缺章/英文/fallback/extra_sections；
 - 章节内双视图逐字回验（禁止全文 find 首个匹配）、单条 quote 丢弃计数；
 - 结构级失败显式 ERROR；catalog→dimension 证据映射；report_json 加法元数据；
-- evidence_spans 仅落最终引用 span 且幂等；step_runs 白名单不含原文/quote/PII。
+- evidence_spans 仅落 state 证据白名单 span（profile+dims+gate，不含 catalog-only）且幂等；step_runs 白名单不含原文/quote/PII。
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ from app.services.resume_evidence import (
     split_resume_for_extraction,
 )
 from app.skills import SkillContext, build_registry
-from app.skills.manifest import default_manifest_dir, load_manifests_dir
+from app.skills.manifest import default_manifest_dir, load_manifests_dir, validate_payload
 
 pytestmark = pytest.mark.integration
 
@@ -219,6 +219,17 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
     assert m.deterministic is False
     assert m.asset_sha256 == resume_template_sha256()
     assert len(m.asset_sha256) == 64
+    # P2-1：manifest 入参 schema 必须封闭，额外 job 等字段在 registry schema 校验即被拒绝
+    assert m.input_schema.get("additionalProperties") is False
+    schema_errors = validate_payload(
+        m.input_schema,
+        {
+            "doc_id": "doc-schema",
+            "parsed_text": "## 教育背景" + chr(10) + "北辰大学 本科" + chr(10),
+            "job": JOB,
+        },
+    )
+    assert schema_errors and any("job" in err for err in schema_errors), schema_errors
     assert (default_manifest_dir() / "resume-extract" / "SKILL.md").is_file()
     assert set(manifests) == {
         "ingest-parse",
@@ -240,6 +251,11 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
     assert asset["extra_sections"]["backend_generated"] is True
     assert asset["extra_sections"]["llm_must_be_empty"] is True
     assert asset["extraction_meta"]["audit_only"] is True
+    # P2-3：basic_info.field 为自由文本，但模板声明安全约束（无 ./: /换行，长度 1-64）
+    field_constraints = asset["slots"]["basic_info"]["field_constraints"]
+    expected_pattern = "^[^.:" + chr(92) + "r" + chr(92) + "n]+$"
+    assert field_constraints["pattern"] == expected_pattern
+    assert field_constraints["max_length"] == 64
 
     rendered = PromptLoader().render(
         "resume-extract",
@@ -311,6 +327,54 @@ def _mutate(raw):
     def missing_slot(r):
         r.pop("education")
 
+    def basic_info_field_dot(r):
+        r["basic_info"] = {
+            "present": True,
+            "items": [
+                {
+                    "field": "邮箱.主",
+                    "value": "a***@example.com",
+                    "evidence": [{"quote": "姓名：李雷", "section_id": "sec-001"}],
+                }
+            ],
+        }
+
+    def basic_info_field_colon(r):
+        r["basic_info"] = {
+            "present": True,
+            "items": [
+                {
+                    "field": "邮箱:主",
+                    "value": "a***@example.com",
+                    "evidence": [{"quote": "姓名：李雷", "section_id": "sec-001"}],
+                }
+            ],
+        }
+
+    def basic_info_field_too_long(r):
+        r["basic_info"] = {
+            "present": True,
+            "items": [
+                {
+                    "field": "字" * 65,
+                    "value": "x",
+                    "evidence": [{"quote": "姓名：李雷", "section_id": "sec-001"}],
+                }
+            ],
+        }
+
+    def basic_info_field_blank(r):
+        r["basic_info"] = {
+            "present": True,
+            "items": [
+                {
+                    "field": "",
+                    "value": "李雷",
+                    "evidence": [{"quote": "姓名：李雷", "section_id": "sec-001"}],
+                }
+            ],
+        }
+
     def unknown_error_subclass(r):
         r["basic_info"] = {
             "present": True,
@@ -335,6 +399,10 @@ def _mutate(raw):
         ("confidence_range", bad_confidence),
         ("missing_slot", missing_slot),
         ("basic_info_extra_field", unknown_error_subclass),
+        ("basic_info_field_dot", basic_info_field_dot),
+        ("basic_info_field_colon", basic_info_field_colon),
+        ("basic_info_field_too_long", basic_info_field_too_long),
+        ("basic_info_field_blank", basic_info_field_blank),
     ]
 
 
@@ -364,6 +432,21 @@ def test_resume_evidence_bundle_accepts_empty_and_locked_versions():
     assert bundle2.template_version == ""
     # 基本信息的 evidence 不允许带 field（模板契约：只有 quote + section_id）
     assert SLOT_EVIDENCE_FIELDS["basic_info"] == ()
+    # P2-3：basic_info.field 为自由文本，但不得含 "." / ":" / 换行且长度 1-64
+    raw_ok = _empty_bundle_raw()
+    raw_ok["basic_info"] = {
+        "present": True,
+        "items": [
+            {
+                "field": "求职意向",
+                "value": "后端开发",
+                "evidence": [{"quote": "姓名：李雷", "section_id": "sec-001"}],
+            }
+        ],
+    }
+    ok_bundle = validate_resume_bundle(raw_ok)
+    assert ok_bundle.basic_info.present is True
+    assert ok_bundle.basic_info.items[0].field == "求职意向"
 
 
 # --------------------------------------------------------------------------- #
@@ -541,6 +624,79 @@ def test_extract_and_validate_extra_sections_forbidden_and_coverage_invalid():
     assert exc_cov2.value.code == "RESUME_EVIDENCE_COVERAGE_INVALID"
 
 
+def test_extract_and_validate_section_text_tamper_and_known_section_coverage_gaps():
+    """P2-2：section.text 必须与 parsed_text 区间一致；已知类别整节省略/无有效证据只打审计缺口，不改变覆盖守恒语义。"""
+    text = "## 技能清单" + chr(10) + "Python、FastAPI、Redis" + chr(10)
+    redacted, _ = build_llm_redacted_text(text)
+    sections = split_resume_for_extraction(text, redacted)
+    assert len(sections) == 1 and sections[0]["category"] == "skills"
+
+    # 同长度篡改 section.text：不得靠字符数蒙混过关
+    tampered = [dict(sections[0])]
+    tampered[0]["text"] = tampered[0]["text"].replace("Python", "Pythom")
+    assert len(tampered[0]["text"]) == len(sections[0]["text"])
+    with pytest.raises(ResumeEvidenceValidationError) as exc_tamper:
+        extract_and_validate(
+            _empty_bundle_raw(),
+            doc_id="doc-tamper",
+            parsed_text=text,
+            llm_redacted_text=redacted,
+            sections=tampered,
+        )
+    assert exc_tamper.value.code == "RESUME_EVIDENCE_COVERAGE_INVALID"
+    assert "不一致" in exc_tamper.value.message
+
+    # 已知类别整节省略（present:false）：覆盖守恒仍通过，但审计缺口标记
+    out_absent = extract_and_validate(
+        _empty_bundle_raw(),
+        doc_id="doc-gap-absent",
+        parsed_text=text,
+        llm_redacted_text=redacted,
+        sections=sections,
+    )
+    meta_absent = out_absent["evidence_meta"]
+    assert meta_absent["coverage_ok"] is True
+    assert meta_absent["evidence_verified_count"] == 0
+    assert meta_absent["coverage_gap_count"] == 1
+    gap_absent = meta_absent["coverage_gap_sections"][0]
+    assert gap_absent["section_id"] == "sec-001"
+    assert gap_absent["label"] == "专业技能"
+    assert gap_absent["category"] == "skills"
+    assert gap_absent["slots"] == ["skills"]
+    assert gap_absent["reason"] == "known_section_all_slots_absent"
+    assert out_absent["section_coverage"]["coverage_gap_count"] == 1
+    assert out_absent["section_coverage"]["coverage_gap_sections"] == meta_absent["coverage_gap_sections"]
+
+    # present:true 但所有 quote 都不可回验（被丢弃）→ 无有效证据缺口（仍不改变评分/降级语义）
+    raw_present = _empty_bundle_raw()
+    raw_present["skills"] = {
+        "present": True,
+        "groups": [
+            {
+                "category": "技术栈",
+                "items": ["Python"],
+                "evidence": [
+                    {"quote": "不存在的技能行", "section_id": "sec-001", "field": "items"}
+                ],
+            }
+        ],
+    }
+    out_unverified = extract_and_validate(
+        raw_present,
+        doc_id="doc-gap-unverified",
+        parsed_text=text,
+        llm_redacted_text=redacted,
+        sections=sections,
+    )
+    meta_unverified = out_unverified["evidence_meta"]
+    assert meta_unverified["coverage_ok"] is True
+    assert meta_unverified["evidence_verified_count"] == 0
+    assert meta_unverified["evidence_unverified_count"] == 1
+    assert meta_unverified["coverage_gap_count"] == 1
+    assert meta_unverified["coverage_gap_sections"][0]["reason"] == "known_section_no_verified_evidence"
+    assert out_unverified["evidence_catalog"] == []
+
+
 def test_extract_and_validate_dual_view_basic_info_maps_original_span():
     text = "## 基本信息\n姓名：李雷\n电话：13800138000\n"
     redacted, _ = build_llm_redacted_text(text)
@@ -578,6 +734,8 @@ def test_extract_and_validate_dual_view_basic_info_maps_original_span():
     )
     assert out["evidence_meta"]["evidence_verified_count"] == 1
     assert out["evidence_meta"]["evidence_unverified_count"] == 0
+    assert out["evidence_meta"]["coverage_gap_count"] == 0
+    assert out["section_coverage"]["coverage_gap_count"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -634,6 +792,18 @@ async def test_resume_extract_handler_input_isolation_and_input_aware_mock(bundl
         for pii in ("张伟", "李娜", "13800138000", "13900139000", "zhangwei@example.com", "lina@example.com"):
             assert pii not in user
         assert JOB["job_id"] not in user  # 不传岗位信息（input_data 键集已单独校验）
+
+    # P2-1：extra job 字段在 registry input_schema 校验即被拒绝，不触发 handler/LLM 调用
+    calls_before = len(provider.requests)
+    rejected = await registry.invoke(
+        "resume-extract",
+        {"doc_id": "doc-with-job", "parsed_text": RESUME_A, "job": JOB},
+        ctx,
+    )
+    assert rejected.ok is False
+    assert rejected.error is not None and rejected.error.code == "INVALID_INPUT"
+    assert "job" in rejected.error.message
+    assert len(provider.requests) == calls_before
 
     # catalog 标准 ID、原文切片可逆、section_id 落在对应章节范围内
     by_id = {s["section_id"]: s for s in split_resume_for_extraction(RESUME_A, red_a)}
@@ -921,10 +1091,30 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
         "char_end": 27,
         "sha256": hashlib.sha256(dim_quote.encode("utf-8")).hexdigest(),
     }
+    major_quote = "计算机科学与技术"
+    major_span = {
+        "evidence_id": "ev:doc-u:major:60:68",
+        "doc_id": "doc-u",
+        "field": "major",
+        "quote": major_quote,
+        "char_start": 60,
+        "char_end": 68,
+        "sha256": hashlib.sha256(major_quote.encode("utf-8")).hexdigest(),
+    }
+    gate_quote = "本科"
+    gate_span = {
+        "evidence_id": "ev:doc-u:degree_level:70:72",
+        "doc_id": "doc-u",
+        "field": "degree_level",
+        "quote": gate_quote,
+        "char_start": 70,
+        "char_end": 72,
+        "sha256": hashlib.sha256(gate_quote.encode("utf-8")).hexdigest(),
+    }
     state = {
         "resume_doc_id": "doc-u",
-        "profile": {"source_spans": []},
-        "hard_gate": {"span": None},
+        "profile": {"source_spans": [major_span]},
+        "hard_gate": {"span": gate_span},
         "dimensions": [{"id": "d01", "span": dim_span}],
         "resume_evidence_bundle": {
             "evidence_catalog": catalog,
@@ -941,7 +1131,9 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
             "section_coverage": {"ok": True, "total_chars": 90, "covered_chars": 90},
         },
     }
-    meta = _resume_report_metadata(state, [{"id": "d01", "span": dim_span}], [], None)
+    meta = _resume_report_metadata(
+        state, [{"id": "d01", "span": dim_span}], [major_span], gate_span
+    )
     assert meta["resume_schema_version"] == SCHEMA_VERSION
     assert meta["resume_template_version"] == TEMPLATE_VERSION
     assert meta["resume_extractor_version"] == "resume-extract@1.0.0"
@@ -961,15 +1153,77 @@ def test_report_metadata_helpers_map_catalog_to_dimension_and_filter_final_refs(
     assert meta["evidence_map"]["ev:doc-u:dim:d01:10:27"]["section_id"] == "sec-002"
     assert meta["evidence_map"]["ev:doc-u:work_experience.responsibilities:10:40"]["slot"] == "work_experience"
 
+    # P1-2：落库集合 = state 证据白名单（profile.source_spans + gate.span + dimensions[].span），
+    # 不再只按 report.evidence_refs（dims+gate）过滤；catalog-only ID 不落库。
     report = {"evidence_refs": ["ev:doc-u:dim:d01:10:27", "ev:missing:ref"]}
     final = _final_referenced_spans(state, report)
-    assert [s["evidence_id"] for s in final] == ["ev:doc-u:dim:d01:10:27"]
-    assert final[0]["doc_id"] == "doc-u"
-    assert final[0]["field"] == "dim:d01"
+    assert [s["evidence_id"] for s in final] == [
+        "ev:doc-u:major:60:68",
+        "ev:doc-u:degree_level:70:72",
+        "ev:doc-u:dim:d01:10:27",
+    ]
+    assert [s["field"] for s in final] == ["major", "degree_level", "dim:d01"]
+    assert all(s["doc_id"] == "doc-u" for s in final)
+    catalog_ids = {c["evidence_id"] for c in catalog}
+    assert not ({s["evidence_id"] for s in final} & catalog_ids)
+
+    # P2-4：未匹配 catalog 的 span 只按覆盖章节回填 section，不按 category 猜测 slot（publications_patents 可能 publications/patents）
+    pub_quote = "基于检索增强的简历筛选方法"
+    pub_span = {
+        "evidence_id": "ev:doc-pub:dim:d03:5:22",
+        "doc_id": "doc-pub",
+        "field": "dim:d03",
+        "quote": pub_quote,
+        "char_start": 5,
+        "char_end": 22,
+        "sha256": hashlib.sha256(pub_quote.encode("utf-8")).hexdigest(),
+    }
+    state_pub = {
+        "resume_doc_id": "doc-pub",
+        "profile": {"source_spans": [pub_span]},
+        "hard_gate": {"span": None},
+        "dimensions": [{"id": "d03", "span": pub_span}],
+        "resume_evidence_bundle": {
+            "evidence_catalog": [],
+            "evidence_meta": {
+                "schema_version": SCHEMA_VERSION,
+                "template_version": TEMPLATE_VERSION,
+                "extractor_version": "resume-extract@1.0.0",
+                "taxonomy_version": "0.1.0",
+                "taxonomy_hash": "a" * 64,
+                "template_sha256": "b" * 64,
+                "evidence_verified_count": 0,
+                "evidence_unverified_count": 0,
+            },
+            "section_coverage": {
+                "ok": True,
+                "total_chars": 60,
+                "covered_chars": 60,
+                "sections": [
+                    {
+                        "section_id": "sec-pub",
+                        "label": "论文专利",
+                        "category": "publications_patents",
+                        "char_start": 0,
+                        "char_end": 60,
+                        "char_len": 60,
+                        "source": "rule",
+                    }
+                ],
+            },
+        },
+    }
+    meta_pub = _resume_report_metadata(state_pub, [{"id": "d03", "span": pub_span}], [pub_span], None)
+    pub_ann = meta_pub["evidence_map"]["ev:doc-pub:dim:d03:5:22"]
+    assert pub_ann["section_id"] == "sec-pub"
+    assert pub_ann["section_label"] == "论文专利"
+    assert pub_ann["slot"] == ""
+    assert pub_ann["field"] == ""
+    assert meta_pub["catalog_dimension_map"] == []
 
 
 # --------------------------------------------------------------------------- #
-# 8. 端到端：API → 报告元数据 → step_runs 白名单 → evidence_spans 仅最终引用且幂等
+# 8. 端到端：API → 报告元数据 → step_runs 白名单 → evidence_spans 白名单落库且幂等
 # --------------------------------------------------------------------------- #
 def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path: Path):
     settings = _settings(tmp_path)
@@ -1018,6 +1272,8 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
         assert cov["sections"][-1]["label"] == "志愿经历"
         assert cov["sections"][-1]["category"] is None
         assert cov["extra_section_count"] == 1
+        assert cov["coverage_gap_count"] == 0
+        assert cov["coverage_gap_sections"] == []
         assert rep["evidence_verified_count"] > 0
         assert rep["evidence_unverified_count"] == 0
 
@@ -1099,10 +1355,23 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     ):
         assert stored_rep[key] == rep[key], key
 
-    # evidence_spans 仅落最终 report.evidence_refs 覆盖的 span，且不含 catalog-only ID
+    # P1-2：evidence_spans 落 state 证据白名单内全部 span（profile.source_spans + dims + gate），
+    # 不再只按 report.evidence_refs（dims+gate）过滤；catalog-only ID 仍不得落库。
     stored_ids = {r["evidence_id"] for r in span_rows}
-    assert stored_ids == set(rep["evidence_refs"])
-    catalog_only_ids = {e["catalog_evidence_id"] for e in dmap} - set(rep["evidence_refs"])
+    refs_set = set(rep["evidence_refs"])
+    assert refs_set <= stored_ids
+    profile_extra_ids = stored_ids - refs_set
+    assert len(profile_extra_ids) == 2
+    extra_by_field = {
+        r["evidence_id"].split(":")[2]: r for r in span_rows if r["evidence_id"] in profile_extra_ids
+    }
+    assert set(extra_by_field) == {"major", "skills"}
+    for extra_field, extra_row in extra_by_field.items():
+        assert extra_row["doc_id"] == doc_id
+        assert extra_row["quote"]
+        assert PII_RESUME[extra_row["char_start"] : extra_row["char_end"]] == extra_row["quote"], extra_field
+    assert len(span_rows) == len(refs_set) + 2
+    catalog_only_ids = {e["catalog_evidence_id"] for e in dmap} - refs_set
     assert catalog_only_ids
     assert not (stored_ids & catalog_only_ids)
     for r in span_rows:
@@ -1159,6 +1428,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert res_meta["extra_section_count"] == 1
     assert res_meta["evidence_verified_count"] == rep["evidence_verified_count"]
     assert res_meta["evidence_unverified_count"] == 0
+    assert res_meta["coverage_gap_count"] == 0
     assert res_meta["coverage_ok"] is True
     assert res_meta["total_chars"] == res_meta["covered_chars"] == len(PII_RESUME)
     assert res_meta["unverified_by_reason"] == {}
@@ -1197,6 +1467,102 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     finally:
         conn.close()
     assert count == len(span_rows)
+
+
+async def test_engine_evidence_spans_match_state_whitelist_and_retry_after_partial_write(
+    tmp_path: Path,
+):
+    """P1-2：引擎持久化的 span 集合必须等于 state 白名单（含 profile major/skills），且可幂等重放恢复。"""
+    settings = _settings(tmp_path)
+    db_path = tmp_path / "s2.sqlite"
+    doc_id = "doc-s2-engine"
+    app_id = "app-s2-engine"
+    engine = ScreeningEngine(settings, provider=MockProvider(), registry=build_registry())
+    async with engine:
+        await engine.store.save_document(
+            {
+                "doc_id": doc_id,
+                "kind": "resume",
+                "source_channel": "upload",
+                "filename": "resume-engine.md",
+                "sha256": hashlib.sha256(PII_RESUME.encode("utf-8")).hexdigest(),
+                "parser": "markdown",
+                "parse_status": "parsed",
+                "injection_hits": [],
+            }
+        )
+        started = await engine.start(
+            app_id, JOB, resume_text=PII_RESUME, resume_doc_id=doc_id
+        )
+        assert started.status == "awaiting_hr" and started.interrupted
+        state = started.state
+        evidence_ids = list(state["evidence_ids"])
+        assert evidence_ids and len(evidence_ids) == len(set(evidence_ids))
+        refs_set = set(state["match_report"]["evidence_refs"])
+        assert refs_set <= set(evidence_ids)
+        assert len(evidence_ids) == len(refs_set) + 2
+
+        # 待定决策会持久化报告与 state 白名单 span（随后再次挂起）
+        held = await engine.resume(
+            app_id,
+            {"decision": "待定", "reason": "补充材料后再评估", "operator": "hr-s2"},
+        )
+        assert held.interrupted and held.status == "awaiting_hr"
+        assert set(held.state["evidence_ids"]) == set(evidence_ids)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT evidence_id, doc_id, field, quote, char_start, char_end, sha256, created_at "
+                "FROM evidence_spans WHERE doc_id=?",
+                (doc_id,),
+            )
+        ]
+    finally:
+        conn.close()
+    stored_ids = {r["evidence_id"] for r in rows}
+    assert stored_ids == set(evidence_ids)
+    fields = {r["field"] for r in rows}
+    assert {"major", "skills", "dim:d01", "dim:d02"} <= fields
+    assert any(r["field"] == "degree_level" for r in rows)
+    # 非白名单 / catalog-only 证据不得落库
+    assert not any(
+        r["evidence_id"].split(":")[2].startswith(("work_experience.", "education.", "skills.", "basic_info."))
+        for r in rows
+    )
+
+    async def _resave(spans: list[dict]) -> int:
+        store = await BusinessStore.open(db_path)
+        try:
+            return await store.save_evidence_spans(spans)
+        finally:
+            await store.close()
+
+    assert await _resave(rows) == 0
+    # 模拟部分写入失败/丢行后重试：仅补齐缺失行，不重复覆盖
+    victim = rows[0]["evidence_id"]
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("DELETE FROM evidence_spans WHERE evidence_id=?", (victim,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert await _resave(rows) == 1
+    assert await _resave(rows) == 0
+    conn = sqlite3.connect(str(db_path))
+    try:
+        restored = {
+            r[0]
+            for r in conn.execute(
+                "SELECT evidence_id FROM evidence_spans WHERE doc_id=?", (doc_id,)
+            )
+        }
+    finally:
+        conn.close()
+    assert restored == set(evidence_ids)
 
 
 async def test_save_evidence_spans_skips_unregistered_synthetic_doc(tmp_path: Path):

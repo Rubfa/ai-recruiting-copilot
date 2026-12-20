@@ -55,7 +55,12 @@
       "section_categories": [
         "basic_info"
       ],
-      "notes": "field 为条目字段（姓名/电话/邮箱/求职意向等），不限制枚举；evidence 不含 field"
+      "field_constraints": {
+        "pattern": "^[^.:\\r\\n]+$",
+        "max_length": 64,
+        "notes": "field 为条目字段（姓名/电话/邮箱/求职意向等），不限制枚举；禁止 '.'、':' 与换行，避免字段标识拼接时分隔歧义"
+      },
+      "notes": "field 为条目字段（姓名/电话/邮箱/求职意向等），不限制枚举，但须满足 field_constraints；evidence 不含 field"
     },
     "education": {
       "kind": "items",

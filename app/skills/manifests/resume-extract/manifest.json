@@ -16,13 +16,14 @@
     "max_input_chars": 400000,
     "max_output_chars": 200000
   },
-  "asset_sha256": "43f7585d9dce02b0e0159068a997ec110fc6accb88e5e4ec0d55e40a71299a2f",
+  "asset_sha256": "559f489624ea992e4fbf671d5949e9812ae77858819b46e1b2a9d4d9d7585b80",
   "input_schema": {
     "type": "object",
     "required": [
       "parsed_text",
       "doc_id"
     ],
+    "additionalProperties": false,
     "properties": {
       "parsed_text": {
         "type": "string"

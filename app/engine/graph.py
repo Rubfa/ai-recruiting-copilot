@@ -351,24 +351,14 @@ def _resume_report_metadata(
     coverage_sections = [
         s for s in (coverage.get("sections") or []) if isinstance(s, dict)
     ]
-    _category_to_slot = {
-        "basic_info": "basic_info",
-        "education": "education",
-        "work_experience": "work_experience",
-        "project_experience": "project_experience",
-        "skills": "skills",
-        "open_source": "open_source",
-        "publications_patents": "publications",
-        "awards_certifications": "awards",
-        "self_evaluation": "self_evaluation",
-    }
 
     def _fallback_annotation(span: dict[str, Any]) -> dict[str, Any]:
         """未落入某个 catalog 证据条目的最终 span：按覆盖章节范围补最小来源注解。
 
         典型场景：评分维度引用了章节标题或摘要行，它不是任何槽位字段证据，但仍是
-        最终 report.evidence_refs 的有效引用；evidence_map 仍为其提供 section 定位，
-        slot/field 留空以免伪造槽位字段来源。
+        最终白名单内的有效引用；evidence_map 仍为其提供 section 定位，slot/field
+        一律留空，不按 category 猜测槽位（例如 publications_patents 可能对应
+        publications 或 patents，无法仅凭 section 判定），以免伪造槽位字段来源。
         """
         try:
             start = int(span.get("char_start"))
@@ -386,11 +376,10 @@ def _resume_report_metadata(
                 best, best_len = sec, ce - cs
         if best is None:
             return {"section_id": "", "section_label": "", "slot": "", "field": ""}
-        category = best.get("category")
         return {
             "section_id": str(best.get("section_id") or ""),
             "section_label": str(best.get("label") or ""),
-            "slot": _category_to_slot.get(str(category), "") if category else "",
+            "slot": "",
             "field": "",
         }
 
@@ -460,8 +449,18 @@ def _resume_report_metadata(
     }
 
 
-def _final_referenced_spans(state: ScreeningState, report: dict[str, Any]) -> list[dict[str, Any]]:
-    """只返回最终报告 evidence_refs 引用的 span（dims + gate + 白名单内 profile span）。"""
+def _final_referenced_spans(
+    state: ScreeningState, report: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """返回 state 证据白名单内的全部 span（profile.source_spans + gate + dims 去重）。
+
+    落库集合与 ``state.evidence_ids`` 白名单一致（profile.source_spans 中仍被白名单
+    引用的 major/skills 等 span 不能因未进 report.evidence_refs 而漏落库）；
+    ``report.evidence_refs`` 仍保持既有 dims+gate 口径不变。仅存在于 catalog、
+    未被最终报告/白名单引用的证据不在此集合内，不落库。``report`` 参数保留以兼容
+    既有调用方。
+    """
+    _ = report  # report.evidence_refs 口径保持不变；落库以 state 白名单为准
     doc_id = str(state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}")
     spans_by_id: dict[str, dict[str, Any]] = {}
 
@@ -484,8 +483,7 @@ def _final_referenced_spans(state: ScreeningState, report: dict[str, Any]) -> li
     for d in state.get("dimensions") or []:
         if isinstance(d, dict) and isinstance(d.get("span"), dict):
             _add(d["span"])
-    refs = [str(r) for r in (report.get("evidence_refs") or [])]
-    return [spans_by_id[r] for r in refs if r in spans_by_id]
+    return list(spans_by_id.values())
 
 
 def _aggregate_state(
@@ -1235,7 +1233,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         job_id = str((state.get("job") or {}).get("job_id") or "")
         resume_doc_id = str(state.get("resume_doc_id") or "")
         parent_run_id = str(state.get("parent_run_id") or "")
-        # S2：仅最终报告 evidence_refs 引用的 span 幂等落库（不新增表/列）
+        # S2：仅 state 白名单内的 span（profile.source_spans + dims + gate）幂等落库；
+        # catalog-only 证据不落库，不新增表/列（INSERT OR IGNORE 幂等）。
         async def _save_report_evidence() -> None:
             spans = _final_referenced_spans(state, report)
             if spans:

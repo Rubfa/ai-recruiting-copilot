@@ -179,10 +179,12 @@ def validate_section_coverage(
                 [],
                 [],
             )
-        if end - start != len(str(sec["text"])):
+        section_text = str(sec["text"])
+        if end - start != len(section_text) or parsed_text[start:end] != section_text:
+            # 不只校对长度，还必须与原文区间逐字一致，防止篡改/错位章节文本绕过切分
             return (
                 False,
-                f"章节 {sec.get('section_id')} 文本长度与区间长度不一致",
+                f"章节 {sec.get('section_id')} 文本与原文区间不一致",
                 total,
                 covered,
                 [],
@@ -218,6 +220,53 @@ def validate_section_coverage(
             extra_sections,
         )
     return True, "", total, covered, sections_meta, extra_sections
+
+
+def _coverage_gaps(
+    sections_meta: list[dict[str, Any]],
+    final_bundle: ResumeEvidenceBundle,
+    catalog: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """检测已知类别章节被 LLM 整节省略/未消费的审计缺口（只标记，不改评分语义）。
+
+    ``coverage_ok`` 只表示章节分区守恒（全部 section 被已知槽位或 extra_sections 覆盖）；
+    本函数额外回答“已知类别章节是否真的被对应槽位和有效证据消费”：
+    - ``known_section_all_slots_absent``：该类别对应的槽位全部 present=false；
+    - ``known_section_no_verified_evidence``：有槽位 present=true，但没有一条通过回验的
+      evidence 来自该 section（引用被丢弃/指向别处）。
+    结果只写入 evidence_meta / section_coverage 审计字段，不改变 present/评分/降级语义。
+    """
+    verified_section_ids = {
+        str(c.get("section_id") or "") for c in catalog if isinstance(c, dict)
+    }
+    gaps: list[dict[str, Any]] = []
+    for sec in sections_meta:
+        category = sec.get("category")
+        if category not in _KNOWN_SECTION_CATEGORIES:
+            continue
+        slots = [
+            slot
+            for slot, cats in SLOT_SECTION_CATEGORIES.items()
+            if category in cats
+        ]
+        any_present = any(bool(getattr(final_bundle, slot).present) for slot in slots)
+        section_id = str(sec.get("section_id") or "")
+        if not any_present:
+            reason = "known_section_all_slots_absent"
+        elif section_id not in verified_section_ids:
+            reason = "known_section_no_verified_evidence"
+        else:
+            continue
+        gaps.append(
+            {
+                "section_id": section_id,
+                "label": str(sec.get("label") or ""),
+                "category": str(category),
+                "slots": slots,
+                "reason": reason,
+            }
+        )
+    return gaps
 
 
 def _rebuild_slots(
@@ -394,6 +443,8 @@ def extract_and_validate(
     # 二次严格校验最终结果（防止后端补齐产生非法结构）
     final_bundle = validate_resume_bundle(final_bundle.model_dump(mode="json"))
 
+    # 已知类别章节被整节省略/未消费的审计缺口（不改评分/降级语义，不放宽覆盖守恒）
+    coverage_gaps = _coverage_gaps(sections_meta, final_bundle, catalog)
     unverified_count = sum(unverified_by_reason.values())
     meta = {
         "schema_version": SCHEMA_VERSION,
@@ -408,6 +459,8 @@ def extract_and_validate(
         "evidence_unverified_count": unverified_count,
         "unverified_by_reason": unverified_by_reason,
         "coverage_ok": True,
+        "coverage_gap_count": len(coverage_gaps),
+        "coverage_gap_sections": coverage_gaps,
         "total_chars": total_chars,
         "covered_chars": covered_chars,
     }
@@ -418,6 +471,8 @@ def extract_and_validate(
         "section_count": len(sections),
         "extra_section_count": len(backend_extra),
         "sections": sections_meta,
+        "coverage_gap_count": len(coverage_gaps),
+        "coverage_gap_sections": coverage_gaps,
     }
     return {
         "bundle": final_bundle.model_dump(mode="json"),

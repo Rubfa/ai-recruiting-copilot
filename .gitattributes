@@ -1,2 +1,5 @@
 # 金标夹具包含刻意构造的混合换行（CRLF + 裸 LF）与原始字节证据，禁止 Git 自动换行改写。
 tests/fixtures/golden/** -text
+# 证据 v2 代码资产（resume-template-v1 等）：按入库 blob 原样检出，禁止 core.autocrlf 改写换行，
+# 否则 manifest 冻结的 asset_sha256 会随平台/检出方式漂移。
+app/skills/assets/** -text
