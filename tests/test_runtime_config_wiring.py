@@ -218,13 +218,15 @@ def test_yaml_change_without_config_sync_is_not_visible_until_synced(
     assert bundle1.settings["llm"]["max_retries"] == 2
     assert _row_counts(db_path) == (5, 1)
 
-    # 只改 YAML、不 sync：L2 清空后新 cache 从 L3 读到旧值（L3 是唯一权威）
+    # 只改 YAML、不 sync：不清 L2，新 cache（空 L1）命中 L2 旧 bundle，仍是旧值；
+    # L3 是唯一权威，未写库的 YAML 修改不得生效（不允许测试清空缓存掩盖失效）
     yaml_path = cfg_copy / "settings.yaml"
     text = yaml_path.read_text(encoding="utf-8")
     assert "max_retries: 2" in text
     yaml_path.write_text(text.replace("max_retries: 2", "max_retries: 7", 1), encoding="utf-8")
-    mem.data.clear()
-    bundle2, _ = resolve_runtime_bundle(settings, business_db_path=db_path)
+    assert "bundle:scene1" in mem.data
+    bundle2, cache2 = resolve_runtime_bundle(settings, business_db_path=db_path)
+    assert cache2.last_source == SOURCE_REDIS
     assert bundle2.settings["llm"]["max_retries"] == 2
     assert bundle2.snapshot.bundle_hash == bundle1.snapshot.bundle_hash
 
@@ -259,6 +261,74 @@ def test_yaml_change_without_config_sync_is_not_visible_until_synced(
     assert bundle4.snapshot.bundle_hash == result.snapshot.bundle_hash
     # 旧 bundle 已冻结，不受后续写入影响
     assert bundle1.settings["llm"]["max_retries"] == 2
+
+
+def test_stale_l2_and_l1_bundle_missing_taxonomy_self_heals_from_l3(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """S1-b P2-1：配置 4→5 升级后旧 4 项 bundle（L2 缓存）必须自愈，不得卡死。"""
+    from app.core.runtime_cache import _bundle_from_objects, _bundle_to_cache_payload
+
+    mem = _MemL2()
+    monkeypatch.setattr(
+        "app.core.runtime_cache.build_l2_cache",
+        lambda url=None: mem if url else NullCache(),
+    )
+    settings = _settings(tmp_path)
+    db_path = settings.business_db_path
+    bundle, cache = resolve_runtime_bundle(settings, business_db_path=db_path)
+    fresh = cache.get_bundle("scene1")
+    assert "rubric:resume_taxonomy" in fresh.items
+
+    # 伪造配置 4→5 升级前的旧 4 项 bundle 放入 L2（缺 rubric:resume_taxonomy）
+    stale = _bundle_from_objects(
+        "scene1",
+        {k: v for k, v in fresh.items.items() if k != "rubric:resume_taxonomy"},
+    )
+    assert "rubric:resume_taxonomy" not in stale.items
+    mem.data["bundle:scene1"] = _bundle_to_cache_payload(stale)
+
+    calls: list[tuple[str, ...]] = []
+    orig_read_many = ConfigStore.read_current_many
+
+    def _spy_read_many(self: ConfigStore, spec: Any) -> Any:
+        calls.append(tuple(spec))
+        return orig_read_many(self, spec)
+
+    monkeypatch.setattr(ConfigStore, "read_current_many", _spy_read_many)
+
+    # 新实例（空 L1）：L2 旧 4 项被识别为过期并删除，回源 L3 重建 5 项 bundle 并回填 L2
+    healed_bundle, healed_cache = resolve_runtime_bundle(settings, business_db_path=db_path)
+    assert healed_cache.last_source == SOURCE_SQLITE
+    assert healed_cache.last_key == "bundle:scene1"
+    assert healed_bundle.taxonomy["schema_version"] == "resume-taxonomy-v1"
+    assert healed_bundle.snapshot.bundle_hash == bundle.snapshot.bundle_hash
+    assert len(calls) == 1
+    assert "bundle:scene1" in mem.deletes
+    rebuilt = _bundle_from_cache_payload_local(mem.data["bundle:scene1"])
+    assert "rubric:resume_taxonomy" in rebuilt.items and len(rebuilt.items) == 5
+
+    # 下一个新实例：L2 已是新 5 项 bundle，命中 redis 且不再访问 L3
+    l2_bundle, l2_cache = resolve_runtime_bundle(settings, business_db_path=db_path)
+    assert l2_cache.last_source == SOURCE_REDIS
+    assert l2_bundle.snapshot.bundle_hash == bundle.snapshot.bundle_hash
+    assert len(calls) == 1
+
+    # L1 中旧 4 项 bundle 同样视为过期：删除 L1 后从已修复的 L2 命中，不访问 L3
+    stale_cache = RuntimeConfigCache(ConfigStore(db_path), l1=L1Cache(), l2=mem)
+    stale_cache.l1.set("bundle:scene1", stale, ttl_seconds=60.0)
+    l1_healed, l1_cache_after = resolve_runtime_bundle(
+        settings, business_db_path=db_path, cache=stale_cache
+    )
+    assert l1_cache_after.last_source == SOURCE_REDIS
+    assert l1_healed.snapshot.bundle_hash == bundle.snapshot.bundle_hash
+    assert len(calls) == 1
+
+
+def _bundle_from_cache_payload_local(payload: Any) -> Any:
+    from app.core.runtime_cache import _bundle_from_cache_payload
+
+    return _bundle_from_cache_payload(payload)
 
 
 def test_partial_config_items_fail_closed(tmp_path: Path, monkeypatch: Any) -> None:

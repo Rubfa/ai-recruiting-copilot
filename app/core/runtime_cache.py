@@ -682,6 +682,14 @@ class RuntimeConfigCache:
             raise ConfigNotFound("bundle 名称非法（fail-closed）")
         bundle_key = f"bundle:{name}"
         is_persona = name.startswith("persona:")
+        spec = resolve_bundle_spec(name)
+        if spec is None:
+            raise ConfigNotFound(f"缺少必需配置 bundle:{name}（fail-closed）")
+
+        def _missing_items(bundle: FrozenBundle) -> list[str]:
+            """旧版本 bundle（如配置 4→5 升级前的 4 项 L2 缓存）缺项检测。"""
+            return [key for key in spec if key not in bundle.items]
+
         # 仅 persona bundle 需要校验 5 个面试 Prompt；先算当前 Prompt 指纹，缓存命中时比对
         current_prompts = prompt_bundle_objects(self.prompt_loader) if is_persona else {}
 
@@ -689,17 +697,42 @@ class RuntimeConfigCache:
         if cached is not None:
             if not isinstance(cached, FrozenBundle):
                 raise ConfigStoreError(f"L1 缓存 bundle 类型非法: {bundle_key}")
-            if not is_persona or not self._persona_prompts_stale(cached, current_prompts):
+            if cached.name != name:
+                raise ConfigStoreError(
+                    f"L1 缓存 bundle 名称不匹配: {bundle_key} 实际 name={cached.name!r}"
+                )
+            l1_missing = _missing_items(cached)
+            if l1_missing:
+                # S1-b P2-1：旧 4 项 bundle 视为过期，删 L1 后回源 L2/L3 重建
+                logger.warning(
+                    "l1=stale key=%s missing=%s", bundle_key, ",".join(l1_missing)
+                )
+                self.l1.delete(bundle_key)
+                cached = None
+            if cached is not None and (
+                not is_persona or not self._persona_prompts_stale(cached, current_prompts)
+            ):
                 self._log_hit(SOURCE_L1, bundle_key)
                 return cached
-            # Prompt 模板已变化：L1 旧 bundle 失效，回源重建
-            self.l1.delete(bundle_key)
+            if cached is not None:
+                # Prompt 模板已变化：L1 旧 bundle 失效，回源重建
+                self.l1.delete(bundle_key)
 
         payload = self._l2_get(bundle_key)
         if payload is not None:
             try:
                 bundle = _bundle_from_cache_payload(payload)
+                if bundle.name != name:
+                    raise ConfigStoreError(
+                        f"L2 bundle 名称不匹配: {bundle_key} 实际 name={bundle.name!r}"
+                    )
+                l2_missing = _missing_items(bundle)
+                if l2_missing:
+                    raise ConfigStoreError(
+                        f"L2 bundle 过期，缺少必需配置项: {','.join(l2_missing)}"
+                    )
             except Exception as exc:  # noqa: BLE001
+                # L2 内容损坏/旧 schema 缺项/结构不兼容：视为 miss，删除坏 key 后回源 L3 重建
                 logger.warning("l2=corrupt key=%s err=%s", bundle_key, type(exc).__name__)
                 self._l2_delete_quiet(bundle_key)
             else:
@@ -710,9 +743,6 @@ class RuntimeConfigCache:
                 # Prompt 模板已变化：L2 旧 bundle 失效，回源 SQLite 重建
                 self._l2_delete_quiet(bundle_key)
 
-        spec = resolve_bundle_spec(name)
-        if spec is None:
-            raise ConfigNotFound(f"缺少必需配置 bundle:{name}（fail-closed）")
         rows = self.store.read_current_many(spec)
         missing = [key for key in spec if key not in rows]
         if missing:

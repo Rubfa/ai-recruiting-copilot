@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from app.core.config import (
     validate_resume_taxonomy,
 )
 from app.core.config_store import BUNDLE_SPECS, SEED_ITEMS, compute_bundle_hash, prepare_items
+from app.services.ingest import parse_file
 from app.services.resume_sections import (
     ResumeSectionError,
     load_taxonomy,
@@ -31,6 +33,9 @@ from app.services.resume_sections import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_ROOT = REPO_ROOT / "config"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+PARSE_KIT_FIXTURE = FIXTURES_DIR / "resume_parse_kit.json"
+RESUME_009_PDF = FIXTURES_DIR / "resume-009-strong.pdf"
 
 pytestmark = pytest.mark.unit
 
@@ -309,5 +314,255 @@ def test_taxonomy_validation_negative_cases() -> None:
     with pytest.raises(ConfigError):
         validate_resume_taxonomy(doc)
 
+    # 顶层未知字段（拼写错误等）必须 fail-closed，不得静默忽略
+    doc = fresh()
+    doc["unknown_top_key"] = {"x": 1}
+    with pytest.raises(ConfigError, match="未知顶层字段"):
+        validate_resume_taxonomy(doc)
+
+    # 同类别内 aliases 归一化后重复（原始字符串不同但去空白/大小写归一化相同）
+    doc = fresh()
+    skills = next(c for c in doc["categories"] if c["id"] == "skills")
+    assert "技能清单" in skills["aliases"]
+    skills["aliases"].append("技 能 清 单")
+    with pytest.raises(ConfigError, match="归一化后重复"):
+        validate_resume_taxonomy(doc)
+
+    doc = fresh()
+    skills = next(c for c in doc["categories"] if c["id"] == "skills")
+    skills["aliases"].append("技能清单 ")  # 去空白后与已有别名相同
+    with pytest.raises(ConfigError, match="归一化后重复"):
+        validate_resume_taxonomy(doc)
+
     # 原样通过
     validate_resume_taxonomy(base)
+
+
+def test_plain_text_resume_titles_are_boundaries() -> None:
+    """真实 PDF/DOCX 解析结果是无 Markdown 标题的纯文本，独立标题行也必须切节。"""
+    text = """个人简历
+姓名：王五
+求职意向
+后端开发
+教育背景
+某大学 本科 计算机
+工作/实习经历
+某公司 后端开发
+项目经历
+某招聘系统项目
+技能清单
+Python、FastAPI
+自我评价
+认真负责
+"""
+    sections = split_resume_sections(text)
+    _assert_coverage(text, sections)
+    assert [s["category"] for s in sections] == [
+        "basic_info",
+        "education",
+        "work_experience",
+        "project_experience",
+        "skills",
+        "self_evaluation",
+    ]
+    assert [s["source"] for s in sections] == [
+        "alias",
+        "rule",
+        "alias",
+        "rule",
+        "alias",
+        "rule",
+    ]
+    assert [s["label"] for s in sections] == [
+        "基本信息",
+        "教育背景",
+        "工作经历",
+        "项目经历",
+        "专业技能",
+        "自我评价",
+    ]
+    # 「个人简历」为忽略文档标题：首节保留前言原文，不丢字
+    nl = chr(10)
+    assert sections[0]["text"].startswith("个人简历" + nl + "姓名：王五" + nl)
+    assert "求职意向" in sections[0]["text"]
+    assert sections[1]["text"].startswith("教育背景" + nl)
+    assert "某公司 后端开发" in sections[2]["text"]
+
+
+def test_plain_text_english_fullwidth_numbering_and_colon_titles() -> None:
+    """英文标题、编号、全角编号、尾随冒号与中文空格归一化后必须命中 taxonomy。"""
+    text = """RESUME
+John Doe
+EDUCATION
+BSc Computer Science
+3. 工作经历
+Acme Corp
+（二）项目经验：
+Proj One
+Work Experience
+Intern
+技 能 清 单：
+Python
+"""
+    sections = split_resume_sections(text)
+    _assert_coverage(text, sections)
+    assert [s["category"] for s in sections] == [
+        "education",
+        "work_experience",
+        "project_experience",
+        "work_experience",
+        "skills",
+    ]
+    nl = chr(10)
+    assert sections[0]["text"].startswith("RESUME" + nl + "John Doe" + nl)
+    assert "3. 工作经历" in sections[1]["text"]
+    assert "（二）项目经验：" in sections[2]["text"]
+    assert "技 能 清 单：" in sections[4]["text"]
+
+
+def test_plain_text_body_sentences_and_prefixed_lines_not_boundaries() -> None:
+    """正文句子、列表项、引用、缩进代码块里的标题词不能误切成章节边界。"""
+    text = """个人简历
+教育背景要求：本科及以上
+具备教育背景和工作经历
+负责项目经历整理
+- 技能清单
+> 自我评价
+    工作经历
+"""
+    sections = split_resume_sections(text)
+    _assert_coverage(text, sections)
+    assert len(sections) == 1
+    assert sections[0]["category"] is None
+    assert sections[0]["source"] == "fallback"
+    assert sections[0]["label"] == "其他"
+    assert sections[0]["text"] == text
+
+
+def test_bom_on_first_line_is_ignored_for_detection_with_offsets_preserved() -> None:
+    """首行 BOM 不能阻断 ATX/纯文本标题识别；BOM 仍保留在首节文本与偏移中。"""
+    bom = chr(0xFEFF)
+    atx = bom + """## 基本信息
+姓名：张三
+## 教育背景
+本科
+"""
+    sections = split_resume_sections(atx)
+    _assert_coverage(atx, sections)
+    assert [s["category"] for s in sections] == ["basic_info", "education"]
+
+    plain = bom + """教育背景
+本科
+项目经历
+项目
+"""
+    sections = split_resume_sections(plain)
+    _assert_coverage(plain, sections)
+    assert [s["category"] for s in sections] == ["education", "project_experience"]
+
+
+def test_fence_info_string_does_not_close_and_fenced_plain_titles_ignored() -> None:
+    """```python 带 info string 不能关闭 ``` 围栏；围栏内的 Markdown/纯文本标题均不切节。"""
+    atx = """## 基本信息
+姓名
+```
+## 技能清单
+技能
+```python
+## 工作经历
+公司
+```
+## 项目经历
+项目
+"""
+    sections = split_resume_sections(atx)
+    _assert_coverage(atx, sections)
+    assert [s["category"] for s in sections] == ["basic_info", "project_experience"]
+    assert "## 技能清单" in sections[0]["text"]
+    assert "## 工作经历" in sections[0]["text"]
+
+    plain = """教育背景
+本科
+```
+项目经历
+项目
+```python
+项目经历
+技能
+```
+项目经历
+项目
+"""
+    sections = split_resume_sections(plain)
+    _assert_coverage(plain, sections)
+    assert [s["category"] for s in sections] == ["education", "project_experience"]
+    assert "项目经历" in sections[1]["text"]
+
+
+def test_real_parse_kit_fixture_covers_plain_text_titles() -> None:
+    """真实解析夹具（50 份）不依赖 data/，49 份可识别章节，仅无标题短简历合法回退。"""
+    payload = json.loads(PARSE_KIT_FIXTURE.read_text(encoding="utf-8"))
+    documents = payload["documents"]
+    assert len(documents) == 50
+    files = {d["file"] for d in documents}
+    assert len(files) == 50
+    assert all(name.startswith("resume-") for name in files)
+    assert "resume-009-strong.pdf" in files
+    assert "resume-026-edge-english.pdf" in files
+
+    fallback_files: list[str] = []
+    recognized = 0
+    for doc in documents:
+        text = doc["markdown"]
+        redacted = doc["llm_redacted_text"]
+        assert len(text) == len(redacted)
+        sections = split_resume_sections(text, llm_redacted_text=redacted)
+        _assert_coverage(text, sections, redacted=redacted)
+        categories = [s["category"] for s in sections]
+        if any(c is not None for c in categories):
+            recognized += 1
+        else:
+            fallback_files.append(doc["file"])
+    assert recognized == 49
+    assert fallback_files == ["resume-007-edge-short.docx"]
+
+    by_file = {doc["file"]: doc for doc in documents}
+    strong = split_resume_sections(by_file["resume-009-strong.pdf"]["markdown"])
+    assert [s["category"] for s in strong] == [
+        "basic_info",
+        "education",
+        "work_experience",
+        "project_experience",
+        "skills",
+        "open_source",
+        "self_evaluation",
+    ]
+    english = split_resume_sections(by_file["resume-026-edge-english.pdf"]["markdown"])
+    english_categories = {s["category"] for s in english}
+    assert {"education", "work_experience", "skills"} <= english_categories
+    injection = split_resume_sections(by_file["resume-046-edge-injection.pdf"]["markdown"])
+    injection_categories = {s["category"] for s in injection}
+    assert {
+        "education",
+        "work_experience",
+        "project_experience",
+        "self_evaluation",
+    } <= injection_categories
+
+
+def test_real_parse_file_end_to_end_pdf_fixture() -> None:
+    """用自包含 PDF 夹具跑真实 parse_file（需 fitz），验证纯文本切分端到端可用。"""
+    parsed = parse_file(RESUME_009_PDF, "doc-fixture-resume-009")
+    assert parsed.markdown
+    assert len(parsed.markdown) == len(parsed.llm_redacted_text)
+    sections = split_resume_sections(parsed.markdown, llm_redacted_text=parsed.llm_redacted_text)
+    _assert_coverage(parsed.markdown, sections, redacted=parsed.llm_redacted_text)
+    assert [s["category"] for s in sections] == [
+        "basic_info",
+        "education",
+        "work_experience",
+        "project_experience",
+        "skills",
+        "open_source",
+        "self_evaluation",
+    ]

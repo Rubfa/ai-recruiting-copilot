@@ -10,8 +10,16 @@
   区间长度之和等于原文长度；空文本返回空列表；未匹配/无标题内容进 fallback/extra，不丢字。
 
 语义约定：
-- 仅 taxonomy ``section_rules.heading_levels``（默认 1/2，即 ``#``/``##``）是章节边界；
-  ``###`` 及更深层级保留在父章节内；
+- 支持两类标题边界：
+  1) Markdown ATX 标题：仅 taxonomy ``section_rules.heading_levels``（默认 1/2，即 ``#``/``##``）
+     是章节边界；``###`` 及更深层级保留在父章节内；
+  2) 纯文本独立标题行（真实上传的 PDF/DOCX/TXT 解析产物没有 Markdown 前缀）：整行
+     （去除换行与首尾空白、仅首行允许 BOM）按 taxonomy 归一化后必须精确命中类别
+     id/label/alias，才作为章节边界；正文语句（如「教育背景要求：本科」）因整行
+     归一化后不等于任何别名而不会被误切，未命中的纯文本行永不单独成节（不丢字，
+     归入当前章节）。列表符号行与 4 空格/Tab 缩进代码行不按纯文本标题识别；
+- 代码围栏内不识别标题；闭合围栏仅允许与开启围栏同字符且长度不短于开启围栏的
+  marker 后跟空白（`````python```` 之类的 info string 不能提前闭合围栏）；
 - 归一化后命中 ``ignore_titles`` 的文档标题（如「个人简历」「Resume」）不作为章节边界；
 - 标题命中类别 id/label → ``source="rule"``；命中 aliases → ``source="alias"``；
 - 未匹配标题仍切分为独立 section，``category=None``、``source="fallback"``、``label`` 取原标题，
@@ -45,6 +53,12 @@ _HEADING_RE = re.compile(r"^(?P<indent> {0,3})(?P<hashes>#{1,6})[ \t]*(?P<title>
 _FENCE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})")
 # 标题尾部可选的闭合 # 串（CommonMark ATX 标题语法）
 _TRAILING_HASHES_RE = re.compile(r"[ \t]+#+[ \t]*$")
+# 纯文本标题行：整行必须是一个独立标题（拒绝列表项/引用/缩进代码块，避免把正文列表误切）
+_PLAIN_BULLET_RE = re.compile(r"^(?:[-+•·]\s+|\*\s+|>\s*)")
+_PLAIN_INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
+_PLAIN_TITLE_MAX_RAW_CHARS = 64
+# 闭合围栏只允许 marker 后接空白（CommonMark：闭合围栏不得带 info string）
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*\r?\n?$")
 
 
 def load_taxonomy(root: str | Path | None = None) -> dict[str, Any]:
@@ -91,11 +105,16 @@ def _build_alias_index(taxonomy: dict[str, Any]) -> dict[str, tuple[str, str]]:
 
 
 def _iter_heading_candidates(
-    text: str, taxonomy: dict[str, Any]
+    text: str,
+    taxonomy: dict[str, Any],
+    alias_index: Mapping[str, tuple[str, str]],
 ) -> list[tuple[int, int, str]]:
     """扫描所有作为章节边界的标题行，返回 (char_start, level, title)。
 
-    仅保留 heading_levels 中的层级；忽略代码围栏内标题、空标题与 ignore_titles。
+    支持 Markdown ATX 标题与纯文本独立标题行（整行归一化后精确命中 taxonomy 别名）：
+    - ATX 仅保留 heading_levels 中的层级；``###`` 等子标题留在父章节；
+    - 纯文本标题必须是独立行且命中已知别名，正文语句/列表项/缩进代码不会被误切；
+    - 代码围栏内标题不切；忽略空标题、ignore_titles 与文档首行 BOM（保留原偏移）。
     """
     rules = taxonomy["section_rules"]
     heading_levels = {int(level) for level in rules["heading_levels"]}
@@ -106,36 +125,52 @@ def _iter_heading_candidates(
     offset = 0
     fence_char = ""
     fence_len = 0
-    for line in text.splitlines(keepends=True):
+    for line_no, line in enumerate(text.splitlines(keepends=True)):
         line_start = offset
         offset += len(line)
-        fence_match = _FENCE_RE.match(line)
+        # P2-2：只剥除文档首行行首 BOM，仅用于识别，不改变 line_start/offset 与原文切片
+        scan_line = line.lstrip("\ufeff") if line_no == 0 else line
+        if fence_char:
+            close_match = _FENCE_CLOSE_RE.match(scan_line)
+            if close_match:
+                marker = close_match.group("fence")
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    fence_char, fence_len = "", 0
+            # 围栏内任何行（包括带 info string 的伪闭合行）都不是标题边界
+            continue
+        fence_match = _FENCE_RE.match(scan_line)
         if fence_match:
             marker = fence_match.group("fence")
-            char = marker[0]
-            if not fence_char:
-                fence_char, fence_len = char, len(marker)
+            fence_char, fence_len = marker[0], len(marker)
+            continue
+        match = _HEADING_RE.match(scan_line)
+        if match:
+            level = len(match.group("hashes"))
+            if level not in heading_levels:
                 continue
-            if char == fence_char and len(marker) >= fence_len:
-                fence_char, fence_len = "", 0
+            raw_title = match.group("title") or ""
+            # 去除 BOM 与尾部闭合 #，再按 taxonomy 规则归一化
+            title = _TRAILING_HASHES_RE.sub("", raw_title).strip().lstrip("\ufeff").strip()
+            if not title:
                 continue
-        if fence_char:
+            key = normalize_resume_title(title, taxonomy)
+            if not key or key in ignore_keys:
+                continue
+            candidates.append((line_start, level, title))
             continue
-        match = _HEADING_RE.match(line)
-        if not match:
+        # 纯文本独立标题行：真实 PDF/DOCX/TXT 解析结果没有 Markdown 前缀
+        stripped = scan_line.strip()
+        if not stripped or len(stripped) > _PLAIN_TITLE_MAX_RAW_CHARS:
             continue
-        level = len(match.group("hashes"))
-        if level not in heading_levels:
+        if _PLAIN_BULLET_RE.match(stripped) or _PLAIN_INDENTED_CODE_RE.match(scan_line):
             continue
-        raw_title = match.group("title") or ""
-        # 去除 BOM 与尾部闭合 #，再按 taxonomy 规则归一化
-        title = _TRAILING_HASHES_RE.sub("", raw_title).strip().lstrip("\ufeff").strip()
-        if not title:
-            continue
-        key = normalize_resume_title(title, taxonomy)
+        key = normalize_resume_title(stripped, taxonomy)
         if not key or key in ignore_keys:
             continue
-        candidates.append((line_start, level, title))
+        # 只有命中 taxonomy 已知别名的独立行才算章节边界；未命中的纯文本行不切节
+        if key not in alias_index:
+            continue
+        candidates.append((line_start, 2, stripped))
     return candidates
 
 
@@ -183,7 +218,7 @@ def split_resume_sections(
     fallback_label = str(rules["fallback_label"])
     alias_index = _build_alias_index(taxonomy_doc)
     category_labels = {cat["id"]: str(cat["label"]) for cat in taxonomy_doc["categories"]}
-    candidates = _iter_heading_candidates(parsed_text, taxonomy_doc)
+    candidates = _iter_heading_candidates(parsed_text, taxonomy_doc, alias_index)
 
     if not candidates:
         # 无有效标题/空章节/全 ignored 标题：整体进 fallback「其他」，不丢字

@@ -527,6 +527,18 @@ def validate_settings_config(cfg: dict[str, Any]) -> None:
 # 简历 taxonomy 校验与标题归一化（配置第 5 项，plan-002 §3.2 / §4）
 # --------------------------------------------------------------------------- #
 _RESUME_VALID_UNICODE_FORMS = frozenset({"NFC", "NFKC", "NFD", "NFKD"})
+# taxonomy 顶层字段白名单：拼错的字段（如 section_rule/title_normalisation）不得静默忽略
+_RESUME_TAXONOMY_TOP_KEYS = frozenset(
+    {
+        "version",
+        "schema_version",
+        "section_rules",
+        "title_normalization",
+        "extra_sections",
+        "slot_fields",
+        "categories",
+    }
+)
 
 
 def normalize_resume_title(title: str, taxonomy: dict[str, Any]) -> str:
@@ -595,6 +607,9 @@ def validate_resume_taxonomy(
     """校验简历 taxonomy（缺键/类型错误/别名冲突/槽位缺失均 fail-closed）。"""
     if not isinstance(cfg, dict):
         raise ConfigError(f"{rel} 必须为 mapping")
+    unknown_top_keys = sorted(set(cfg) - _RESUME_TAXONOMY_TOP_KEYS)
+    if unknown_top_keys:
+        raise ConfigError(f"{rel} 存在未知顶层字段（fail-closed）: {unknown_top_keys}")
     _require_version(rel, cfg)
     if cfg.get("schema_version") != RESUME_TAXONOMY_SCHEMA_VERSION:
         raise ConfigError(
@@ -678,6 +693,20 @@ def validate_resume_taxonomy(
         aliases = _check_unique_str_list(
             cat.get("aliases"), f"{rel} categories[{cat_id}].aliases"
         )
+        # 同一类别内 aliases 归一化后也不得重复（如「技能清单」与「技能 清单」）
+        seen_alias_keys: dict[str, str] = {}
+        for raw_alias in aliases:
+            alias_key = normalize_resume_title(raw_alias, cfg)
+            if not alias_key:
+                raise ConfigError(
+                    f"{rel} categories[{cat_id}].aliases 存在归一化为空的别名: {raw_alias!r}"
+                )
+            if alias_key in seen_alias_keys:
+                raise ConfigError(
+                    f"{rel} categories[{cat_id}].aliases 归一化后重复: "
+                    f"{raw_alias!r} / {seen_alias_keys[alias_key]!r}（归一化 {alias_key!r}）"
+                )
+            seen_alias_keys[alias_key] = raw_alias
         template_slots = _check_unique_str_list(
             cat.get("template_slots"), f"{rel} categories[{cat_id}].template_slots"
         )
