@@ -615,18 +615,61 @@ def test_env_example_complete_placeholders_and_gitignored() -> None:
     assert not any(p.startswith(".tmp_learn/") for p in tracked)
 
 
-def _git_tags() -> set[str]:
-    """读取本地 git 标签集合，作为 README 阶段声明的唯一真源。"""
-    proc = subprocess.run(
-        ["git", "tag", "-l"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+def _git_tags(cwd: Path | None = None) -> set[str]:
+    """读取本地 git 标签集合，作为 README 阶段声明的唯一真源。
+
+    失败即关闭（fail-closed）：非 git 工作树、浅克隆仓库、空标签集合，以及 git 缺失、
+    超时或非零退出都会显式断言失败并给出可诊断信息；不自动 fetch，也不返回空集合放行。
+    cwd 仅用于正常仓库路径之外的负向验证，默认固定在仓库根目录。
+    """
+    repo = Path(cwd) if cwd is not None else REPO_ROOT
+
+    def run_git(*args: str) -> subprocess.CompletedProcess[str]:
+        cmd = ["git", *args]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        except FileNotFoundError as exc:
+            raise AssertionError(
+                "未找到 git 可执行文件：无法校验 README 阶段声明，请先安装 git 并确保其在 PATH 中可用。"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"git 命令超时（30s）：{' '.join(cmd)}（cwd={repo}）") from exc
+        assert proc.returncode == 0, (
+            f"git 命令失败（exit={proc.returncode}）：{' '.join(cmd)}（cwd={repo}）\n"
+            f"stdout: {proc.stdout[-500:]}\nstderr: {proc.stderr[-500:]}"
+        )
+        return proc
+
+    inside = run_git("rev-parse", "--is-inside-work-tree").stdout.strip()
+    assert inside == "true", (
+        f"目录不在 git 工作树中：{repo}（git rev-parse 返回 `{inside or '空'}`）。"
+        "契约守卫必须在 git 仓库内运行；CI 请使用 actions/checkout 等完整检出步骤。"
     )
-    assert proc.returncode == 0, f"git tag -l 失败：{proc.stderr}"
-    return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+
+    shallow = run_git("rev-parse", "--is-shallow-repository").stdout.strip()
+    assert shallow != "true", (
+        f"检测到浅克隆仓库（shallow）：{repo}，本地标签历史可能不完整。"
+        "请执行 `git fetch --tags --unshallow` 获取完整历史与标签，"
+        "或在 CI 的 actions/checkout 中设置 `fetch-depth: 0` 与 `fetch-tags: true`；"
+        "守卫不会自动 fetch，也不会跳过校验。"
+    )
+
+    tags = {ln.strip() for ln in run_git("tag", "-l").stdout.splitlines() if ln.strip()}
+    assert tags, (
+        f"本地 git 标签集合为空（cwd={repo}）：可能尚未拉取标签或克隆不完整。"
+        "请执行 `git fetch --tags`（必要时 `--unshallow`），"
+        "或在 CI 的 actions/checkout 中设置 `fetch-depth: 0` 与 `fetch-tags: true`；"
+        "守卫不会自动 fetch，也不会返回空集合放行。"
+    )
+    return tags
 
 
 def _collect_test_count() -> int:

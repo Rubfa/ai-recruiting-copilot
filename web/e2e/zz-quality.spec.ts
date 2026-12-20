@@ -1,10 +1,10 @@
 /**
- * M3 切片 E · 质量门禁（在 scenario-one / scenario-two 之后运行，复用其隔离数据）：
+ * M3 切片 E · 质量门禁（主路由/可访问性/响应式复用 scenario-one / scenario-two 的隔离数据）：
  * 1) 静态卫生：无占位/外部资源/CDN，构建产物存在且不入库；
  * 2) 主路由渲染零 console/pageerror，全部请求同源；
  * 3) 可访问性基础：lang、控件标签、可交互名称、键盘焦点可见、正文/侧栏对比度；
  * 4) 1280×800 与 820×1024 无横向溢出，并保存平板响应式截图；
- * 5) 空态、加载骨架与 500 错误态中文引导、重试恢复与截图。
+ * 5) 空态、加载骨架与 500 错误态中文引导、重试恢复与截图（全部使用确定性 route fixture，不依赖前置场景数据）。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
@@ -588,6 +588,9 @@ test.describe.serial('质量门禁：卫生、可访问性、响应式与错误�
     await expect(emptyPanel).toBeVisible({ timeout: 15_000 })
     await expect(emptyPanel).toContainText('还没有可查看的终评报告')
     await expect(emptyPanel).toContainText('python -m app.cli')
+    // 空列表 fixture 不得渲染列表或报告卡，确认命中的是确定性空态数据。
+    await expect(page.locator('[data-testid="final-reports-list"]')).toHaveCount(0)
+    await expect(page.locator('[data-testid^="final-report-card-"]')).toHaveCount(0)
     await shot(page, '20-final-reports-empty.png')
     await page.unroute('**/api/interviews')
 
@@ -615,12 +618,67 @@ test.describe.serial('质量门禁：卫生、可访问性、响应式与错误�
     expect(errorText).not.toMatch(/[A-Za-z]:\\|\/web\/dist|\/app\/api/)
     await shot(page, '21-final-reports-error-500.png')
 
-    // 3) 重试恢复：解除拦截后点击重试 → 真实列表出现
+    // 3) 重试恢复：解除 500 拦截后改用确定性 3 场 fixture（2 场已出报告 + 1 场进行中），
+    //    不再依赖 scenario spec 预置的真实数据库，保证本用例可单独运行；
+    //    保留既有「列表可见 + 3 张报告卡」断言，并额外校验 fixture 内容实际渲染。
+    const retryInterviews = [
+      {
+        interview_id: 'e2e-report-01',
+        application_id: 'app-m3-e2e-01',
+        status: 'completed',
+        ended_at: '2026-01-01T10:00:00Z',
+        report_meta: {
+          recommendation: '推荐',
+          average_score: 8.2,
+          hr_decision: '通过',
+          hr_reason: 'E2E 确定性夹具',
+          hr_operator: 'e2e',
+          hr_decided_at: '2026-01-01T10:05:00Z',
+        },
+      },
+      {
+        interview_id: 'e2e-report-02',
+        application_id: 'app-m3-e2e-02',
+        status: 'awaiting_hr',
+        ended_at: '2026-01-01T11:00:00Z',
+        report_meta: {
+          recommendation: '强烈推荐',
+          average_score: 9.1,
+          hr_decision: null,
+          hr_reason: null,
+          hr_operator: null,
+          hr_decided_at: null,
+        },
+      },
+      {
+        interview_id: 'e2e-report-03',
+        application_id: 'app-m3-e2e-03',
+        status: 'in_progress',
+        report_meta: null,
+        turn_no: 1,
+      },
+    ]
     await page.unroute('**/api/interviews')
+    await page.route('**/api/interviews', async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: okHeaders,
+        body: JSON.stringify({
+          ok: true,
+          data: { interviews: retryInterviews, total: retryInterviews.length },
+          error: null,
+          evidence_refs: [],
+          meta: {},
+          trace_id: 'e2e-retry-fixture',
+        }),
+      })
+    })
     await errorBanner.locator('button', { hasText: '重试' }).click()
     await expect(page.locator('[data-testid="final-reports-load-error"]')).toHaveCount(0)
     await expect(page.locator('[data-testid="final-reports-list"]')).toBeVisible({ timeout: 30_000 })
     await expect(page.locator('[data-testid^="final-report-card-"]')).toHaveCount(3)
+    await expect(page.locator('[data-testid="final-report-card-e2e-report-01"]')).toBeVisible()
+    await expect(page.locator('[data-testid="final-report-card-e2e-report-03"]')).toContainText('报告未生成')
 
     tracker.assertClean()
   })
