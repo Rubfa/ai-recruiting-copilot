@@ -6,7 +6,7 @@
 
 **LangGraph 双图编排**（`Scene1Graph` + 按角色 Profile 编译的 `InterviewGraph`，`AsyncSqliteSaver` Checkpointer + `interrupt` 人工门）　｜　**1 Agent Runtime · 多 Skill · RAG · 配置三级缓存**　｜　LLM 只做判断与生成，分数、门槛、预算、校验、回验由代码算
 
-[![Status](https://img.shields.io/badge/status-M0%20signed%20%C2%B7%20M1%20accepted%20%C2%B7%20M2%20accepted%20%C2%B7%20M3%20candidate%20awaiting%20sign--off-orange)](#当前状态)
+[![Status](https://img.shields.io/badge/status-M0%20signed%20%C2%B7%20M1%20accepted%20%C2%B7%20M2%20accepted%20%C2%B7%20M3%20accepted%20%C2%B7%20S1%E2%80%93S3%20accepted-green)](#当前状态)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -413,7 +413,7 @@ total           = min(100, base_100 + education_bonus)
 ## 快速开始（计划命令，M0 落地后以实测为准）
 
 > [!NOTE]
-> **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
+> **M0 已签收、可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
 > **M1 已签收（`m1-accepted` → `dc7c445`）**：`python -m app.cli screen`（1 JD × 3 简历端到端；CLI 跟随 `LLM_MODE`，默认 `mock` 无需 Key，`real` 调用真实 Provider）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
 > **M2 已签收（`m2-accepted` → `9b33759`；Mock 全流程可跑，无网络/Key）**：`python -m app.cli interview --data-dir <数据目录> --json`（需先用场景一 CLI/API 产生已锁版题单，例如 `python -m app.cli screen --data-dir <数据目录>`；`--persona strict_tech_director|friendly_hr|structured_hiring_manager` 可换角；`--answers-file` / `--answers-json` 可注入回答脚本；`--hr-decision` 默认 `通过`，`--hr-reason` 默认空；仅 `通过` 允许省略理由，`待定`/`淘汰` 缺失或空白理由退出码 `2` + `HR_REASON_REQUIRED`，且不写 `decision_feedback`、不推进终局）；FastAPI 提供 `/api/interviews` 创建/状态/回答/提前结束/HR 终局/报告/SSE（见下）。CLI 退出码：`0` 完成并产出报告；`2` 输入/业务校验失败（未锁题单、未知角色、待定/淘汰空理由等）；`3` 运行/上游错误；`4` 未到终局（如 HR 待定，仍挂起）。
 > **M3 前端工作台已内部签收（待用户验收；原代码基线 `m3-candidate-2` → `56201d2`，`m3-accepted` 签收记录见 `docs/reviews/m3-signoff-001.md`；后续 RAG 真实 BGE-M3 与 fresh-eval 修复已复评通过，当前 M3 用户验收代码基线为 `8e1d3be`，见 `docs/reviews/m3-fix-signoff-001.md`）**：Vue 3 + TypeScript + Vite 工作台、6 个页面（岗位管理、上传与候选人排行、匹配报告、锁版题单、面试间、终评报告）、FastAPI 同源静态托管 `web/dist`（缺失时中文 503 引导页）、`GET /api/personas`、`GET /api/screenings` 增补 `filename` / `job_title`、Playwright E2E 两场景与 23 张真实浏览器截图（`docs/assets/m3/`）均已提交；详见下方「M3 前端工作台」。`python scripts/seed_demo.py --data-dir <目录>` 可在隔离目录写入演示数据（不写仓库默认 `data/`）。**evaluator 窄复评 `docs/reviews/m3-review-002.md` 通过 P0 38/38；按用户 m01731 指令暂停于 M4 之前，待用户验收后方可启动 M4。** `make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、飞书 Bot、真实 LLM 与真实外部服务（Milvus/MinIO/Redis）的独立验收仍未落地 / 未验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端仅有开发环境自测记录（见上方环境实测记录），不等同于业务验收；Redis L2 真实客户端已接入并有单元测试与开发环境本地自测。完整命令与目标状态见[里程碑](#里程碑)。
