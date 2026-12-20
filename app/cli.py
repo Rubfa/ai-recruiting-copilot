@@ -67,17 +67,19 @@ def _load_demo_inputs(args: argparse.Namespace) -> tuple[dict[str, Any], str, st
     return jd, resume_text, resume_path.stem
 
 
-def _create_provider(settings: Any) -> Any:
+def _create_provider(settings: Any, *, bundle: Any = None) -> Any:
     """按 ``LLM_MODE`` 创建 Provider（H1：CLI 不再硬编码 MockProvider）。
 
     - mock：返回 MockProvider；
     - real：经 ``create_provider_from_settings`` 真实接线，缺 LLM_API_KEY 等配置时
       抛出 ProviderConfigError，由 CLI 顶层转非零退出码，绝不静默回落 mock。
+    ``bundle`` 由调用方从运行时配置三级缓存解析后传入；缺省时（单测兼容）从 YAML 加载。
     """
     from app.core.config import load_config
     from app.providers.llm import create_provider_from_settings
 
-    bundle = load_config(getattr(settings, "config_dir", None) or None)
+    if bundle is None:
+        bundle = load_config(getattr(settings, "config_dir", None) or None)
     return create_provider_from_settings(settings, bundle)
 
 
@@ -118,6 +120,7 @@ class _Notifier:
 
 
 async def _run_demo(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    from app.core.runtime_cache import resolve_runtime_bundle
     from app.core.settings import load_settings
     from app.engine import ScreeningEngine
     from app.skills import build_registry
@@ -146,11 +149,16 @@ async def _run_demo(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     gate_payloads: list[dict[str, Any]] = []
     notifier = _Notifier()
-    provider = _create_provider(settings)
+    bundle, config_cache = resolve_runtime_bundle(
+        settings, business_db_path=business_db, config_dir=getattr(settings, "config_dir", None)
+    )
+    provider = _create_provider(settings, bundle=bundle)
     registry = build_registry()
 
     async with ScreeningEngine(
         settings,
+        bundle=bundle,
+        config_cache=config_cache,
         provider=provider,
         registry=registry,
         business_db_path=business_db,
@@ -338,6 +346,7 @@ async def _run_screen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """`recruit screen`：1 个 JD × N 份简历的批量端到端筛选（默认金标 3 份）。"""
     import tempfile
 
+    from app.core.runtime_cache import resolve_runtime_bundle
     from app.core.settings import load_settings
     from app.engine import ScreeningEngine
     from app.skills import build_registry
@@ -363,12 +372,17 @@ async def _run_screen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     checkpoint_db = data_dir / "checkpoints.sqlite"
 
     settings = load_settings()
-    provider = _create_provider(settings)
+    bundle, config_cache = resolve_runtime_bundle(
+        settings, business_db_path=business_db, config_dir=getattr(settings, "config_dir", None)
+    )
+    provider = _create_provider(settings, bundle=bundle)
     registry = build_registry()
     results: list[dict[str, Any]] = []
 
     async with ScreeningEngine(
         settings,
+        bundle=bundle,
+        config_cache=config_cache,
         provider=provider,
         registry=registry,
         business_db_path=business_db,
@@ -531,6 +545,7 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
     import tempfile
     import uuid as _uuid
 
+    from app.core.runtime_cache import resolve_runtime_bundle
     from app.core.settings import load_settings
     from app.engine.interview_service import (
         InterviewService,
@@ -552,12 +567,17 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
 
     answers = _load_interview_answers(args)
     settings = load_settings()
-    provider = _create_provider(settings)
+    bundle, config_cache = resolve_runtime_bundle(
+        settings, business_db_path=business_db, config_dir=getattr(settings, "config_dir", None)
+    )
+    provider = _create_provider(settings, bundle=bundle)
     interview_id = (args.interview_id or "").strip() or f"iv-{_uuid.uuid4().hex[:8]}"
     trace_base = f"cli-{interview_id}"
 
     async with InterviewService(
         settings,
+        bundle=bundle,
+        config_cache=config_cache,
         provider=provider,
         business_db_path=business_db,
         checkpoint_db_path=checkpoint_db,

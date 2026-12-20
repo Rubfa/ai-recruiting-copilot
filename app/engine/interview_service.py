@@ -20,11 +20,12 @@ from typing import Any
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
-from app.core.config import ConfigBundle, config_snapshot_dict, load_config
+from app.core.config import ConfigBundle, config_snapshot_dict
 from app.core.db import BusinessStore, connect_sqlite
 from app.core.personas import INTERVIEW_PROMPT_NAMES, PersonaError, load_persona
 from app.core.prompts import PromptLoader
 from app.core.redaction import redact_text
+from app.core.runtime_cache import RuntimeConfigCache, resolve_runtime_bundle
 from app.core.settings import Settings
 from app.domain.models import utc_now_iso
 from app.engine.interview_graph import (
@@ -158,19 +159,12 @@ class InterviewService:
         business_db_path: str | Path | None = None,
         checkpoint_db_path: str | Path | None = None,
         prompt_loader: PromptLoader | None = None,
+        config_cache: RuntimeConfigCache | None = None,
     ) -> None:
         from app.core.settings import load_settings
 
         self.settings = settings or load_settings()
-        self.bundle = bundle or load_config(self.settings.config_dir)
         self.prompt_loader = prompt_loader or PromptLoader()
-        if provider is not None:
-            self.provider = provider
-        elif str(self.settings.llm_mode).lower() == "mock":
-            self.provider = MockProvider()
-        else:
-            self.provider = create_provider_from_settings(self.settings, self.bundle)
-        self.registry = registry or build_interview_registry()
         self.business_db_path = (
             Path(business_db_path) if business_db_path is not None else self.settings.business_db_path
         )
@@ -179,6 +173,25 @@ class InterviewService:
             if checkpoint_db_path is not None
             else Path(self.settings.checkpoint_db_path)
         )
+        if bundle is not None:
+            self.bundle = bundle
+            self.config_cache = config_cache
+        else:
+            # 运行时配置走三级缓存；转换后的 ConfigBundle.root 保留 config_dir 以加载人设文件资产。
+            self.bundle, self.config_cache = resolve_runtime_bundle(
+                self.settings,
+                business_db_path=self.business_db_path,
+                config_dir=getattr(self.settings, "config_dir", None),
+                prompt_loader=self.prompt_loader,
+                cache=config_cache,
+            )
+        if provider is not None:
+            self.provider = provider
+        elif str(self.settings.llm_mode).lower() == "mock":
+            self.provider = MockProvider()
+        else:
+            self.provider = create_provider_from_settings(self.settings, self.bundle)
+        self.registry = registry or build_interview_registry()
         self.store: BusinessStore | None = None
         self._conn: Any = None
         self._saver: AsyncSqliteSaver | None = None

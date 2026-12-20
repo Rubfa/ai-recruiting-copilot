@@ -19,8 +19,9 @@ from typing import Any, Callable
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
-from app.core.config import ConfigBundle, config_snapshot_dict, load_config
+from app.core.config import ConfigBundle, config_snapshot_dict
 from app.core.db import BusinessStore, connect_sqlite
+from app.core.runtime_cache import RuntimeConfigCache, resolve_runtime_bundle
 from app.core.settings import Settings
 from app.domain.enums import RunStatus
 from app.domain.models import JobSpec
@@ -117,11 +118,25 @@ class ScreeningEngine:
         registry: SkillRegistry | None = None,
         business_db_path: str | Path | None = None,
         checkpoint_db_path: str | Path | None = None,
+        config_cache: RuntimeConfigCache | None = None,
     ) -> None:
         from app.core.settings import load_settings
 
         self.settings = settings or load_settings()
-        self.bundle = bundle or load_config(self.settings.config_dir)
+        self.business_db_path = Path(business_db_path) if business_db_path is not None else self.settings.business_db_path
+        self.checkpoint_db_path = Path(checkpoint_db_path) if checkpoint_db_path is not None else Path(self.settings.checkpoint_db_path)
+        if bundle is not None:
+            self.bundle = bundle
+            self.config_cache = config_cache
+        else:
+            # 运行时配置走三级缓存（L1 内存 → L2 Redis/显式 NullCache → L3 SQLite config_items）；
+            # 空库首启自动以 YAML 资产初始化 L3；已有配置只读 L3，不自动覆盖。
+            self.bundle, self.config_cache = resolve_runtime_bundle(
+                self.settings,
+                business_db_path=self.business_db_path,
+                config_dir=getattr(self.settings, "config_dir", None),
+                cache=config_cache,
+            )
         if provider is not None:
             self.provider = provider
         else:
@@ -134,8 +149,6 @@ class ScreeningEngine:
                 max_retries=int(os.environ.get("LLM_MAX_RETRIES", "2")),
             )
         self.registry = registry or build_registry()
-        self.business_db_path = Path(business_db_path) if business_db_path is not None else self.settings.business_db_path
-        self.checkpoint_db_path = Path(checkpoint_db_path) if checkpoint_db_path is not None else Path(self.settings.checkpoint_db_path)
         self.store: BusinessStore | None = None
         self._conn: Any = None
         self._saver: AsyncSqliteSaver | None = None

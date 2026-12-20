@@ -24,9 +24,11 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlsplit
 
+from app.core.config import DEFAULT_CONFIG_DIR, ConfigBundle
 from app.core.config_store import (
     BUNDLE_SPECS,
     CONFIG_KIND_WHITELIST,
@@ -37,6 +39,7 @@ from app.core.config_store import (
     ConfigStoreError,
     compute_bundle_hash,
     compute_snapshot_hash,  # re-export 供测试/调用方复用
+    sync_config,
 )
 from app.core.immutable import FrozenDict, deep_freeze, thaw
 from app.domain.models import ConfigSnapshot
@@ -67,6 +70,7 @@ class NullCache:
 
     backend = "null"
     status = L2_DISABLED
+    degraded = True
 
     def __init__(self) -> None:
         logger.info("l2=%s (NullCache: REDIS_URL 未配置或未启用)", L2_DISABLED)
@@ -108,6 +112,12 @@ class RedisCache:
         self.prefix = prefix
         self._clock = clock
         self._circuit_open_until = 0.0
+        self._last_degraded = False
+
+    @property
+    def degraded(self) -> bool:
+        """运行期是否发生 L2 降级（熔断中或最近一次读写失败），供 /api/health 只读观察。"""
+        return self._circuit_open() or self._last_degraded
 
     def _full_key(self, key: str) -> str:
         return f"{self.prefix}{key}"
@@ -156,6 +166,7 @@ class RedisCache:
         try:
             raw = self._client.get(full_key)
         except Exception as exc:  # noqa: BLE001
+            self._last_degraded = True
             self._trip_circuit()
             logger.warning(
                 "l2=degraded backend=redis op=get key=%s err=%s circuit_open=%ss",
@@ -164,6 +175,7 @@ class RedisCache:
                 int(L2_CIRCUIT_BREAK_SECONDS),
             )
             return None
+        self._last_degraded = False
         if raw is None:
             return None
         try:
@@ -187,8 +199,11 @@ class RedisCache:
             else:
                 self._client.set(full_key, data)
         except Exception as exc:  # noqa: BLE001
+            self._last_degraded = True
             # 写失败不影响本次返回与 SQLite 提交，也不熔断读路径；下次回源会重试写入
             logger.error("l2=degraded backend=redis op=set key=%s err=%s", key, type(exc).__name__)
+        else:
+            self._last_degraded = False
         return None
 
     def delete(self, key: str) -> bool:
@@ -740,6 +755,127 @@ class RuntimeConfigCache:
         )
 
 
+# --------------------------------------------------------------------------- #
+# 运行时接线：L3/L2/L1 冻结 bundle → 引擎 ConfigBundle
+# --------------------------------------------------------------------------- #
+_SCENE1_REQUIRED_ITEMS = (
+    "settings:global",
+    "rubric:match_11d",
+    "questions:default",
+    "interview:default",
+)
+
+
+def frozen_bundle_to_config_bundle(
+    bundle: FrozenBundle,
+    *,
+    root: str | Path | None = None,
+) -> ConfigBundle:
+    """把 config_items 冻结 bundle 转为引擎现有 ``ConfigBundle``（不读取 YAML 文件）。"""
+    if not isinstance(bundle, FrozenBundle) or bundle.name != "scene1":
+        raise ConfigStoreError(f"仅支持 scene1 冻结 bundle，收到: {getattr(bundle, 'name', None)!r}")
+    items = bundle.items
+    missing = [key for key in _SCENE1_REQUIRED_ITEMS if key not in items]
+    if missing:
+        raise ConfigNotFound(f"bundle scene1 缺少必需配置项: {', '.join(missing)}（fail-closed）")
+    base_root = Path(root) if root is not None else DEFAULT_CONFIG_DIR
+    raw_sha256 = {
+        "settings.yaml": str(items["settings:global"].sha256),
+        "rubrics/match_11d.yaml": str(items["rubric:match_11d"].sha256),
+        "questions.yaml": str(items["questions:default"].sha256),
+        "interview.yaml": str(items["interview:default"].sha256),
+    }
+    return ConfigBundle(
+        root=base_root,
+        settings=items["settings:global"].value,
+        rubric=items["rubric:match_11d"].value,
+        questions=items["questions:default"].value,
+        interview=items["interview:default"].value,
+        raw_sha256=raw_sha256,
+        snapshot=bundle.snapshot,
+    )
+
+
+def build_runtime_config_cache(
+    settings: Any,
+    *,
+    business_db_path: str | Path | None = None,
+    prompt_loader: Any = None,
+) -> RuntimeConfigCache:
+    """按 Settings 构造 L1 + L2（REDIS_URL 配置时真实 Redis，否则显式 NullCache）+ L3。"""
+    db_path = business_db_path if business_db_path is not None else getattr(settings, "business_db_path", None)
+    if db_path is None:
+        raise ConfigStoreError("缺少业务库路径，无法构造运行时配置缓存")
+    redis_url = getattr(settings, "redis_url", None)
+    return RuntimeConfigCache(
+        ConfigStore(db_path),
+        l1=L1Cache(),
+        l2=build_l2_cache(redis_url),
+        prompt_loader=prompt_loader,
+    )
+
+
+def resolve_runtime_bundle(
+    settings: Any,
+    *,
+    name: str = "scene1",
+    business_db_path: str | Path | None = None,
+    config_dir: str | Path | None = None,
+    prompt_loader: Any = None,
+    cache: RuntimeConfigCache | None = None,
+) -> tuple[ConfigBundle, RuntimeConfigCache]:
+    """解析运行时配置 bundle（严格 L1 → L2 → L3，仅冷启动/全链路 miss 才触达 L3）。
+
+    口径：
+    - 读取路径统一委托 ``RuntimeConfigCache.get_bundle``：L1 命中直接返回；
+      L1 miss → L2（Redis）命中后回填 L1 并设 TTL；L2 miss → L3 单事务读取后
+      回填 L1/L2 并设 TTL；热路径绝不额外直查 L3 SQLite（防止高并发击穿数据库）；
+    - 仅当 L1/L2/L3 全链路 miss（ConfigNotFound，冷启动/缓存失效）时才查 L3：
+      * 4 项配置全缺（新库/首次启动）→ 调用 ``sync_config`` 从 YAML 校验后写入 L3；
+      * 部分缺项 → fail-closed（ConfigNotFound），不自动补写；需显式 ``config-sync``；
+      * 4 项齐全但缓存构造失败 → 原样重抛；不读取 YAML、不自动覆盖已有配置；
+    - 配置变更必须经 ``config-sync`` 写库并失效缓存，未写库的 YAML 修改不生效。
+    """
+    if name != "scene1":
+        raise ConfigNotFound(f"仅支持 scene1 运行时配置 bundle，收到: {name!r}")
+    db_path = business_db_path if business_db_path is not None else getattr(settings, "business_db_path", None)
+    if db_path is None:
+        raise ConfigStoreError("缺少业务库路径，无法解析运行时配置")
+    cfg_dir_raw = config_dir if config_dir is not None else getattr(settings, "config_dir", None)
+    cfg_root = Path(cfg_dir_raw) if cfg_dir_raw else DEFAULT_CONFIG_DIR
+    runtime_cache = (
+        cache
+        if cache is not None
+        else build_runtime_config_cache(settings, business_db_path=db_path, prompt_loader=prompt_loader)
+    )
+    spec = BUNDLE_SPECS[name]
+    try:
+        # 热路径：L1 → L2 → L3（由缓存内部完成读取与回填 TTL），此处不额外触碰 L3。
+        frozen = runtime_cache.get_bundle(name)
+    except ConfigNotFound:
+        # 冷路径：仅当 L1 miss、L2 miss、L3 也缺项（含新库）时才检查 L3 做首启或 fail-closed。
+        present = runtime_cache.store.read_current_many(spec)
+        if not present:
+            sync_config(
+                root=cfg_root,
+                store=runtime_cache.store,
+                cache=runtime_cache,
+                include_interview_assets=False,
+            )
+            logger.info("config bootstrap: seeded config_items from %s", cfg_root)
+            frozen = runtime_cache.get_bundle(name)
+        elif len(present) < len(spec):
+            missing = sorted(key for key in spec if key not in present)
+            raise ConfigNotFound(
+                f"缺少必需配置 {missing[0]}（bundle:scene1 fail-closed；"
+                f"已有 {len(present)}/{len(spec)} 项，请先执行 config-sync 补齐）"
+            ) from None
+        else:
+            # 4 项齐全但 bundle 仍无法从缓存构造（例如并发失效/损坏）：fail-closed 重抛。
+            raise
+    return frozen_bundle_to_config_bundle(frozen, root=cfg_root), runtime_cache
+
+
 __all__ = [
     "CONFIG_L2_TTL_SECONDS",
     "ConfigObject",
@@ -758,7 +894,10 @@ __all__ = [
     "SOURCE_REDIS",
     "SOURCE_SQLITE",
     "build_l2_cache",
+    "build_runtime_config_cache",
     "compute_bundle_hash",
     "compute_snapshot_hash",
+    "frozen_bundle_to_config_bundle",
     "prompt_bundle_objects",
+    "resolve_runtime_bundle",
 ]

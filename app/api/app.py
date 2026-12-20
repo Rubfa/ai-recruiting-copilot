@@ -407,6 +407,31 @@ def _parse_decision_payload(payload: Any) -> dict[str, Any]:
     return out
 
 
+def _config_cache_meta(cache: Any) -> dict[str, Any]:
+    """配置三级缓存可观察摘要（供 /api/health）；只读属性，不访问 Redis/DB，不泄露 URL/凭据/路径。"""
+    if cache is None:
+        return {
+            "l2_backend": "null",
+            "l2_status": "disabled",
+            "last_source": "",
+            "last_key": "",
+            "degraded": True,
+        }
+    l2 = getattr(cache, "l2", None)
+    l2_backend = str(getattr(l2, "backend", "null") or "null")
+    l2_status = str(getattr(l2, "status", "disabled") or "disabled")
+    degraded = getattr(l2, "degraded", None)
+    if degraded is None:
+        degraded = l2_status != "enabled"
+    return {
+        "l2_backend": l2_backend,
+        "l2_status": l2_status,
+        "last_source": str(getattr(cache, "last_source", "") or ""),
+        "last_key": str(getattr(cache, "last_key", "") or ""),
+        "degraded": bool(degraded),
+    }
+
+
 def _object_store_meta(info: Any) -> dict[str, Any]:
     """对象存储状态摘要（供 health/上传/筛选用）；回退原因先脱敏再输出。"""
     # 顺序：先按值形态脱敏（URL/Bearer/key=value 等），再抹掉凭据类环境变量名，最后截断。
@@ -559,12 +584,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        from app.core.runtime_cache import build_runtime_config_cache
+
+        config_cache = build_runtime_config_cache(
+            resolved_settings,
+            business_db_path=business_db_path if business_db_path is not None else resolved_settings.business_db_path,
+        )
         engine = ScreeningEngine(
             resolved_settings,
             provider=provider,
             registry=registry,
             business_db_path=business_db_path,
             checkpoint_db_path=checkpoint_db_path,
+            config_cache=config_cache,
         )
         await engine.open()
         interview_service = InterviewService(
@@ -572,6 +604,7 @@ def create_app(
             provider=provider,
             business_db_path=business_db_path,
             checkpoint_db_path=checkpoint_db_path,
+            config_cache=config_cache,
         )
         await interview_service.open()
         object_store, object_info = build_object_store(
@@ -584,6 +617,7 @@ def create_app(
         )
         application.state.engine = engine
         application.state.interview_service = interview_service
+        application.state.config_cache = config_cache
         application.state.object_store = object_store
         application.state.object_store_info = object_info
         try:
@@ -736,6 +770,8 @@ def create_app(
                 "mode": getattr(getattr(engine, "provider", None), "mode", None) or resolved_settings.llm_mode,
                 "llm_mode": resolved_settings.llm_mode,
                 "object_store": _object_store_meta(info),
+                # S0：运行期配置缓存状态只读属性，不触发 Redis ping/访问 L3，不暴露 URL/凭据/路径
+                "config_cache": _config_cache_meta(getattr(request.app.state, "config_cache", None)),
                 # D-RAG-03：RAG 状态事实只读进程内缓存，绝不在此触发模型加载/重建或 Milvus 请求
                 "rag": get_last_rag_status(),
             },

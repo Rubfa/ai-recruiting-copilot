@@ -151,7 +151,16 @@ def run_seed(
             "local_object_dir": settings.local_object_dir,
         }
     if sync_config_flag:
-        sync_res = sync_config(root=settings.config_dir, db_path=settings.business_db_path)
+        from app.core.runtime_cache import build_runtime_config_cache
+
+        config_cache = build_runtime_config_cache(
+            settings, business_db_path=settings.business_db_path
+        )
+        sync_res = sync_config(
+            root=settings.config_dir,
+            db_path=settings.business_db_path,
+            cache=config_cache,
+        )
         summary["config_sync"] = {
             "changed": sync_res.changed,
             "items": len(sync_res.items),
