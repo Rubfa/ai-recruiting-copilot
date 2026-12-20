@@ -130,7 +130,7 @@ def test_seed_demo_data_dir_isolates_all_storage_and_keeps_default_compatible(tm
         conn.close()
     assert jobs == 1
     assert docs == 3
-    assert config_items >= 4
+    assert config_items >= 5
     object_files = [p for p in (isolated_dir / "objects").rglob("*") if p.is_file()]
     assert object_files, "本地对象目录应写入解析后的 Markdown 产物"
 

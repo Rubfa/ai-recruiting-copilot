@@ -34,6 +34,8 @@ SEED_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("rubric", "match_11d", "rubrics/match_11d.yaml"),
     ("questions", "default", "questions.yaml"),
     ("interview", "default", "interview.yaml"),
+    # 简历证据 v2：配置第 5 项 taxonomy（默认 5 项 seed）
+    ("rubric", "resume_taxonomy", "rubrics/resume_taxonomy.yaml"),
 )
 
 # 允许进入配置缓存 / config_items 的 kind 白名单（其余一律拒绝）
@@ -48,6 +50,7 @@ BUNDLE_SPECS: dict[str, tuple[str, ...]] = {
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
     ),
 }
 
@@ -55,7 +58,7 @@ def persona_bundle_spec(persona_id: str) -> tuple[str, ...]:
     """场景二 persona bundle 的配置项组成：core:interview + persona:<persona_id> + settings:global。
 
     bundle 另外由 runtime_cache 纳入 5 个面试 Prompt 的版本+sha256（见 prompt_bundle_objects）；
-    Prompt 不写入 config_items（保持 M0 冻结的 4 项 SEED_ITEMS 与 scene1 bundle 不变）。
+    Prompt 不写入 config_items（默认 SEED_ITEMS 现为 5 项：scene1 配置 + 简历 taxonomy）。
     """
     return ("core:interview", f"persona:{persona_id}", "settings:global")
 
@@ -213,6 +216,7 @@ def _bundle_to_items(bundle: ConfigBundle) -> list[PreparedItem]:
         "rubrics/match_11d.yaml": bundle.rubric,
         "questions.yaml": bundle.questions,
         "interview.yaml": bundle.interview,
+        "rubrics/resume_taxonomy.yaml": bundle.taxonomy,
     }
     items: list[PreparedItem] = []
     for kind, logical_key, rel in SEED_ITEMS:
@@ -274,7 +278,7 @@ def prepare_items(
     """从 YAML seed 全量校验并准备待写配置项（任何非法抛 ConfigError，零 DB 写）。
 
     include_interview_assets=True 时才纳入场景二人设资产（core/persona）；
-    默认 False 保持 M0 的 4 项契约与 scene1 bundle 不变。
+    默认 False 保持 scene1 的 5 项契约（含简历 taxonomy）不变。
     """
     bundle = load_config(root)
     items = _bundle_to_items(bundle)

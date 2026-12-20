@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,12 +35,51 @@ CONFIG_FILES = (
     "rubrics/match_11d.yaml",
     "questions.yaml",
     "interview.yaml",
+    # 简历证据 v2：taxonomy 作为配置第 5 项进入配置真源/冻结快照/bundle_hash
+    "rubrics/resume_taxonomy.yaml",
 )
 
 EXPECTED_DIMENSION_COUNT = 11
 EXPECTED_WEIGHT_TOTAL = Decimal(100)
 MAX_FOLLOW_UP_PER_QUESTION = 2
 MAX_SUPPLEMENT_ROUNDS = 2
+
+# 简历 taxonomy 冻结契约（与 config/rubrics/resume_taxonomy.yaml / plan-002 §3.2、§4 对齐）
+RESUME_TAXONOMY_SCHEMA_VERSION = "resume-taxonomy-v1"
+EXPECTED_RESUME_CATEGORY_IDS = (
+    "basic_info",
+    "education",
+    "work_experience",
+    "project_experience",
+    "skills",
+    "open_source",
+    "publications_patents",
+    "awards_certifications",
+    "self_evaluation",
+)
+EXPECTED_RESUME_TEMPLATE_SLOTS = (
+    "basic_info",
+    "education",
+    "work_experience",
+    "project_experience",
+    "skills",
+    "open_source",
+    "publications",
+    "patents",
+    "awards",
+    "certifications",
+    "self_evaluation",
+    "extra_sections",
+)
+# 标题前导编号归一化规则（仅在 taxonomy 的 strip_leading_numbering=true 时启用）：
+# 覆盖「一、」「（一）」「1.」「01 」「第 2 章」等常见简历标题编号。
+_RESUME_TITLE_NUMBER_PREFIXES = (
+    re.compile(r"^[（(]\s*(?:\d+(?:\.\d+)*|[一二三四五六七八九十百零〇]+)\s*[)）]\s*"),
+    re.compile(r"^第\s*(?:\d+(?:\.\d+)*|[一二三四五六七八九十百零〇]+)\s*[章节部分篇]\s*[、.．:：-]?\s*"),
+    re.compile(r"^(?:\d+(?:\.\d+)*|[一二三四五六七八九十百零〇]+)\s*[、.．:：)）]\s*"),
+    re.compile(r"^[一二三四五六七八九十百零〇]+\s+"),
+    re.compile(r"^\d{1,3}\s+"),
+)
 
 
 class ConfigError(ValueError):
@@ -58,6 +99,8 @@ class ConfigBundle:
     interview: dict[str, Any]
     raw_sha256: dict[str, str]
     snapshot: ConfigSnapshot
+    # 简历证据 v2：章节 taxonomy（配置第 5 项）
+    taxonomy: dict[str, Any] = None  # type: ignore[assignment]
 
     def version_of(self, name: str) -> str:
         return str(self.snapshot.versions.get(name, ""))
@@ -481,6 +524,209 @@ def validate_settings_config(cfg: dict[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 简历 taxonomy 校验与标题归一化（配置第 5 项，plan-002 §3.2 / §4）
+# --------------------------------------------------------------------------- #
+_RESUME_VALID_UNICODE_FORMS = frozenset({"NFC", "NFKC", "NFD", "NFKD"})
+
+
+def normalize_resume_title(title: str, taxonomy: dict[str, Any]) -> str:
+    """按 taxonomy.title_normalization 归一化简历章节标题（单一真源规则）。
+
+    归一化仅用于标题匹配/别名冲突校验，不改动原文；原文切片始终按原始偏移。
+    """
+    if not isinstance(title, str):
+        raise ConfigError("简历章节标题必须为字符串")
+    if not isinstance(taxonomy, dict):
+        raise ConfigError("resume_taxonomy.yaml 必须为 mapping")
+    rules = taxonomy.get("title_normalization")
+    if not isinstance(rules, dict):
+        raise ConfigError("resume_taxonomy.yaml 缺少 title_normalization")
+    form = rules.get("unicode_form")
+    if not isinstance(form, str) or form not in _RESUME_VALID_UNICODE_FORMS:
+        raise ConfigError(f"resume_taxonomy.yaml title_normalization.unicode_form 非法: {form!r}")
+    text = unicodedata.normalize(form, title).strip()
+    if rules.get("strip_leading_numbering", True) is True:
+        # 循环剥离可叠加的编号前缀（如「一、」「（1）」「第1章」相邻出现时逐层处理）
+        changed = True
+        while changed:
+            changed = False
+            for pattern in _RESUME_TITLE_NUMBER_PREFIXES:
+                new_text = pattern.sub("", text, count=1).strip()
+                if new_text != text:
+                    text = new_text
+                    changed = True
+                    break
+    trim_chars = str(rules.get("trim_chars") or "")
+    if trim_chars:
+        text = text.strip(trim_chars).strip()
+    if rules.get("lowercase", True) is True:
+        text = text.casefold()
+    if rules.get("remove_whitespace", True) is True:
+        text = re.sub(r"\s+", "", text)
+    return text
+
+
+def _resume_levels(value: Any, field: str) -> list[int]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{field} 必须为非空整数数组")
+    levels: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1 or item > 6:
+            raise ConfigError(f"{field} 每项必须为 1..6 的整数（当前 {item!r}）")
+        levels.append(item)
+    if len(levels) != len(set(levels)):
+        raise ConfigError(f"{field} 不能有重复项")
+    return levels
+
+
+def _resume_optional_str_list(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{field} 必须为字符串数组")
+    if any(not isinstance(v, str) or not v.strip() for v in value):
+        raise ConfigError(f"{field} 每项必须为非空字符串")
+    if len(value) != len(set(value)):
+        raise ConfigError(f"{field} 不能有重复项")
+    return value
+
+
+def validate_resume_taxonomy(
+    cfg: dict[str, Any], *, rel: str = "rubrics/resume_taxonomy.yaml"
+) -> None:
+    """校验简历 taxonomy（缺键/类型错误/别名冲突/槽位缺失均 fail-closed）。"""
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"{rel} 必须为 mapping")
+    _require_version(rel, cfg)
+    if cfg.get("schema_version") != RESUME_TAXONOMY_SCHEMA_VERSION:
+        raise ConfigError(
+            f"{rel} schema_version 必须为 {RESUME_TAXONOMY_SCHEMA_VERSION!r}（当前 {cfg.get('schema_version')!r}）"
+        )
+
+    section_rules = _require_mapping(cfg, "section_rules", rel)
+    heading_levels = _resume_levels(
+        section_rules.get("heading_levels"), f"{rel} section_rules.heading_levels"
+    )
+    subheading_levels = _resume_levels(
+        section_rules.get("subheading_levels"), f"{rel} section_rules.subheading_levels"
+    )
+    if set(heading_levels) & set(subheading_levels):
+        raise ConfigError(f"{rel} section_rules.heading_levels 与 subheading_levels 不能重叠")
+    _check_unique_str_list(
+        section_rules.get("ignore_titles"), f"{rel} section_rules.ignore_titles"
+    )
+    fallback_label = section_rules.get("fallback_label")
+    if not isinstance(fallback_label, str) or not fallback_label.strip():
+        raise ConfigError(f"{rel} section_rules.fallback_label 必须为非空字符串")
+    if "fallback_category" not in section_rules or section_rules.get("fallback_category") is not None:
+        raise ConfigError(f"{rel} section_rules.fallback_category 必须显式为 null")
+
+    title_norm = _require_mapping(cfg, "title_normalization", rel)
+    unicode_form = title_norm.get("unicode_form")
+    if not isinstance(unicode_form, str) or unicode_form not in _RESUME_VALID_UNICODE_FORMS:
+        raise ConfigError(f"{rel} title_normalization.unicode_form 非法: {unicode_form!r}")
+    for bool_key in ("strip_leading_numbering", "lowercase", "remove_whitespace"):
+        if not isinstance(title_norm.get(bool_key), bool):
+            raise ConfigError(f"{rel} title_normalization.{bool_key} 必须为布尔值")
+    if not isinstance(title_norm.get("trim_chars"), str):
+        raise ConfigError(f"{rel} title_normalization.trim_chars 必须为字符串")
+
+    extra = _require_mapping(cfg, "extra_sections", rel)
+    if extra.get("slot") != "extra_sections":
+        raise ConfigError(f"{rel} extra_sections.slot 必须为 'extra_sections'")
+    if extra.get("text_source") != "original_slice":
+        raise ConfigError(f"{rel} extra_sections.text_source 必须为 'original_slice'")
+    if extra.get("drop_unmatched") is not False:
+        raise ConfigError(f"{rel} extra_sections.drop_unmatched 必须为 false（未匹配内容不得丢弃）")
+
+    slot_fields = _require_mapping(cfg, "slot_fields", rel)
+    expected_slots = set(EXPECTED_RESUME_TEMPLATE_SLOTS)
+    if set(slot_fields) != expected_slots:
+        raise ConfigError(
+            f"{rel} slot_fields 槽位必须恰为 {sorted(expected_slots)}（当前 {sorted(slot_fields)}）"
+        )
+    for slot, fields in slot_fields.items():
+        if not isinstance(fields, dict):
+            raise ConfigError(f"{rel} slot_fields.{slot} 必须为 mapping")
+        _check_unique_str_list(fields.get("item_fields"), f"{rel} slot_fields.{slot}.item_fields")
+        evidence_fields = _resume_optional_str_list(
+            fields.get("evidence_fields"), f"{rel} slot_fields.{slot}.evidence_fields"
+        )
+        # basic_info 证据按 plan-002 §4 只带 {quote, section_id}，extra_sections 无独立证据字段枚举
+        if slot not in {"basic_info", "extra_sections"} and not evidence_fields:
+            raise ConfigError(f"{rel} slot_fields.{slot}.evidence_fields 不能为空")
+
+    categories = cfg.get("categories")
+    if not isinstance(categories, list) or len(categories) != len(EXPECTED_RESUME_CATEGORY_IDS):
+        raise ConfigError(
+            f"{rel} categories 必须包含 {len(EXPECTED_RESUME_CATEGORY_IDS)} 个类别"
+        )
+    seen_ids: set[str] = set()
+    slot_owner: dict[str, str] = {}
+    alias_registry: dict[str, str] = {}
+    required_slots = expected_slots - {"extra_sections"}
+    for index, cat in enumerate(categories):
+        if not isinstance(cat, dict):
+            raise ConfigError(f"{rel} categories[{index}] 必须为 mapping")
+        cat_id = cat.get("id")
+        if not isinstance(cat_id, str) or cat_id not in EXPECTED_RESUME_CATEGORY_IDS:
+            raise ConfigError(f"{rel} categories[{index}].id 非法: {cat_id!r}")
+        if cat_id in seen_ids:
+            raise ConfigError(f"{rel} categories 中 id 重复: {cat_id}")
+        seen_ids.add(cat_id)
+        label = cat.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise ConfigError(f"{rel} categories[{cat_id}].label 必须为非空字符串")
+        aliases = _check_unique_str_list(
+            cat.get("aliases"), f"{rel} categories[{cat_id}].aliases"
+        )
+        template_slots = _check_unique_str_list(
+            cat.get("template_slots"), f"{rel} categories[{cat_id}].template_slots"
+        )
+        for slot in template_slots:
+            if slot not in required_slots:
+                raise ConfigError(f"{rel} categories[{cat_id}].template_slots 含非法槽位 {slot!r}")
+            if slot in slot_owner:
+                raise ConfigError(
+                    f"{rel} 槽位 {slot} 被多个类别映射: {slot_owner[slot]} / {cat_id}"
+                )
+            slot_owner[slot] = cat_id
+        # id/label/aliases 都参与标题匹配；归一化后不得出现跨类别冲突或空别名
+        probe_titles = [cat_id, label, *aliases]
+        for raw_title in probe_titles:
+            key = normalize_resume_title(raw_title, cfg)
+            if not key:
+                raise ConfigError(f"{rel} categories[{cat_id}] 存在归一化为空的标题别名: {raw_title!r}")
+            owner = alias_registry.get(key)
+            if owner is not None and owner != cat_id:
+                raise ConfigError(
+                    f"{rel} 标题别名冲突: {raw_title!r}（归一化 {key!r}）同时属于 {owner} 与 {cat_id}"
+                )
+            alias_registry[key] = cat_id
+
+    if seen_ids != set(EXPECTED_RESUME_CATEGORY_IDS):
+        missing_ids = sorted(set(EXPECTED_RESUME_CATEGORY_IDS) - seen_ids)
+        raise ConfigError(f"{rel} categories 缺少类别: {missing_ids}")
+    missing_slots = sorted(required_slots - set(slot_owner))
+    if missing_slots:
+        raise ConfigError(f"{rel} categories 未映射模板槽位: {missing_slots}")
+
+    # 忽略标题（文档标题）归一化后不得重复，也不得与业务章节别名冲突
+    ignore_seen: dict[str, str] = {}
+    for raw_ignore in section_rules["ignore_titles"]:
+        key = normalize_resume_title(raw_ignore, cfg)
+        if not key:
+            raise ConfigError(f"{rel} section_rules.ignore_titles 存在归一化为空的标题: {raw_ignore!r}")
+        if key in ignore_seen:
+            raise ConfigError(
+                f"{rel} section_rules.ignore_titles 归一化后重复: {raw_ignore!r} / {ignore_seen[key]!r}"
+            )
+        if key in alias_registry:
+            raise ConfigError(
+                f"{rel} 忽略文档标题 {raw_ignore!r} 与业务章节别名冲突（类别 {alias_registry[key]}）"
+            )
+        ignore_seen[key] = raw_ignore
+
+
+# --------------------------------------------------------------------------- #
 # 加载入口
 # --------------------------------------------------------------------------- #
 def load_config(root: str | Path | None = None) -> ConfigBundle:
@@ -506,6 +752,7 @@ def load_config(root: str | Path | None = None) -> ConfigBundle:
     validate_rubric(parsed["rubrics/match_11d.yaml"])
     validate_questions_config(parsed["questions.yaml"], rubric=parsed["rubrics/match_11d.yaml"])
     validate_interview_config(parsed["interview.yaml"])
+    validate_resume_taxonomy(parsed["rubrics/resume_taxonomy.yaml"])
 
     versions = {rel: str(parsed[rel].get("version", "0")) for rel in CONFIG_FILES}
     bundle_hash = _sha256_bytes(
@@ -524,6 +771,7 @@ def load_config(root: str | Path | None = None) -> ConfigBundle:
         interview=deep_freeze(parsed["interview.yaml"]),
         raw_sha256=dict(raw_sha),
         snapshot=snapshot,
+        taxonomy=deep_freeze(parsed["rubrics/resume_taxonomy.yaml"]),
     )
 
 
@@ -549,11 +797,16 @@ __all__ = [
     "ConfigError",
     "ConfigNotFound",
     "DEFAULT_CONFIG_DIR",
+    "EXPECTED_RESUME_CATEGORY_IDS",
+    "EXPECTED_RESUME_TEMPLATE_SLOTS",
+    "RESUME_TAXONOMY_SCHEMA_VERSION",
     "config_snapshot_dict",
     "load_config",
+    "normalize_resume_title",
     "validate_interview_config",
     "validate_no_secret_fields",
     "validate_questions_config",
+    "validate_resume_taxonomy",
     "validate_rubric",
     "validate_settings_config",
 ]

@@ -61,6 +61,7 @@ def test_config_loads_and_freezes_snapshot(bundle):
         "rubrics/match_11d.yaml",
         "questions.yaml",
         "interview.yaml",
+        "rubrics/resume_taxonomy.yaml",
     }
     # 两次加载同一目录快照稳定
     again = load_config(bundle.root)

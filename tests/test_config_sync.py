@@ -378,16 +378,18 @@ def test_sync_first_second_change_versions_and_current_rows(tmp_path):
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
     }
     assert all(s.action == "inserted" and s.version == 1 for s in r1.items)
     rows = _rows(db, "SELECT kind, logical_key, version, is_current FROM config_items ORDER BY kind")
-    assert len(rows) == 4 and all(r[3] == 1 and r[2] == 1 for r in rows)
+    assert len(rows) == 5 and all(r[3] == 1 and r[2] == 1 for r in rows)
     snap = cache.get_bundle()
     assert snap.bundle_hash == r1.bundle_hash
     assert snap.versions == {
         "interview:default": "1",
         "questions:default": "1",
         "rubric:match_11d": "1",
+        "rubric:resume_taxonomy": "1",
         "settings:global": "1",
     }
 
@@ -396,7 +398,7 @@ def test_sync_first_second_change_versions_and_current_rows(tmp_path):
     assert r2.changed is False
     assert all(s.action == "unchanged" and s.version == 1 for s in r2.items)
     assert r2.audit_snapshot_id == ""
-    assert len(_rows(db, "SELECT 1 FROM config_items")) == 4
+    assert len(_rows(db, "SELECT 1 FROM config_items")) == 5
     assert len(_rows(db, "SELECT 1 FROM config_snapshots")) == 1
 
     # 改字段：可被 bundle 感知的 settings.timeout_seconds
@@ -419,14 +421,15 @@ def test_sync_first_second_change_versions_and_current_rows(tmp_path):
         ("interview", "default", 1),
         ("questions", "default", 1),
         ("rubric", "match_11d", 1),
+        ("rubric", "resume_taxonomy", 1),
         ("settings", "global", 2),
     ]
     old_settings = _rows(
         db, "SELECT version, is_current FROM config_items WHERE kind='settings' AND logical_key='global' ORDER BY version"
     )
     assert old_settings == [(1, 0), (2, 1)]
-    assert len(_rows(db, "SELECT 1 FROM config_items WHERE is_current=1")) == 4
-    assert len(_rows(db, "SELECT 1 FROM config_items")) == 5
+    assert len(_rows(db, "SELECT 1 FROM config_items WHERE is_current=1")) == 5
+    assert len(_rows(db, "SELECT 1 FROM config_items")) == 6
     assert len(_rows(db, "SELECT 1 FROM config_snapshots")) == 2
     # 运行中的旧快照不受影响
     assert old_bundle.versions["settings:global"] == "1"
@@ -473,7 +476,7 @@ def test_invalid_config_does_not_write_or_switch_current(tmp_path):
     after_items = _rows(db, "SELECT kind, logical_key, version, is_current, sha256 FROM config_items ORDER BY kind, version")
     assert after_items == before_items
     assert _rows(db, "SELECT snapshot_id FROM config_snapshots") == before_snaps
-    assert len(after_items) == 4
+    assert len(after_items) == 5
     assert all(r[2] == 1 and r[3] == 1 for r in after_items)
     # 旧缓存仍可用（写库未发生、未切换）
     assert cache.get_bundle().versions["settings:global"] == "1"
@@ -692,6 +695,7 @@ def test_invalidation_clears_l1_and_old_snapshot_survives(tmp_path):
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
         "bundle:scene1",
     }
     assert len(cache.l1) == 0
@@ -739,7 +743,7 @@ def test_invalidation_failure_after_db_commit_then_retry_converges(tmp_path, mon
     retry = sync_config(root=cfg, store=store, cache=cache)
     assert retry.changed is False
     assert len(cache.l1) == 0
-    assert len(_rows(db, "SELECT 1 FROM config_items")) == 5  # 重试不新增版本
+    assert len(_rows(db, "SELECT 1 FROM config_items")) == 6  # 重试不新增版本
     fresh = cache.get_bundle()
     assert fresh.versions["settings:global"] == "2"
     assert fresh.bundle_hash == retry.bundle_hash
@@ -777,7 +781,7 @@ def test_config_store_record_snapshot_append_only_and_scopes(tmp_path):
 @pytest.mark.unit
 def test_prepare_items_hashes_and_no_db_written_on_invalid_config(tmp_path):
     items, bundle_hash = prepare_items(CONFIG_SRC)
-    assert len(items) == 4
+    assert len(items) == 5
     assert len(bundle_hash) == 64
     assert all(len(it.sha256) == 64 for it in items)
 
@@ -806,7 +810,7 @@ def test_cli_config_sync_lifecycle_subprocess(tmp_path):
     assert "changed=true" in r1.stdout
     assert "l2=disabled" in r1.stderr  # 无 REDIS_URL 显式日志
     rows = _rows(db, "SELECT kind, logical_key, version, is_current FROM config_items")
-    assert len(rows) == 4 and all(r[2] == 1 and r[3] == 1 for r in rows)
+    assert len(rows) == 5 and all(r[2] == 1 and r[3] == 1 for r in rows)
     assert len(_rows(db, "SELECT 1 FROM config_snapshots")) == 1
 
     r2 = _run_cli("--root", str(cfg), "--db", str(db), "--json")
@@ -819,9 +823,10 @@ def test_cli_config_sync_lifecycle_subprocess(tmp_path):
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
         "bundle:scene1",
     ]
-    assert len(_rows(db, "SELECT 1 FROM config_items")) == 4
+    assert len(_rows(db, "SELECT 1 FROM config_items")) == 5
     assert len(_rows(db, "SELECT 1 FROM config_snapshots")) == 1
 
     old_hash = payload["bundle_hash"]
@@ -836,9 +841,10 @@ def test_cli_config_sync_lifecycle_subprocess(tmp_path):
         ("interview", "default", 1),
         ("questions", "default", 1),
         ("rubric", "match_11d", 1),
+        ("rubric", "resume_taxonomy", 1),
         ("settings", "global", 2),
     ]
-    assert len(_rows(db, "SELECT 1 FROM config_items")) == 5
+    assert len(_rows(db, "SELECT 1 FROM config_items")) == 6
     assert len(_rows(db, "SELECT 1 FROM config_snapshots")) == 2
 
 
@@ -916,4 +922,4 @@ def test_cli_app_module_entry_and_chinese_space_path(tmp_path):
     assert payload["ok"] is True and payload["changed"] is True
     assert payload["db_path"] == str(db)
     cur = _rows(db, "SELECT COUNT(*) FROM config_items WHERE is_current=1")
-    assert cur[0][0] == 4
+    assert cur[0][0] == 5

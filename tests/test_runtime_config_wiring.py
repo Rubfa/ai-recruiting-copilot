@@ -146,7 +146,7 @@ def test_resolve_runtime_bundle_bootstraps_l3_then_hits_l2_and_l1(tmp_path: Path
     assert seen_urls == ["redis://localhost:6379/0"]
     assert cache.last_source == SOURCE_SQLITE
     assert cache.last_key == "bundle:scene1"
-    assert _row_counts(db_path) == (4, 1)
+    assert _row_counts(db_path) == (5, 1)
     # 空库首启只写配置表，业务表零写入
     assert _nonzero_business_rows(db_path) == {}
     assert mem.data.get("bundle:scene1") is not None
@@ -163,6 +163,7 @@ def test_resolve_runtime_bundle_bootstraps_l3_then_hits_l2_and_l1(tmp_path: Path
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
     }
     assert all(str(v) for v in bundle.snapshot.versions.values())
     assert bundle.snapshot.bundle_hash == cache.get_bundle("scene1").bundle_hash
@@ -215,7 +216,7 @@ def test_yaml_change_without_config_sync_is_not_visible_until_synced(
 
     bundle1, _ = resolve_runtime_bundle(settings, business_db_path=db_path)
     assert bundle1.settings["llm"]["max_retries"] == 2
-    assert _row_counts(db_path) == (4, 1)
+    assert _row_counts(db_path) == (5, 1)
 
     # 只改 YAML、不 sync：L2 清空后新 cache 从 L3 读到旧值（L3 是唯一权威）
     yaml_path = cfg_copy / "settings.yaml"
@@ -235,6 +236,7 @@ def test_yaml_change_without_config_sync_is_not_visible_until_synced(
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
         "bundle:scene1",
     }
     assert "bundle:scene1" in mem.data  # sync 前 L2 有旧 bundle
@@ -294,9 +296,10 @@ def test_engine_and_interview_service_resolve_runtime_bundle(
         "rubric:match_11d",
         "questions:default",
         "interview:default",
+        "rubric:resume_taxonomy",
     }
     assert engine.bundle.root == REPO_CONFIG
-    assert _row_counts(settings.business_db_path) == (4, 1)
+    assert _row_counts(settings.business_db_path) == (5, 1)
     assert engine.config_cache is not None
 
     async def _open_and_close_engine() -> None:

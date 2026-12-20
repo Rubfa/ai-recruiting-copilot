@@ -308,7 +308,13 @@ def test_default_sync_keeps_scene1_contract_unchanged(tmp_path: Path) -> None:
     cache = RuntimeConfigCache(store, l1=L1Cache(), l2=_JsonL2())
     result = sync_config(root=CONFIG_SRC, store=store, cache=cache)
     keys = {it.key for it in result.items}
-    assert keys == {"settings:global", "rubric:match_11d", "questions:default", "interview:default"}
+    assert keys == {
+        "settings:global",
+        "rubric:match_11d",
+        "questions:default",
+        "interview:default",
+        "rubric:resume_taxonomy",
+    }
     assert result.invalidated_keys == tuple(
         [it.key for it in result.items] + [f"bundle:{n}" for n in sorted(BUNDLE_SPECS)]
     )
@@ -329,9 +335,9 @@ def test_persona_bundle_sync_l1_l2_l3(tmp_path: Path) -> None:
     assert {"core:interview"} | {f"persona:{pid}" for pid in PERSONA_IDS} <= keys
     assert "bundle:scene1" in result.invalidated_keys
     assert {f"bundle:persona:{pid}" for pid in PERSONA_IDS} <= set(result.invalidated_keys)
-    assert len(result.items) == 4 + 1 + len(PERSONA_IDS)
+    assert len(result.items) == 5 + 1 + len(PERSONA_IDS)
 
-    # 场景一 bundle 仍只由 4 个配置项组成，哈希口径不变
+    # 场景一 bundle 由 5 个配置项组成，哈希口径随配置项全集计算
     scene = cache.get_bundle("scene1")
     scene_items = {it.key: it.sha256 for it in result.items if it.key in BUNDLE_SPECS["scene1"]}
     assert scene.bundle_hash == compute_bundle_hash(scene_items)
@@ -453,7 +459,13 @@ def test_prepare_items_include_assets_without_db_write(tmp_path: Path) -> None:
     root = _copy_config(tmp_path)
     items, bundle_hash = prepare_items(root, include_interview_assets=True)
     keys = [it.key for it in items]
-    assert keys[:4] == ["settings:global", "rubric:match_11d", "questions:default", "interview:default"]
+    assert keys[:5] == [
+        "settings:global",
+        "rubric:match_11d",
+        "questions:default",
+        "interview:default",
+        "rubric:resume_taxonomy",
+    ]
     assert "core:interview" in keys
     assert {f"persona:{pid}" for pid in PERSONA_IDS} <= set(keys)
     assert len(bundle_hash) == 64

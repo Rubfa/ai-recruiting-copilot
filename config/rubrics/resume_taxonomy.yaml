@@ -1,0 +1,216 @@
+# 简历固定 Schema 证据抽取：章节 taxonomy（配置第 5 项 rubric:resume_taxonomy）
+# 单一真源：标题别名、章节层级规则、fallback/extra 规则、模板槽位与字段枚举均以本文件为准；
+# 模块 app/services/resume_sections.py 只做确定性解析，不硬编码第二份别名表，也不包含候选人数据。
+version: "0.1.0"
+schema_version: "resume-taxonomy-v1"
+
+section_rules:
+  # 仅 # / ## 为章节边界；### 及更深层级保留在父章节内作为 item 内容。
+  heading_levels: [1, 2]
+  subheading_levels: [3, 4, 5, 6]
+  # 文档标题（归一化后精确匹配）不作为独立章节；其字符仍归入相邻章节或 fallback，保证不丢字。
+  ignore_titles:
+    - "个人简历"
+    - "简历"
+    - "个人履历"
+    - "Resume"
+    - "Curriculum Vitae"
+    - "CV"
+  fallback_label: "其他"
+  fallback_category: null
+
+title_normalization:
+  unicode_form: "NFKC"
+  strip_leading_numbering: true
+  lowercase: true
+  remove_whitespace: true
+  trim_chars: " \t\r\n:：·•-—_*#()（）[]【】"
+
+extra_sections:
+  slot: "extra_sections"
+  text_source: "original_slice"
+  drop_unmatched: false
+
+# 模板槽位字段枚举（与 plan-002 §4 / resume-template-v1 对齐；template_slots 映射在 categories 中）。
+slot_fields:
+  basic_info:
+    item_fields: ["field", "value"]
+    evidence_fields: []
+  education:
+    item_fields: ["school", "major", "degree", "start", "end", "highlights"]
+    evidence_fields: ["school", "major", "degree", "start", "end", "highlights"]
+  work_experience:
+    item_fields: ["company", "role", "start", "end", "responsibilities", "achievements", "tech_stack"]
+    evidence_fields: ["company", "role", "start", "end", "responsibilities", "achievements", "tech_stack"]
+  project_experience:
+    item_fields: ["name", "role", "start", "end", "background", "responsibilities", "achievements", "tech_stack", "links"]
+    evidence_fields: ["name", "role", "start", "end", "background", "responsibilities", "achievements", "tech_stack", "links"]
+  skills:
+    item_fields: ["category", "items"]
+    evidence_fields: ["category", "items"]
+  open_source:
+    item_fields: ["name", "url", "description"]
+    evidence_fields: ["name", "url", "description"]
+  publications:
+    item_fields: ["title", "venue", "authors", "year"]
+    evidence_fields: ["title", "venue", "authors", "year"]
+  patents:
+    item_fields: ["title", "venue", "authors", "year"]
+    evidence_fields: ["title", "venue", "authors", "year"]
+  awards:
+    item_fields: ["name", "issuer", "year"]
+    evidence_fields: ["name", "issuer", "year"]
+  certifications:
+    item_fields: ["name", "issuer", "year"]
+    evidence_fields: ["name", "issuer", "year"]
+  self_evaluation:
+    item_fields: ["text"]
+    evidence_fields: ["text"]
+  extra_sections:
+    item_fields: ["label", "text"]
+    evidence_fields: []
+
+categories:
+  - id: basic_info
+    label: "基本信息"
+    template_slots: ["basic_info"]
+    aliases:
+      - "基本信息"
+      - "个人信息"
+      - "联系方式"
+      - "求职意向"
+      - "求职期望"
+      - "个人资料"
+      - "Profile"
+      - "Basic Information"
+      - "Basic Info"
+      - "Personal Information"
+      - "Contact Information"
+      - "Job Objective"
+  - id: education
+    label: "教育背景"
+    template_slots: ["education"]
+    aliases:
+      - "教育背景"
+      - "教育经历"
+      - "学历背景"
+      - "Education"
+      - "Educational Background"
+      - "Academic Background"
+  - id: work_experience
+    label: "工作经历"
+    template_slots: ["work_experience"]
+    aliases:
+      - "工作经历"
+      - "工作/实习经历"
+      - "实习/工作经历"
+      - "实习经历"
+      - "工作经验"
+      - "工作履历"
+      - "实践经历"
+      - "Work Experience"
+      - "Professional Experience"
+      - "Employment History"
+      - "Internship Experience"
+      - "Internships"
+      - "Experience"
+  - id: project_experience
+    label: "项目经历"
+    template_slots: ["project_experience"]
+    aliases:
+      - "项目经历"
+      - "项目经验"
+      - "项目实践"
+      - "Projects"
+      - "Project Experience"
+      - "Project Highlights"
+  - id: skills
+    label: "专业技能"
+    template_slots: ["skills"]
+    aliases:
+      - "专业技能"
+      - "技能清单"
+      - "技能"
+      - "技能特长"
+      - "技术栈"
+      - "技能与特长"
+      - "Skills"
+      - "Technical Skills"
+      - "Core Skills"
+      - "Skill Set"
+  - id: open_source
+    label: "开源与自驱"
+    template_slots: ["open_source"]
+    aliases:
+      - "开源与自驱"
+      - "开源项目"
+      - "开源"
+      - "开源贡献"
+      - "自驱项目"
+      - "作品集"
+      - "GitHub"
+      - "个人作品"
+      - "Open Source"
+      - "Open-Source Contributions"
+      - "Portfolio"
+      - "Personal Projects"
+      - "GitHub Projects"
+  - id: publications_patents
+    label: "论文与专利"
+    template_slots: ["publications", "patents"]
+    aliases:
+      - "论文"
+      - "专利"
+      - "论文与专利"
+      - "论文/专利"
+      - "专利/论文"
+      - "公开成果"
+      - "科研成果"
+      - "发表论文"
+      - "专利成果"
+      - "论文发表"
+      - "Publications"
+      - "Patents"
+      - "Publications & Patents"
+      - "Selected Publications"
+      - "Intellectual Property"
+  - id: awards_certifications
+    label: "获奖与证书"
+    template_slots: ["awards", "certifications"]
+    aliases:
+      - "获奖"
+      - "奖项"
+      - "荣誉"
+      - "竞赛获奖"
+      - "获奖情况"
+      - "荣誉奖项"
+      - "荣誉与奖项"
+      - "证书"
+      - "资质"
+      - "认证"
+      - "获奖证书"
+      - "资格证书"
+      - "Awards"
+      - "Honors"
+      - "Honors & Awards"
+      - "Awards & Certifications"
+      - "Certifications"
+      - "Certificates"
+      - "Licenses & Certifications"
+  - id: self_evaluation
+    label: "自我评价"
+    template_slots: ["self_evaluation"]
+    aliases:
+      - "自我评价"
+      - "个人评价"
+      - "个人总结"
+      - "补充说明"
+      - "自我介绍"
+      - "个人简介"
+      - "其他"
+      - "Summary"
+      - "Self-Evaluation"
+      - "About Me"
+      - "Additional Information"
+      - "Others"
+      - "Miscellaneous"

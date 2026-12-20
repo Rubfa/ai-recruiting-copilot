@@ -62,7 +62,7 @@ def test_persona_bundle_includes_five_prompts_with_real_hash_and_not_in_config_i
     loader = PromptLoader(root=PROMPTS_SRC)
     cache = RuntimeConfigCache(store, l2=_JsonL2(), prompt_loader=loader)
     result = sync_config(root=CONFIG_SRC, store=store, cache=cache, include_interview_assets=True)
-    # Prompt 不写入 config_items：4 个 M0 项 + 1 个 core + 3 个 persona
+    # Prompt 不写入 config_items：5 个 M0 配置项（含 resume_taxonomy）+ 1 个 core + 3 个 persona
     keys = {it.key for it in result.items}
     assert "core:interview" in keys
     assert {f"persona:{pid}" for pid in PERSONA_IDS} <= keys

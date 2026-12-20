@@ -392,6 +392,11 @@ class FrozenBundle:
     def rubric(self) -> ConfigObject:
         return self.items["rubric:match_11d"]
 
+    @property
+    def taxonomy(self) -> ConfigObject:
+        """简历章节 taxonomy（配置第 5 项 rubric:resume_taxonomy）。"""
+        return self.items["rubric:resume_taxonomy"]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -763,6 +768,7 @@ _SCENE1_REQUIRED_ITEMS = (
     "rubric:match_11d",
     "questions:default",
     "interview:default",
+    "rubric:resume_taxonomy",
 )
 
 
@@ -784,6 +790,7 @@ def frozen_bundle_to_config_bundle(
         "rubrics/match_11d.yaml": str(items["rubric:match_11d"].sha256),
         "questions.yaml": str(items["questions:default"].sha256),
         "interview.yaml": str(items["interview:default"].sha256),
+        "rubrics/resume_taxonomy.yaml": str(items["rubric:resume_taxonomy"].sha256),
     }
     return ConfigBundle(
         root=base_root,
@@ -793,6 +800,7 @@ def frozen_bundle_to_config_bundle(
         interview=items["interview:default"].value,
         raw_sha256=raw_sha256,
         snapshot=bundle.snapshot,
+        taxonomy=items["rubric:resume_taxonomy"].value,
     )
 
 
@@ -831,9 +839,9 @@ def resolve_runtime_bundle(
       L1 miss → L2（Redis）命中后回填 L1 并设 TTL；L2 miss → L3 单事务读取后
       回填 L1/L2 并设 TTL；热路径绝不额外直查 L3 SQLite（防止高并发击穿数据库）；
     - 仅当 L1/L2/L3 全链路 miss（ConfigNotFound，冷启动/缓存失效）时才查 L3：
-      * 4 项配置全缺（新库/首次启动）→ 调用 ``sync_config`` 从 YAML 校验后写入 L3；
+      * 5 项配置全缺（新库/首次启动）→ 调用 ``sync_config`` 从 YAML 校验后写入 L3；
       * 部分缺项 → fail-closed（ConfigNotFound），不自动补写；需显式 ``config-sync``；
-      * 4 项齐全但缓存构造失败 → 原样重抛；不读取 YAML、不自动覆盖已有配置；
+      * 5 项齐全但缓存构造失败 → 原样重抛；不读取 YAML、不自动覆盖已有配置；
     - 配置变更必须经 ``config-sync`` 写库并失效缓存，未写库的 YAML 修改不生效。
     """
     if name != "scene1":
@@ -871,7 +879,7 @@ def resolve_runtime_bundle(
                 f"已有 {len(present)}/{len(spec)} 项，请先执行 config-sync 补齐）"
             ) from None
         else:
-            # 4 项齐全但 bundle 仍无法从缓存构造（例如并发失效/损坏）：fail-closed 重抛。
+            # 5 项齐全但 bundle 仍无法从缓存构造（例如并发失效/损坏）：fail-closed 重抛。
             raise
     return frozen_bundle_to_config_bundle(frozen, root=cfg_root), runtime_cache
 
