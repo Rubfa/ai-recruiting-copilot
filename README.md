@@ -32,7 +32,7 @@
 | 项 | 状态 |
 | --- | --- |
 | 方案（双场景 / 11 维 × 100 分 / 学历 B / 证据闸门 / 人设 E / 面试鸭 A / 飞书 Bot） | 已定稿（Q1–Q5 细节默认值待最终确认） |
-| 简历证据 v2 方案（确定性章节切分 + 固定 JSON 模板 + 可插拔 `resume-extract` Skill，不引入简历 RAG） | **已拍板（Q1–Q6）**：S1–S5 批准、S1→S3 连续、S4 紧跟实测；不做 legacy；接受首轮 +1 次 LLM；golden 人工标 6–8 份；保持单 quote/span + 主引用回填；模板 JSON 放代码资产；settings 不新增 `match_evidence` 段。**尚未实施**，见 [plan-002](docs/reviews/resume-evidence-pluggable-skill-plan-002.md) |
+| 简历证据 v2 方案（确定性章节切分 + 固定 JSON 模板 + 可插拔 `resume-extract` Skill，不引入简历 RAG） | **S1 已签收（`evidence-v2-s1-accepted` → 签收提交；代码基线 `evidence-v2-s1-candidate-2` → `d0e99f3`；复评 `docs/reviews/evidence-v2-s1-review-002.md` 通过，P0/P1/P2=0）；S2 进行中，尚未验收；S3–S5 未开始**。方案已拍板（Q1–Q6）：不做 legacy；接受首轮 +1 次 LLM；golden 人工标 6–8 份；单 quote/span + 主引用回填；模板 JSON 放代码资产；settings 不新增 `match_evidence` 段。详见 [plan-002](docs/reviews/resume-evidence-pluggable-skill-plan-002.md) 与 [S1 签收记录](docs/reviews/evidence-v2-s1-signoff-001.md) |
 | M0 地基（契约 / 双图 / Skill manifest / Mock 演示 / 金标 / DB schema / 配置缓存 L1+L3） | **M0-A 已签收**（35/35 条 P0 通过；见 `docs/reviews/m0-review-002-recheck.md`） |
 | M1（场景一后端闭环：解析器 / 真实 LLM Provider / Milvus+MinIO / FastAPI） | **已签收**（`m1-accepted` → `dc7c445`；见 `docs/reviews/m1-review-003.md`、`docs/reviews/m1-signoff-001.md`；真实 LLM/Redis/Milvus/MinIO 独立探针仍按签收记录列未验收） |
 | M2（场景二后端闭环：人设 E 方案 / InterviewGraph / 面试服务与 SSE / CLI） | **已签收**（`m2-accepted` → `9b33759`；代码基线 `m2-candidate-3` → `8b8166a`；依据 `docs/reviews/m2-review-003.md` + `docs/reviews/m2-signoff-001.md`；P0 36/36、全量 471 tests、冻结变异 16/16 KILLED；真实 LLM/外部服务独立验收仍为未验收） |
@@ -48,7 +48,7 @@
 - [核心亮点](#核心亮点)
 - [两个核心场景](#两个核心场景)
 - [系统架构](#系统架构)
-- [简历筛选整体流程与证据 v2 方案（已拍板 · 待实施）](#简历筛选整体流程与证据-v2-方案已拍板--待实施)
+- [简历筛选整体流程与证据 v2 方案（S1 已签收 · S2 进行中）](#简历筛选整体流程与证据-v2-方案s1-已签收--s2-进行中)
 - [评分体系：11 维 × 100 分](#评分体系11-维--100-分)
 - [工程化与反幻觉设计](#工程化与反幻觉设计)
 - [创新与飞轮](#创新与飞轮)
@@ -98,7 +98,7 @@
 - **证据闸门（反幻觉核心）**：每维给分必须带原文引用 → 规范化后逐字回验 → 未命中先修复 Prompt 重试 1 次 → 仍失败按维度类型降级（可选成果型 0 分；核心能力型记 `insufficient_evidence` 转人工，不按 0 分计）。
 - **代码算分，不让模型自评总分**：11 维权重合计 100；`base_100 = Σ(score_i × weight_i) / 10`，学历加分单列；分级 75 / 60 / 45（0–10 制 7.5 / 6.0 / 4.5）为 **v0.1 默认值、待黄金集校准后锁定**（不是固定口径）；蓝军触发阈值：初评与蓝军复核均分差 > 1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥ 2，复评 ≤ 1 次。
 - **人设防污染（E 方案，选项 A）**：3 个白名单角色包（严厉技术总监 / 亲切 HR / 结构化用人经理），每场面试锁角色、独立会话与 memory；**人格只注入 `compose_reply`**，分析/计划/校验/评估 Skill 不读人设；换角/重开一律新会话。3 个角色的动作 / 题序 / 追问次数 / 评分尺度完全一致，仅表达模板不同（公平性设计）。
-- **证据来自结构化槽位，不来自向量召回**：当前已签收基线中解析/抽取/评分不走向量检索，RAG 只服务出题参考、知识库与飞轮回查（题库 1 题 1 chunk；面试鸭仅作参考源，默认关闭）。已拍板的**简历证据 v2** 采用「代码确定性章节切分 + 固定 JSON 模板 `resume-extract` 抽取 + 后端章节/槽位/字段/跨维去重回验 + `match-score@v0.2` 只读已核验证据清单打分」，**不引入简历 RAG**；检索分（dense/sparse/RRF/rerank）**绝不进入**报告总分或维度分，分数仍由 LLM 逐维 0–10 + 确定性代码聚合得出。详见「简历筛选整体流程与证据 v2 方案（已拍板 · 待实施）」。
+- **证据来自结构化槽位，不来自向量召回**：当前已签收基线中解析/抽取/评分不走向量检索，RAG 只服务出题参考、知识库与飞轮回查（题库 1 题 1 chunk；面试鸭仅作参考源，默认关闭）。**简历证据 v2（S1 已签收、S2 进行中）** 采用「代码确定性章节切分 + 固定 JSON 模板 `resume-extract` 抽取 + 后端章节/槽位/字段/跨维去重回验 + `match-score@v0.2` 只读已核验证据清单打分」，**不引入简历 RAG**；S1 已交付确定性章节切分与 taxonomy 配置第 5 项（`4→5`），S2（`resume-extract` Skill/模板 JSON/`ResumeEvidenceBundle`/双视图回验等）进行中，S3–S5 未开始。检索分（dense/sparse/RRF/rerank）**绝不进入**报告总分或维度分，分数仍由 LLM 逐维 0–10 + 确定性代码聚合得出。详见「简历筛选整体流程与证据 v2 方案（S1 已签收 · S2 进行中）」。
 - **可观测的反思与飞轮**：证据修复 ≤1 轮、蓝军复核 ≤1 次、定向补题 ≤2 轮、追问单题 ≤2 次全部有硬上限并测试；HR 决策与理由、题质量分、一致率进反馈库，用于检索校准与 Prompt 版本对比（**不是模型微调**）。
 
 ## 两个核心场景
@@ -292,11 +292,11 @@ flowchart TB
 | 角色运行时（E 方案） | 角色白名单 3 角色：`strict_tech_director` / `friendly_hr` / `structured_hiring_manager` | 每个角色一份 Profile（`interview_core.md` + `persona.md` + `methodology.md`）；编译一份 InterviewGraph，每场独立 `thread_id`；锁 `persona_id/version/prompt_hash`；人设只进 `compose_reply` |
 | 审计与回放 | `step_runs` + `ConfigSnapshot` | 节点级 input_hash / output_json / error / latency / trace_id / prompt_version / prompt_hash / mode（同一 run+node+attempt 幂等 upsert）；`MatchReport` / `QuestionSet` JSON 写 prompt_version / prompt_hash / model / mode；业务真源 SQLite，Checkpointer 只存图恢复状态 |
 
-**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；当前已签收基线中**解析 / 结构化抽取 / 匹配评分不走向量检索**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库与飞轮回查。规划中的「简历筛选整体流程与证据 v2 方案」见下节：采用确定性章节切分 + 固定 JSON 模板 + 结构化槽位回验，不引入简历 RAG；原 RAG 证据召回草案未采用，仅留作未来超长/非标准简历备选，任何检索分都不参与报告分数计算。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（配置 REDIS_URL 才启用，未配置/不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
+**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；当前已签收基线中**解析 / 结构化抽取 / 匹配评分不走向量检索**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库与飞轮回查。正在实施的「简历筛选整体流程与证据 v2 方案」见下节（S1 已签收、S2 进行中）：采用确定性章节切分 + 固定 JSON 模板 + 结构化槽位回验，不引入简历 RAG；原 RAG 证据召回草案未采用，仅留作未来超长/非标准简历备选，任何检索分都不参与报告分数计算。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（配置 REDIS_URL 才启用，未配置/不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
 
-## 简历筛选整体流程与证据 v2 方案（已拍板 · 待实施）
+## 简历筛选整体流程与证据 v2 方案（S1 已签收 · S2 进行中）
 
-> **状态（2026-12-20）**：方案已按用户评审意见定稿并拍板（Q1–Q6），**尚未编码、未验收**；权威实施方案见 [resume-evidence-pluggable-skill-plan-002.md](docs/reviews/resume-evidence-pluggable-skill-plan-002.md)。当前 M3 用户验收代码基线仍为 `8e1d3be`。原「简历章节切分 + RAG 证据召回」草案**未采用**，仅保留为未来超长/非标准简历的备选，见本节末尾。
+> **状态（2026-12-20）**：方案已按用户评审意见定稿并拍板（Q1–Q6）；**S1 已签收**（`evidence-v2-s1-accepted` → 签收提交；代码基线 `evidence-v2-s1-candidate-2` → `d0e99f3`；独立复评 `docs/reviews/evidence-v2-s1-review-002.md` 通过，P0/P1/P2=0）；**S2 进行中、尚未验收**；S3–S5 未开始。权威实施方案见 [resume-evidence-pluggable-skill-plan-002.md](docs/reviews/resume-evidence-pluggable-skill-plan-002.md)，S1 签收证据见 [evidence-v2-s1-signoff-001.md](docs/reviews/evidence-v2-s1-signoff-001.md)。当前 M3 用户验收代码基线仍为 `8e1d3be`。原「简历章节切分 + RAG 证据召回」草案**未采用**，仅保留为未来超长/非标准简历的备选，见本节末尾。
 
 ### 要解决的问题与根因
 
@@ -339,11 +339,11 @@ flowchart TB
 
 | 切片 | 内容 |
 | --- | --- |
-| S1 | 确定性章节切分模块、taxonomy YAML、模板 JSON 代码资产、`ResumeEvidenceBundle` 模型、配置 `4→5` 全链路与测试 |
-| S2 | `resume-extract` Skill（manifest/SKILL/prompt/handler）、章节内双视图回验、MockProvider 输入感知、state/业务落库契约、`step_runs` 白名单 |
-| S3 | `match-score@v0.2` + `repair-evidence@v0.2`、`match_draft` 共享 pipeline + 蓝军复用、四处共用校验、字段/槽位映射与跨维去重、主引用回填、`evidence_spans` 幂等落库、审计元数据、显式更新既有断言 |
-| S4 | golden `evidence_expectations` + 人工标注 6–8 份 + 负例、36 份回归、`resume-009` 前后对比、Mock/（获准后）真实双模式时延与 token 实测 |
-| S5 | S1–S4 实测数字与最终口径回写 README/plan-002、`check_docs_consistency.py`、独立复评、用户验收 |
+| S1 ✅ 已签收 | 确定性章节切分模块（Markdown ATX + 纯文本标题、双视图切片、覆盖守恒/偏移可逆）、taxonomy YAML、配置 `4→5` 全链路与测试、旧 4 项 L1/L2 bundle 缺项自愈；`evidence-v2-s1-accepted` → `d0e99f3`（复评 002 通过） |
+| S2 🚧 进行中 | `resume-extract` Skill（manifest order=8 / SKILL / prompt / handler）、模板资产 `app/skills/assets/resume-template-v1.json`、`ResumeEvidenceBundle` 等领域模型、输入感知 MockProvider、章节内双视图回验与证据 ID 回填、`evidence_spans` 幂等落库、`state`/业务落库契约、`step_runs` 白名单（尚未验收） |
+| S3 ⬜ 冻结待开始 | `match-score@v0.2` + `repair-evidence@v0.2`、`match_draft` 共享 pipeline + 蓝军复用、四处共用校验、字段/槽位映射与跨维去重、主引用回填、`evidence_spans` 幂等落库、审计元数据、显式更新既有断言（S2 签收前冻结） |
+| S4 ⬜ 未开始 | golden `evidence_expectations` + 人工标注 6–8 份 + 负例、36 份回归、`resume-009` 前后对比、Mock/（获准后）真实双模式时延与 token 实测 |
+| S5 ⬜ 未开始 | S1–S4 实测数字与最终口径回写 README/plan-002、`check_docs_consistency.py`、独立复评、用户验收 |
 
 ### 未采用备选：简历章节切分 + RAG 证据召回（历史设计草案）
 
@@ -683,7 +683,7 @@ AI_ meeting/
 - **3 个自然日 MVP 的取舍**：只做文字面试（可选 Web Speech 输入），不做 TTS / 数字人 / 视频 / 摄像头监考。
 - **AI 不自动决定录用**：除学历门槛（`degree_rank < JD.min_degree` 由代码淘汰）外，推进/待定/淘汰均由 HR 决策并留存理由；缺学历信息/无法判定一律转人工。
 - **公平与隐私**：受保护属性（性别/年龄/地域/院校等）不进入评分；简历材料仅用于本次评估；候选人可要求人工复核；参考模型输出不是对「人」的客观度量。
-- **简历证据 v2 待实施**：`resume-extract` / `match-score@v0.2` / 确定性章节切分 / taxonomy 4→5 / golden 维度级标注均在方案中，**尚未编码与验收**；当前代码仍为 `match-score@v0.1` 整篇输入 + 全文子串回验，证据错位风险仍在。
+- **简历证据 v2 进行中**：S1 已签收（确定性章节切分 + taxonomy 配置第 5 项 `4→5`；`evidence-v2-s1-accepted` → `d0e99f3`）；S2 进行中（`resume-extract` Skill / 模板 JSON / `ResumeEvidenceBundle` / 双视图回验等，尚未验收）；`match-score@v0.2` / `repair-evidence@v0.2` / 四处共享校验 / golden 维度级标注等 S3–S4 **尚未编码与验收**；当前运行时代码仍为 `match-score@v0.1` 整篇输入 + 全文子串回验，证据错位风险仍在。
 - **题库来源**：面试鸭仅作**出题参考源**（官方搜索 / MCP 只取标题、标签、难度、链接，不取题解、不搬运题库内容；生成结果必须改写并附 `source_question_id / source_question_url`），默认关闭；离线使用本地种子/自研题；不保证第三方接口长期可用。
 - **检索回退不是等价**：默认 Milvus + MinIO（BGE-M3 1024 维稠密 + 进程内稀疏权重 + RRF k=60 + BGE-Reranker-Large 重排 + 断崖 TopK）；权重提前下载，演示现场零下载；D1 Spike 时间盒 ≤60 分钟，不通过或运行期 Milvus 不可用时回退哈希 64 维向量 + 确定性公式重排（`degraded=true` 与原因可见），检索能力降级但主线可用、错误可见。模型目录须为含 `sparse_linear.pt` / `colbert_linear.pt` 的完整 BGE-M3 目录（推荐 ModelScope 快照），缺任一必需文件、运行期文档/查询编码失败或重排失败均显式标注降级与 backend，不得继续宣称 `embedding_backend=bge-m3`；稀疏权重在进程内计算，同一模型与同一编码批次下跨进程事实一致（CPU 实测见上方环境记录）。已知限制：filters 的 `skills`/未知键未下推 Milvus，大语料候选上限未分页；CPU 真实模式构建约 10–20s、单次查询约 6–9.5s（重排占主要耗时）。
 - **飞书接入为可选模块**：需要飞书应用凭证与发布版本；不配置时 Web 上传全流程可用；长连接失败时需事件回调 + 公网穿透。
