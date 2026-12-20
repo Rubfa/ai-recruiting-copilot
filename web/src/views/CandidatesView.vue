@@ -30,6 +30,19 @@ const router = useRouter()
 const ALLOWED_SUFFIXES = ['.pdf', '.docx', '.md', '.txt']
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 
+interface UploadBatchItem {
+  /** 简历文件名。 */
+  name: string
+  /** 本份是否上传并创建筛选成功。 */
+  ok: boolean
+  /** 成功提示或失败原因。 */
+  message: string
+  /** 成功时后端返回的申请编号。 */
+  applicationId?: string
+  /** 成功时的筛选运行版本。 */
+  runVersion?: number
+}
+
 const loading = ref(true)
 const error = ref('')
 const jobs = ref<JobRecord[]>([])
@@ -46,7 +59,8 @@ const sortBy = ref<'total_desc' | 'updated_desc' | 'total_asc'>('total_desc')
 // 上传表单
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploadPanel = ref<HTMLElement | null>(null)
-const pickedFile = ref<File | null>(null)
+// 选中的文件队列：单文件沿用原有自动跳转报告流程，多文件走顺序批量上传。
+const pickedFiles = ref<File[]>([])
 const uploadJobId = ref('')
 const uploadAppId = ref('')
 const dragOver = ref(false)
@@ -54,6 +68,12 @@ const uploading = ref(false)
 const uploadError = ref('')
 const uploadStage = ref<'idle' | 'uploading' | 'screening' | 'done'>('idle')
 const progress = ref(0)
+const batchIndex = ref(0)
+const batchTotal = ref(0)
+const batchCurrentName = ref('')
+const batchSummary = ref<{ total: number; ok: number; failed: number; items: UploadBatchItem[] } | null>(
+  null,
+)
 
 const STATUS_OPTIONS = [
   { value: 'awaiting_hr', label: '待 HR 决策' },
@@ -67,9 +87,20 @@ const STATUS_OPTIONS = [
 ]
 
 const stageText = computed(() => {
-  if (uploadStage.value === 'uploading') return '正在上传并解析简历（脱敏与注入检查由后端完成）…'
-  if (uploadStage.value === 'screening') return '简历解析完成，正在生成 11 维匹配报告…'
-  if (uploadStage.value === 'done') return '上传与筛选创建完成，即将打开匹配报告…'
+  const isBatch = batchTotal.value > 1
+  const prefix = isBatch ? `第 ${batchIndex.value}/${batchTotal.value} 份：` : ''
+  if (uploadStage.value === 'uploading') {
+    return `${prefix}正在上传并解析${isBatch ? ` ${batchCurrentName.value} ` : '简历'}（脱敏与注入检查由后端完成）…`
+  }
+  if (uploadStage.value === 'screening') {
+    return `${prefix}简历解析完成，正在生成 11 维匹配报告${isBatch ? `（${batchCurrentName.value}）` : ''}…`
+  }
+  if (uploadStage.value === 'done') {
+    if (isBatch && batchSummary.value) {
+      return `批量处理完成：成功 ${batchSummary.value.ok} 份，失败 ${batchSummary.value.failed} 份`
+    }
+    return '上传与筛选创建完成，即将打开匹配报告…'
+  }
   return ''
 })
 
@@ -226,40 +257,55 @@ function scrollToUpload(): void {
 
 function onFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  pickFile(file || null)
+  pickFiles(input.files)
   input.value = ''
 }
 
 function onDrop(event: DragEvent): void {
   dragOver.value = false
-  const file = event.dataTransfer?.files?.[0]
-  if (file) pickFile(file)
+  pickFiles(event.dataTransfer?.files || null)
 }
 
-function pickFile(file: File | null): void {
+function pickFiles(fileList: FileList | File[] | null): void {
   uploadError.value = ''
-  if (!file) return
-  const lower = file.name.toLowerCase()
-  const suffix = lower.slice(lower.lastIndexOf('.'))
-  if (!ALLOWED_SUFFIXES.includes(suffix)) {
+  batchSummary.value = null
+  const files = Array.from(fileList || [])
+  if (!files.length) return
+  const valid: File[] = []
+  const invalid: string[] = []
+  for (const file of files) {
+    const lower = file.name.toLowerCase()
+    const suffix = lower.slice(lower.lastIndexOf('.'))
+    if (!ALLOWED_SUFFIXES.includes(suffix)) {
+      invalid.push(file.name)
+      continue
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      invalid.push(`${file.name}（超过 10MB）`)
+      continue
+    }
+    valid.push(file)
+  }
+  pickedFiles.value = valid
+  if (invalid.length) {
+    uploadError.value = `已跳过 ${invalid.length} 个不支持的文件：${invalid.slice(0, 3).join('、')}${
+      invalid.length > 3 ? ' 等' : ''
+    }（仅支持 PDF / DOCX / MD / TXT，单个文件不超过 10MB）。`
+  }
+  if (!valid.length && !uploadError.value) {
     uploadError.value = '仅支持 PDF / DOCX / MD / TXT 格式的简历文件。'
-    pickedFile.value = null
-    return
   }
-  if (file.size > MAX_FILE_BYTES) {
-    uploadError.value = '简历文件不能超过 10MB，请压缩后重试。'
-    pickedFile.value = null
-    return
-  }
-  pickedFile.value = file
 }
 
 function clearPickedFile(): void {
-  pickedFile.value = null
+  pickedFiles.value = []
   uploadError.value = ''
   uploadStage.value = 'idle'
   progress.value = 0
+  batchIndex.value = 0
+  batchTotal.value = 0
+  batchCurrentName.value = ''
+  batchSummary.value = null
 }
 
 function describeUploadError(err: unknown): string {
@@ -280,20 +326,41 @@ function describeUploadError(err: unknown): string {
 
 async function handleUpload(): Promise<void> {
   if (uploading.value) return
-  if (!pickedFile.value) {
-    uploadError.value = '请先选择一份简历文件。'
+  if (!pickedFiles.value.length) {
+    uploadError.value = '请先选择简历文件。'
     return
   }
   if (!uploadJobId.value) {
     uploadError.value = '请选择目标岗位后再创建筛选。'
     return
   }
+  if (pickedFiles.value.length > 1 && uploadAppId.value.trim()) {
+    uploadError.value = '批量上传时申请编号由系统自动生成，请先清空「申请编号」再提交。'
+    return
+  }
   uploadError.value = ''
   uploading.value = true
+  batchSummary.value = null
+  const files = [...pickedFiles.value]
+  batchTotal.value = files.length
+  batchIndex.value = 0
+  batchCurrentName.value = ''
+  try {
+    if (files.length === 1) {
+      await handleSingleUpload(files[0])
+    } else {
+      await handleBatchUpload(files)
+    }
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function handleSingleUpload(file: File): Promise<void> {
   progress.value = 16
   uploadStage.value = 'uploading'
   try {
-    const uploaded = await uploadResume(pickedFile.value, uploadJobId.value)
+    const uploaded = await uploadResume(file, uploadJobId.value)
     const doc = uploaded.document
     if (!doc?.doc_id) throw new Error('上传响应缺少简历文档编号，请稍后重试。')
     if (doc.parse_status && doc.parse_status !== 'parsed') {
@@ -310,7 +377,7 @@ async function handleUpload(): Promise<void> {
     progress.value = 100
     uploadStage.value = 'done'
     ElMessage.success('简历已上传并创建筛选，正在打开匹配报告…')
-    pickedFile.value = null
+    pickedFiles.value = []
     uploadAppId.value = ''
     await refresh()
     await router.push({
@@ -321,8 +388,56 @@ async function handleUpload(): Promise<void> {
     uploadError.value = describeUploadError(err)
     uploadStage.value = 'idle'
     progress.value = 0
-  } finally {
-    uploading.value = false
+  }
+}
+
+async function handleBatchUpload(files: File[]): Promise<void> {
+  const jobId = uploadJobId.value
+  const items: UploadBatchItem[] = []
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i]
+    batchIndex.value = i + 1
+    batchCurrentName.value = file.name
+    uploadStage.value = 'uploading'
+    progress.value = Math.round((i / files.length) * 100)
+    try {
+      const uploaded = await uploadResume(file, jobId)
+      const doc = uploaded.document
+      if (!doc?.doc_id) throw new Error('上传响应缺少简历文档编号，请稍后重试。')
+      if (doc.parse_status && doc.parse_status !== 'parsed') {
+        throw new Error(`简历解析未成功（状态：${doc.parse_status}），请检查文件内容后重试。`)
+      }
+      uploadStage.value = 'screening'
+      progress.value = Math.round(((i + 0.6) / files.length) * 100)
+      // 批量模式每份申请由后端自动生成独立申请编号。
+      const created = await createScreening({ job_id: jobId, resume_doc_id: doc.doc_id })
+      items.push({
+        name: file.name,
+        ok: true,
+        message: '已创建筛选并生成匹配报告',
+        applicationId: created.application_id,
+        runVersion: created.run_version || 1,
+      })
+    } catch (err) {
+      items.push({ name: file.name, ok: false, message: describeUploadError(err) })
+    }
+    progress.value = Math.round(((i + 1) / files.length) * 100)
+  }
+  const okCount = items.filter((item) => item.ok).length
+  const failed = files.length - okCount
+  batchSummary.value = { total: files.length, ok: okCount, failed, items }
+  uploadStage.value = 'done'
+  progress.value = 100
+  batchCurrentName.value = ''
+  pickedFiles.value = []
+  uploadAppId.value = ''
+  if (okCount) await refresh()
+  if (okCount === files.length) {
+    ElMessage.success(`批量上传完成：${okCount} 份简历已创建筛选。`)
+  } else if (okCount > 0) {
+    ElMessage.warning(`批量上传部分完成：成功 ${okCount} 份，失败 ${failed} 份。`)
+  } else {
+    ElMessage.error(`批量上传失败：${files.length} 份均未成功，请查看失败原因。`)
   }
 }
 
@@ -403,7 +518,7 @@ onMounted(async () => {
         <div>
           <h2 id="upload-title" class="card-title">上传简历并创建筛选</h2>
           <p class="card-subtitle">
-            支持 PDF / DOCX / MD / TXT（≤10MB）。上传后由后端解析文档、执行脱敏与注入检查，再生成匹配报告。
+            支持 PDF / DOCX / MD / TXT（≤10MB），可选择多份简历批量上传。上传后由后端解析文档、执行脱敏与注入检查，再生成匹配报告。
           </p>
         </div>
         <span class="upload-note">同文件按 sha256 幂等复用，不重复入库</span>
@@ -422,7 +537,7 @@ onMounted(async () => {
         <div class="upload-grid">
           <div
             class="dropzone"
-            :class="{ 'is-dragover': dragOver, 'has-file': Boolean(pickedFile) }"
+            :class="{ 'is-dragover': dragOver, 'has-file': pickedFiles.length > 0 }"
             role="button"
             tabindex="0"
             aria-label="选择或拖拽简历文件"
@@ -439,6 +554,7 @@ onMounted(async () => {
               class="sr-only"
               type="file"
               accept=".pdf,.docx,.md,.txt"
+              multiple
               aria-label="选择简历文件"
               data-testid="resume-file-input"
               @change="onFileChange"
@@ -446,14 +562,22 @@ onMounted(async () => {
             <span class="drop-icon" aria-hidden="true">
               <el-icon :size="30"><UploadFilled /></el-icon>
             </span>
-            <template v-if="pickedFile">
-              <p class="drop-title">{{ pickedFile.name }}</p>
+            <template v-if="pickedFiles.length">
+              <p class="drop-title">
+                {{ pickedFiles.length === 1 ? pickedFiles[0].name : `已选择 ${pickedFiles.length} 份简历` }}
+              </p>
               <p class="drop-hint">
-                {{ formatSize(pickedFile.size) }} · 点击可重新选择文件
+                <template v-if="pickedFiles.length === 1">
+                  {{ formatSize(pickedFiles[0].size) }} · 点击可重新选择文件
+                </template>
+                <template v-else>
+                  共 {{ formatSize(pickedFiles.reduce((total, file) => total + file.size, 0)) }} ·
+                  将按顺序逐份上传并生成匹配报告
+                </template>
               </p>
             </template>
             <template v-else>
-              <p class="drop-title">将简历拖到此处，或点击选择文件</p>
+              <p class="drop-title">将简历拖到此处，或点击选择文件（可多选）</p>
               <p class="drop-hint">支持 .pdf / .docx / .md / .txt，单个文件不超过 10MB</p>
             </template>
           </div>
@@ -480,12 +604,14 @@ onMounted(async () => {
               <el-input
                 id="upload-application-id"
                 v-model="uploadAppId"
-                :disabled="uploading"
+                :disabled="uploading || pickedFiles.length > 1"
                 maxlength="80"
                 placeholder="缺省由后端自动生成，例如 app-xxxx"
                 data-testid="upload-application-id"
               />
-              <span class="field-hint">同一申请编号只能存在一条初始筛选；重跑请使用驳回流程。</span>
+              <span class="field-hint">
+                同一申请编号只能存在一条初始筛选；重跑请使用驳回流程。批量上传时每份申请由系统自动生成编号。
+              </span>
             </div>
             <div class="upload-actions">
               <el-button
@@ -493,14 +619,20 @@ onMounted(async () => {
                 size="large"
                 :icon="UploadFilled"
                 :loading="uploading"
-                :disabled="!pickedFile || !uploadJobId"
+                :disabled="!pickedFiles.length || !uploadJobId"
                 data-testid="upload-submit-btn"
                 @click="handleUpload"
               >
-                {{ uploading ? '正在处理…' : '上传并创建筛选' }}
+                {{
+                  uploading
+                    ? '正在处理…'
+                    : pickedFiles.length > 1
+                      ? `批量上传并创建筛选（${pickedFiles.length} 份）`
+                      : '上传并创建筛选'
+                }}
               </el-button>
-              <el-button v-if="pickedFile && !uploading" text :icon="CircleClose" @click="clearPickedFile">
-                移除文件
+              <el-button v-if="pickedFiles.length && !uploading" text :icon="CircleClose" @click="clearPickedFile">
+                清空文件
               </el-button>
             </div>
           </div>
@@ -523,6 +655,35 @@ onMounted(async () => {
             </li>
             <li :class="{ 'is-active': uploadStage === 'done' }">3. 写入排行</li>
           </ol>
+        </div>
+
+        <div v-if="batchSummary" class="batch-summary" data-testid="upload-batch-summary">
+          <p class="batch-summary-title">
+            批量上传结果：成功 {{ batchSummary.ok }} / {{ batchSummary.total }} 份，失败
+            {{ batchSummary.failed }} 份
+          </p>
+          <ul class="batch-list">
+            <li
+              v-for="(item, idx) in batchSummary.items"
+              :key="idx"
+              class="batch-item"
+              :class="{ 'is-failed': !item.ok }"
+            >
+              <span class="batch-name" :title="item.name">{{ item.name }}</span>
+              <span class="batch-status">{{ item.ok ? '成功' : '失败' }}</span>
+              <span class="batch-message">{{ item.message }}</span>
+              <router-link
+                v-if="item.ok && item.applicationId"
+                class="batch-link"
+                :to="{
+                  path: `/reports/${encodeURIComponent(item.applicationId)}`,
+                  query: { run_version: String(item.runVersion || 1) },
+                }"
+              >
+                查看报告
+              </router-link>
+            </li>
+          </ul>
         </div>
 
         <p v-if="uploadError" class="form-error" role="alert" data-testid="upload-error">{{ uploadError }}</p>
@@ -1241,6 +1402,88 @@ onMounted(async () => {
 
 .legend-item {
   white-space: nowrap;
+}
+
+.batch-summary {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-soft);
+}
+
+.batch-summary-title {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--c-text);
+}
+
+.batch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.batch-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  font-size: var(--text-xs);
+}
+
+.batch-item.is-failed {
+  border-color: var(--c-danger-border);
+  background: var(--c-danger-soft);
+}
+
+.batch-name {
+  flex: 0 1 240px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: var(--c-text);
+}
+
+.batch-status {
+  flex: none;
+  font-weight: 700;
+  color: var(--c-success, #0f7b45);
+}
+
+.batch-item.is-failed .batch-status {
+  color: var(--c-danger);
+}
+
+.batch-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--c-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-link {
+  flex: none;
+  color: var(--c-primary-strong);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.batch-link:hover {
+  text-decoration: underline;
 }
 
 @media (max-width: 1180px) {
