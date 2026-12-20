@@ -454,9 +454,10 @@ async def test_r08_negative_tampered_match_quote_and_repair_only_requested(regis
     rep = await registry.invoke("repair-evidence", {**payload, "misses": misses}, ctx)
     assert rep.ok, rep.error
     assert [d["id"] for d in rep.data["dimensions"]] == ["d04", "d05"]
-    # repair 只重选证据、保留原分/状态；伪造引用再次回验仍被拒
+    # repair 只重选证据、保留原分/状态；S3 P1-1 起候选白名单生效：
+    # 候选集为空时任何伪造/候选外 evidence_id 都被 handler 丢弃，回验仍判 miss
     for d in rep.data["dimensions"]:
-        assert d["evidence_ids"] == [fake]
+        assert d["evidence_ids"] == []
         assert d["quote"] == "" and d["span"] is None
     rechecked = _validate_match(bundle, rep.data["dimensions"], rb, data["profile"], RESUME_A)
     assert {m["id"] for m in rechecked["misses"]} == {"d04", "d05"}

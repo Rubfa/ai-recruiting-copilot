@@ -786,6 +786,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         state: ScreeningState,
         *,
         redacted_text: str | None = None,
+        allowed_evidence_ids_by_dim: dict[str, set[str]] | None = None,
     ) -> dict[str, Any]:
         """证据 v2 共享校验入口（match_draft/evidence_verify/repair/蓝军复评同一函数）。"""
         ev = state.get("resume_evidence_bundle") or {}
@@ -803,6 +804,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             doc_id=doc_id,
             parsed_text=state.get("parsed_text") or "",
             llm_redacted_text=redacted_text or None,
+            allowed_evidence_ids_by_dim=allowed_evidence_ids_by_dim,
         )
 
     def _audit_state_from_result(audit_res: Any) -> dict[str, Any]:
@@ -963,7 +965,20 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         redacted_text = state.get("llm_redacted_text") or ""
         dims = [dict(d) for d in (state.get("dimensions") or [])]
         flags = list(state.get("evidence_flags") or [])
-        validation = _shared_validate_dimensions(dims, state, redacted_text=redacted_text or None)
+        # P1-1 第三层防御：repair 后按本轮 miss 候选白名单做逐维约束（不传则旧行为不变）
+        raw_whitelist = state.get("repair_candidate_whitelist") or {}
+        allowed_by_dim: dict[str, set[str]] | None = None
+        if isinstance(raw_whitelist, dict) and raw_whitelist:
+            allowed_by_dim = {
+                str(k): {str(x) for x in (v or []) if isinstance(x, str)}
+                for k, v in raw_whitelist.items()
+            }
+        validation = _shared_validate_dimensions(
+            dims,
+            state,
+            redacted_text=redacted_text or None,
+            allowed_evidence_ids_by_dim=allowed_by_dim,
+        )
         dims = validation["dimensions"]
         misses = validation["misses"]
         if validation["all_unverified"] and "resume_evidence_all_unverified" not in flags:
@@ -978,6 +993,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "dimensions": dims,
                     "repair_misses": misses,
                     "repair_attempts": attempts + 1,
+                    "repair_candidate_whitelist": {},
                     "evidence_flags": flags,
                     "phase": "verify",
                     "next_action": "repair_evidence",
@@ -989,6 +1005,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             return {
                 "dimensions": dims,
                 "repair_misses": [],
+                "repair_candidate_whitelist": {},
                 "evidence_flags": flags,
                 "phase": "verify",
                 "next_action": "aggregate_score",
@@ -996,6 +1013,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         return {
             "dimensions": dims,
             "repair_misses": [],
+            "repair_candidate_whitelist": {},
             "evidence_flags": flags,
             "phase": "verify",
             "next_action": "aggregate_score",
@@ -1025,21 +1043,54 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             return {
                 "dimensions": dims,
                 "repair_misses": [],
+                "repair_candidate_whitelist": {},
                 "evidence_flags": flags,
                 "phase": "repair",
                 "next_action": "evidence_verify",
             }
         by_id = {str(d["id"]): d for d in dims}  # 原维度按 id 摆好，便于替换
         miss_ids = {str(m.get("id")) for m in misses}  # 允许被替换的维度 id 集合
+        # P1-1 第二层防御：装配前再次按该 miss 的 candidate_evidence_ids 过滤，
+        # 即使 handler 被绕过/篡改，候选外 id 也不能进入 state / 后续共享校验。
+        whitelist: dict[str, list[str]] = {}
+        allowed_by_id: dict[str, set[str]] = {}
+        for m in misses:
+            mid = str(m.get("id") or "")
+            if not mid:
+                continue
+            candidates = [
+                str(x) for x in (m.get("candidate_evidence_ids") or []) if isinstance(x, str)
+            ]
+            whitelist[mid] = candidates
+            allowed_by_id[mid] = set(candidates)
         for nd in (res.data or {}).get("dimensions") or []:
+            if not isinstance(nd, dict):
+                continue
             nid = str(nd.get("id"))
             if nid in by_id and nid in miss_ids:
+                allowed = allowed_by_id.get(nid, set())
+                filtered: list[str] = []
+                raw_eids = nd.get("evidence_ids") or []
+                if isinstance(raw_eids, list):
+                    for eid in raw_eids:
+                        if not isinstance(eid, str):
+                            continue
+                        eid = eid.strip()
+                        if eid and eid in allowed and eid not in filtered:
+                            filtered.append(eid)
+                if not filtered:
+                    # 无合法候选：保留原 miss 维度（不装配空证据 scored 结果），
+                    # 交回共享校验按既有语义降级；绝不借机影响其他维度。
+                    continue
+                patched = dict(nd)
+                patched["evidence_ids"] = filtered
                 # 只替换“被打回修复”的维度，其它维度不许动（防止顺手改坏已验过的证据）
-                by_id[nid] = dict(nd)
+                by_id[nid] = patched
         return {
             # 按原维度顺序拼回列表（替换过的用新值，其余用旧值）
             "dimensions": [by_id[k] for k in [d["id"] for d in dims]],
             "repair_misses": [],  # 清空待修清单
+            "repair_candidate_whitelist": whitelist,
             "evidence_flags": flags,
             "phase": "repair",
             "next_action": "evidence_verify",  # 修完必须再次回验（重找的证据也可能是假的）

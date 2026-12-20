@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from app.services.matching import _normalize_with_map, verify_evidence
@@ -210,8 +211,13 @@ def validate_dimension_evidence(
     doc_id: str,
     parsed_text: str,
     llm_redacted_text: str | None = None,
+    allowed_evidence_ids_by_dim: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """校验全部维度 evidence_ids 并回填主引用 quote/span。
+
+    ``allowed_evidence_ids_by_dim``（可选）：repair 后按 miss 候选集合给出的逐维白名单；
+    指定维的 evidence_ids 只能来自该集合，候选外 id 一律拒绝（记 not_in_candidate_set），
+    不传时保持旧行为。该约束与槽位/内容/跨维去重独立生效，形成装配后第二层拦截。
 
     返回：
       dimensions: 清理后的维度列表（scored 且有效 → quote/span/evidence_ids 回填；
@@ -252,10 +258,21 @@ def validate_dimension_evidence(
         valid_entries: list[dict[str, Any]] = []
         invalid_reasons: list[str] = []
         invalid_ids: list[str] = []
+        # repair 候选白名单：仅对白名单中显式列出的维度生效；未列出/不传时保持旧行为
+        allowed_ids = (
+            set(allowed_evidence_ids_by_dim.get(dim_id, set()))
+            if allowed_evidence_ids_by_dim is not None and dim_id in allowed_evidence_ids_by_dim
+            else None
+        )
         for eid in d["evidence_ids"]:
             if not eid or eid in seen:
                 continue
             seen.add(eid)
+            if allowed_ids is not None and eid not in allowed_ids:
+                invalid_evidence_ids[eid] = "not_in_candidate_set"
+                invalid_ids.append(eid)
+                invalid_reasons.append("not_in_candidate_set")
+                continue
             entry = by_id.get(eid)
             if entry is None:
                 invalid_evidence_ids[eid] = "not_in_catalog"
@@ -295,6 +312,8 @@ def validate_dimension_evidence(
             # 候选 = 当前未被任何维度占用且通过规则/内容/同句检查的 catalog 条目
             candidates: list[str] = []
             for eid2, entry2 in by_id.items():
+                if allowed_ids is not None and eid2 not in allowed_ids:
+                    continue
                 if eid2 in claimed_ids:
                     continue
                 if not rule or not _rule_allows(rule, entry2):

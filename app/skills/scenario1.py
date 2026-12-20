@@ -854,8 +854,20 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
     )
     # 修复只允许重选 evidence_ids；原评分/状态/置信度/短板说明由代码保留，防止顺手改分
     by_miss = {str(m.get("id")): m for m in miss_rows}
+    # P1-1 第一层防御：repair 输出只能引用该 miss 的候选集合，候选外 id 一律丢弃（保序去重）
+    candidates_by_miss = {
+        str(m.get("id")): {str(x) for x in (m.get("candidate_evidence_ids") or []) if isinstance(x, str)}
+        for m in miss_rows
+    }
     for d in dims:
-        m = by_miss.get(str(d["id"])) or {}
+        dim_key = str(d["id"])
+        m = by_miss.get(dim_key) or {}
+        allowed = candidates_by_miss.get(dim_key, set())
+        filtered: list[str] = []
+        for eid in d.get("evidence_ids") or []:
+            if isinstance(eid, str) and eid in allowed and eid not in filtered:
+                filtered.append(eid)
+        d["evidence_ids"] = filtered
         d["score"] = m.get("score")
         d["status"] = "scored"
         d["confidence"] = m.get("confidence")

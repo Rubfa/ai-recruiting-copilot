@@ -40,6 +40,9 @@ class ScreeningState(TypedDict, total=False):
     dimensions: list[dict[str, Any]] | None
     repair_attempts: int
     repair_misses: list[dict[str, Any]]
+    # S3 P1-1：repair 本轮逐维候选白名单（dim_id -> 候选 evidence_id 列表），
+    # 供 repair 装配后/evidence_verify 二次拦截，防止跨维盗取证据
+    repair_candidate_whitelist: dict[str, list[str]] | None
     evidence_flags: list[str]
     evidence_ids: list[str]
     match_prompt_version: str
