@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -18,6 +19,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess:
+    # H1：CLI 跟随 LLM_MODE 后，子进程环境必须显式 mock（Windows 下空值环境变量会被丢弃，
+    # 否则子进程会从仓库 .env 读到 real 并尝试联网）；Mock 测试不依赖真实 Key/网络。
+    env = dict(os.environ)
+    env["LLM_MODE"] = "mock"
+    env["LLM_API_KEY"] = ""
+    env["LLM_BASE_URL"] = ""
+    env["LLM_MODEL"] = ""
     return subprocess.run(
         [sys.executable, "-m", "app.cli", *args],
         cwd=str(REPO_ROOT),
@@ -25,6 +33,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
         timeout=120,
     )
 

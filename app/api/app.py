@@ -29,7 +29,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.core.db import BusinessStore
+from app.core.db import (
+    BusinessStore,
+    QuestionSetImmutableError,
+    RunVersionConflictError,
+)
 from app.core.personas import PersonaError, load_persona_assets
 from app.core.object_store import (
     ObjectStoreError,
@@ -45,7 +49,7 @@ from app.engine.interview_service import (
     InterviewServiceError,
 )
 from app.engine.service import EngineResult, ScreeningEngine, ThreadReadOnlyError
-from app.services.ingest import IngestError, parse_file
+from app.services.ingest import MAX_FILE_BYTES, IngestError, parse_file
 from app.services.knowledge import get_last_rag_status
 
 logger = logging.getLogger(__name__)
@@ -217,7 +221,13 @@ class InterviewAnswerIn(BaseModel):
     """提交面试回答入参；early_end=True 表示候选人主动提前结束。"""
 
     answer: str = ""
-    turn_no: int | None = None
+    # 故意接收任意 JSON 值后在服务层统一校验：避免 Pydantic 把 true 强制转成 1，
+    # 从而让布尔/浮点/字符串轮次也返回 422 INVALID_TURN_NO（与 service 口径一致）。
+    turn_no: Any = Field(
+        default=None,
+        description="正整数轮次；省略时按紧邻同文重放识别",
+        json_schema_extra={"type": "integer"},
+    )
     early_end: bool = False
 
 
@@ -608,6 +618,28 @@ def create_app(
             details=exc.details,
         )
 
+    @application.exception_handler(RunVersionConflictError)
+    async def _handle_run_version_conflict(
+        request: Request, exc: RunVersionConflictError
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status_code=409,
+            code="RUN_VERSION_CONFLICT",
+            message=redact_text(str(exc), max_len=500),
+        )
+
+    @application.exception_handler(QuestionSetImmutableError)
+    async def _handle_question_set_immutable(
+        request: Request, exc: QuestionSetImmutableError
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status_code=409,
+            code="QUESTION_SET_IMMUTABLE",
+            message=redact_text(str(exc), max_len=500),
+        )
+
     @application.exception_handler(InterviewServiceError)
     async def _handle_interview_error(request: Request, exc: InterviewServiceError) -> JSONResponse:
         return _error_response(
@@ -648,12 +680,19 @@ def create_app(
 
     @application.exception_handler(Exception)
     async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("未处理异常 trace_id=%s: %s", _trace_id(request), _safe_message(exc))
+        trace = _trace_id(request)
+        # 异常类型/堆栈/原始消息只进服务端日志；对外固定文案，避免泄露 SQL、表名或实现细节。
+        logger.exception(
+            "未处理异常 trace_id=%s type=%s: %s",
+            trace,
+            type(exc).__name__,
+            _safe_message(exc),
+        )
         return _error_response(
             request,
             status_code=500,
             code="INTERNAL_ERROR",
-            message=_safe_message(exc),
+            message=f"服务内部错误，请稍后重试（trace_id={trace}）",
         )
 
     # ------------------------------------------------------------------ #
@@ -804,7 +843,32 @@ def create_app(
         if job_id:
             await _get_job_or_404(store, job_id)
 
-        raw = await file.read()
+        # F-05 顺序：后缀白名单 → 分块流式累计限长（超限立即 413，不落临时文件/对象存储）→
+        # sha256 去重 → 解析。后缀先于去重，避免同字节 .exe 命中已有 .txt 后返回 200。
+        original_name = Path(file.filename or "").name
+        suffix = Path(original_name).suffix.lower()
+        if suffix not in _ALLOWED_RESUME_SUFFIXES:
+            raise ApiError(
+                415,
+                "UNSUPPORTED_FILE_TYPE",
+                f"不支持的简历文件类型 {suffix or '(无后缀)'}；仅支持 {sorted(_ALLOWED_RESUME_SUFFIXES)}",
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ApiError(
+                    413,
+                    "FILE_TOO_LARGE",
+                    f"文件过大: 超过上限 {MAX_FILE_BYTES} 字节（拒绝解析，不静默截断）",
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         sha = hashlib.sha256(raw).hexdigest()
         existing = await store.find_document_by_sha256(sha, kind="resume")
         if existing is not None:
@@ -817,15 +881,6 @@ def create_app(
                     "object_store": _object_store_meta(info),
                     "idempotent": True,
                 },
-            )
-
-        original_name = Path(file.filename or "").name
-        suffix = Path(original_name).suffix.lower()
-        if suffix not in _ALLOWED_RESUME_SUFFIXES:
-            raise ApiError(
-                415,
-                "UNSUPPORTED_FILE_TYPE",
-                f"不支持的简历文件类型 {suffix or '(无后缀)'}；仅支持 {sorted(_ALLOWED_RESUME_SUFFIXES)}",
             )
 
         doc_id = f"resume-{sha[:16]}"
@@ -898,21 +953,24 @@ def create_app(
         except (ObjectStoreError, FileNotFoundError, OSError, UnicodeDecodeError) as exc:
             raise ApiError(422, "DOCUMENT_CONTENT_MISSING", f"简历解析内容不可读: {_safe_message(exc)}")
         try:
-            result = await engine.start(
-                app_id,
-                job,
-                resume_text=text,
-                resume_doc_id=str(doc["doc_id"]),
-                trace_id=_trace_id(request),
-            )
+            async with engine.run_guard(app_id, 1):
+                result = await engine.start(
+                    app_id,
+                    job,
+                    resume_text=text,
+                    resume_doc_id=str(doc["doc_id"]),
+                    trace_id=_trace_id(request),
+                )
+                # M3 读模型投影：hr_gate 挂起后即可在筛选/候选人列表看到 awaiting_hr 行（图内 interrupt 前仍零写入）。
+                await engine.record_awaiting_hr_run(result)
+        except RunVersionConflictError as exc:
+            raise ApiError(409, "RUN_VERSION_CONFLICT", redact_text(str(exc), max_len=500))
         except RuntimeError as exc:
             if "已存在运行状态" in str(exc):
                 raise ApiError(409, "SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
             raise ApiError(422, "SCREENING_FAILED", f"启动筛选失败: {_safe_message(exc)}")
         except ValueError as exc:
             raise ApiError(422, "SCREENING_FAILED", f"启动筛选入参非法: {_safe_message(exc)}")
-        # M3 读模型投影：hr_gate 挂起后即可在筛选/候选人列表看到 awaiting_hr 行（图内 interrupt 前仍零写入）。
-        await engine.record_awaiting_hr_run(result)
         return _ok(request, _screening_view(result), status_code=201)
 
     @application.get("/api/screenings")
@@ -1165,23 +1223,26 @@ def create_app(
                 404, "SCREENING_NOT_FOUND", f"申请 {payload.application_id} v{payload.run_version} 不存在"
             )
         try:
-            result = await engine.resume(
-                payload.application_id,
-                decision_payload,
-                run_version=payload.run_version,
-                trace_id=_trace_id(request),
-            )
+            async with engine.run_guard(payload.application_id, payload.run_version):
+                result = await engine.resume(
+                    payload.application_id,
+                    decision_payload,
+                    run_version=payload.run_version,
+                    trace_id=_trace_id(request),
+                )
+                # 待定保持挂起 / 驳回后新版本再次挂起：投影当前返回版本为 awaiting_hr。
+                await engine.record_awaiting_hr_run(result)
         except ThreadReadOnlyError as exc:
             # 硬门槛终态没有 HR 决策可执行，API 层返回 SCREENING_NOT_ACTIONABLE；
             # 旧版本只读（驳回后的 v1 等）保持 M0 冻结码 RUN_READ_ONLY，不弱化只读保护。
             if exc.status in _HARD_GATE_READONLY_STATUSES:
                 raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
             raise ApiError(409, exc.code, str(exc))
+        except RunVersionConflictError as exc:
+            raise ApiError(409, "RUN_VERSION_CONFLICT", redact_text(str(exc), max_len=500))
         except RuntimeError as exc:
             # 仅当线程存在但当前不在可恢复 interrupt 点（非只读终态）时使用 SCREENING_NOT_ACTIONABLE。
             raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
-        # 待定保持挂起 / 驳回后新版本再次挂起：投影当前返回版本为 awaiting_hr。
-        await engine.record_awaiting_hr_run(result)
         return _ok(request, _screening_view(result))
 
     @application.get("/api/decisions")

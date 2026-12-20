@@ -761,8 +761,37 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         res = await registry.invoke("blue-team-review", payload, _ctx(deps, state, "blue_team_reflect"))
         reeval_done = bool(state.get("reeval_done", False))  # 是否已经全量复评过（自环上限依据）
         if not res.ok:
-            # 蓝军调用失败：记 flag，不触发复评，按现有评分直接去 HR 门
+            # 蓝军调用失败：记 flag。首次失败按旧语义不触发复评；若已经完成全量复评
+            # （自环后第二次蓝军复核失败），必须保留 triggered/unresolved 事实，避免报告被误标为已解决。
             flags.append(_skill_error_text(res, "blue_team_failed"))
+            if reeval_done and "reflection_unresolved" not in flags:
+                # 复评后第二次蓝军失败：证据 flag 与报告 flag 必须同含 reflection_unresolved
+                flags.append("reflection_unresolved")
+            merged_state = {**state, "evidence_flags": flags}
+            if reeval_done:
+                rec = ReflectionResult(
+                    initial=initial,
+                    review={},  # 第二次蓝军复核失败：没有可用的蓝军评分
+                    triggered=True,
+                    resolved=False,
+                    note="蓝军复评调用失败（已复评后第二次蓝军复核失败），保留复评分并标记 reflection_unresolved",
+                    mean_gap=None,
+                    max_dim_gap=None,
+                    re_evaluated=True,
+                )
+                agg = _aggregate_state(deps, merged_state, dims, rec)
+                return {
+                    **agg,
+                    "reflection": rec.model_dump(mode="json"),
+                    "reflection_unresolved": True,
+                    "blue_review": None,
+                    "blue_note": "",
+                    "blue_failed": True,  # 标记蓝军失败（报告可见）
+                    "evidence_flags": flags,
+                    "route_after_reflection": "hr_gate",  # 条件边：去 HR 门
+                    "phase": "reflect",
+                    "next_action": "hr_gate",
+                }
             rec = ReflectionResult(
                 initial=initial,
                 review={},  # 没有蓝军评分
@@ -771,9 +800,9 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 note="蓝军复评调用失败，未触发分差重评（已记 flag）",
                 mean_gap=None,
                 max_dim_gap=None,
-                re_evaluated=reeval_done,
+                re_evaluated=False,
             )
-            agg = _aggregate_state(deps, state, dims, rec)  # 按现有评分汇总
+            agg = _aggregate_state(deps, merged_state, dims, rec)  # 按现有评分汇总
             return {
                 **agg,
                 "reflection": rec.model_dump(mode="json"),
@@ -843,6 +872,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 }
             # 复评调用失败：保留当前评分，标记未解决，直接去 HR 门
             flags.append(_skill_error_text(res2, "reeval_failed"))
+            if "reflection_unresolved" not in flags:
+                flags.append("reflection_unresolved")
             rec = ReflectionResult(
                 initial=initial,
                 review=review,
@@ -853,7 +884,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 max_dim_gap=max_gap,
                 re_evaluated=True,
             )
-            agg = _aggregate_state(deps, state, dims, rec)
+            agg = _aggregate_state(deps, {**state, "evidence_flags": flags}, dims, rec)
             return {
                 **agg,
                 "reflection": rec.model_dump(mode="json"),
@@ -871,6 +902,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         if triggered and reeval_done:
             # 复评后分差仍超阈值：不再复评（上限1次），保留复评分并标记未解决
             note = (note + "；" if note else "") + "复评后分差仍超阈值，保留复评分并标记 reflection_unresolved"
+            if "reflection_unresolved" not in flags:
+                flags.append("reflection_unresolved")
         rec = ReflectionResult(
             initial=initial,
             review=review,
@@ -881,7 +914,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             max_dim_gap=max_gap,
             re_evaluated=reeval_done,
         )
-        agg = _aggregate_state(deps, state, dims, rec)  # 按最终评分汇总
+        agg = _aggregate_state(deps, {**state, "evidence_flags": flags}, dims, rec)  # 按最终评分汇总
         return {
             **agg,
             "reflection": rec.model_dump(mode="json"),
@@ -1210,6 +1243,27 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "previous_errors": list(state.get("previous_errors") or []),  # 上轮校验错误（补题时要针对性修正）
             "reference_hits": ref_hits,  # 参考题
         }
+        # F-07：补题轮必须把上一轮题单（题干等）交给模型，整份重出并避免套内重复；
+        # round 0 不携带任何旧题单，避免空/旧上下文污染首轮。
+        if round_no > 0:
+            previous_qs = dict(state.get("previous_question_set") or {})
+            payload["previous_questions"] = [
+                {
+                    "id": q.get("id"),
+                    "question": q.get("question"),
+                    "category": q.get("category"),
+                    "difficulty": q.get("difficulty"),
+                    "target_gaps": list(q.get("target_gaps") or []),
+                }
+                for q in (previous_qs.get("questions") or [])
+                if isinstance(q, dict)
+            ]
+            payload["previous_question_set"] = {
+                "id": previous_qs.get("id") or set_id,
+                "version": previous_qs.get("version") or round_no,
+                "hash": previous_qs.get("hash") or "",
+                "questions": list(previous_qs.get("questions") or []),
+            }
         # 首轮用 question-gen 出整套题；补轮用 supplement-questions 针对错误补题
         skill_name = "question-gen" if round_no == 0 else "supplement-questions"
         res = await registry.invoke(skill_name, payload, _ctx(deps, state, "question_gen"))
@@ -1248,10 +1302,11 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             errors = list(state.get("validation_errors") or ["题单生成失败"])
             errors = [redact_text(x) for x in errors]  # 错误信息脱敏（防回显简历/密钥）
             if round_no < max_round:
-                # 还有补题机会：去补题节点
+                # 还有补题机会：去补题节点（保留上一轮题单供整份重出，不因本轮生成失败被清空）
                 return {
                     "validation_errors": errors,
                     "question_set": None,
+                    "previous_question_set": state.get("previous_question_set"),
                     "route_after_validate": "supplement",
                     "phase": "question_validate",
                     "next_action": "question_supplement",
@@ -1298,10 +1353,11 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             }
         errors = list(result.errors)  # 校验未通过的具体原因
         if round_no < max_round:
-            # 还有补题机会：题单置空并带错误去补题（补题技能会针对这些错误修正）
+            # 还有补题机会：本轮题单保存到 previous_question_set 供整份重出，带错误去补题
             return {
                 "validation_errors": errors,
                 "question_set": None,
+                "previous_question_set": qs.model_dump(mode="json", by_alias=True),
                 "route_after_validate": "supplement",
                 "phase": "question_validate",
                 "next_action": "question_supplement",
@@ -1530,9 +1586,16 @@ def build_screening_graph(deps: EngineDeps):
     """构建场景一图（16 节点 + 冻结条件边；checkpointer 由 service 注入 AsyncSqliteSaver）。"""
     nodes = _make_nodes(deps)
     builder: StateGraph = StateGraph(ScreeningState)
+    provider_mode = str(getattr(deps.provider.mode, "value", deps.provider.mode) or "")
     for name in SCENE1_NODE_NAMES:
-        # 每个节点统一包一层 step_runs 审计记录器（幂等 upsert，异常如实记录后继续抛出）
-        builder.add_node(name, wrap_node_with_recorder(name, nodes[name], store=deps.store))
+        # 每个节点统一包一层 step_runs 审计记录器（幂等 upsert，异常如实记录后继续抛出）；
+        # H2：确定性节点默认沿用当前 provider 模式，真实模式不混入 mock。
+        builder.add_node(
+            name,
+            wrap_node_with_recorder(
+                name, nodes[name], store=deps.store, default_mode=provider_mode
+            ),
+        )
 
     builder.add_edge(START, "ingest_parse")
     builder.add_conditional_edges(

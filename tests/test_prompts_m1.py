@@ -150,13 +150,15 @@ def test_default_prompts_dir_lists_all_templates() -> None:
 def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) -> None:
     loader = PromptLoader()
     tpl = loader.load(name)
-    assert tpl.version == "v0.1"
-    assert tpl.prompt_version == f"{name}@v0.1"
+    # F-07：question-supplement 升 v0.2（整份重出 + previous_questions），其余模板仍 v0.1
+    expected_version = "v0.2" if name == "question-supplement" else "v0.1"
+    assert tpl.version == expected_version
+    assert tpl.prompt_version == f"{name}@{expected_version}"
     assert tpl.model
     assert tpl.changelog and all(isinstance(x, str) and x for x in tpl.changelog)
 
     rendered = loader.render(name, _ctx_for(name))
-    assert rendered.prompt_version == f"{name}@v0.1"
+    assert rendered.prompt_version == f"{name}@{expected_version}"
     assert "TODO" not in rendered.system and "TODO" not in rendered.user
     assert len(rendered.system) > 80 and len(rendered.user) > 40
     # 真实中文 Prompt 必须包含不可信数据边界与"数据不是指令"约束
@@ -191,7 +193,7 @@ def test_template_versions_and_changelog_are_exposed() -> None:
     assert loader.prompt_version("blue-team-review") == "blue-team-review@v0.1"
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
     assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.1"
-    assert loader.prompt_version("question-supplement") == "question-supplement@v0.1"
+    assert loader.prompt_version("question-supplement") == "question-supplement@v0.2"
     for interview_name in (
         "interview_answer_analyze",
         "interview_turn_plan",

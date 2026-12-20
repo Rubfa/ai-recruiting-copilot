@@ -152,7 +152,7 @@ flowchart TB
 **两种“挂起”的 HR 操作（已冻结，前端按运行状态区分按钮）**：
 - `hr_gate 待定` = 图内循环 `interrupt()`，运行状态 `awaiting_hr`：HR 在报告页可「通过 / 驳回 / 淘汰 / 人工核实学历」，均通过 `Command(resume=...)` 继续当前 thread；驳回可带 `rerun_from`。
 - `needs_manual_education` / `rejected_hard_gate` = 图落库 END 终态（不设 interrupt）：HR 在详情页可「人工核实 / 改判学历」→ 写核实记录与理由 → 生成新 `run_version` 从 `hard_filter` 重跑；旧运行只读。`rejected_by_hr` / `unqualified` / `completed` 终态只读，继续只能「重新评估 / 新上传」产生新版本。
-- 并发保护：`run_version` 递增使用唯一约束 `(application_id, run_version)` + 乐观锁（`active_run_version` CAS）；同一申请并发驳回幂等返回已有新运行或 409，绝不撞版本号；`parent_run_id` 指向旧运行。
+- 并发保护：`run_version` 递增使用唯一约束 `(application_id, run_version)` + 乐观锁（`active_run_version` CAS）；同一申请并发驳回/通过/待定在 API 层由 `ScreeningEngine.run_guard(application_id, run_version)`（`asyncio.Lock`，同任务可重入）串行化，`BusinessStore` 全部写方法另以进程内 `asyncio.Lock` 串行化 `BEGIN IMMEDIATE…COMMIT/ROLLBACK`（锁序固定为 engine → store，store 锁内不等待 LLM）；冲突方等待后返回 409（`RUN_READ_ONLY` / `SCREENING_NOT_ACTIONABLE`）或幂等结果，绝不撞版本号/重复写题单；`parent_run_id` 指向旧运行。**限制**：`asyncio.Lock` 仅在单进程单事件循环内有效，多进程部署需改用数据库事务/CAS 或分布式锁。未处理异常对外统一返回固定文案 `INTERNAL_ERROR` + `trace_id`，异常类型/堆栈/脱敏详情只写服务端日志（不返回 SQL/表名/堆栈）。
 
 ### 场景二：AI 模拟面试官 Agent
 
@@ -346,7 +346,8 @@ total           = min(100, base_100 + education_bonus)
 ## 创新与飞轮
 
 - **蓝军复核**：LLM 初评后由蓝军角色反向挑战「哪些题证据最弱、哪些分可能虚高」；初评与蓝军复核均分差 > 1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥ 2 触发复评（≤1 次），复评后仍分歧 → 转 HR 确认门，不让模型互相说服。阈值在 `config/rubrics/match_11d.yaml` 可配，待黄金集校准。
-- **定向补题**：题单校验发现 must-have / 高危 gap 未覆盖时，只针对缺口补题，最多 2 轮；仍不通过 → 标 `unqualified`，不发布。
+- **定向补题**：题单校验发现 must-have / 高危 gap 未覆盖时，最多补题 2 轮；补题轮**整份重出**（`prompts/question-supplement.jinja2` v0.2 携带上一轮题单 `previous_questions`，要求输出完整题单、不得重复/照抄上一轮题干，不得只输出增量）；代码层对照上一轮题干做归一化/Jaccard 判重（完全相同必拦），校验失败只记录 `previous_errors`/`validation_errors` 不落 locked，耗尽仍不通过 → 标 `unqualified`，不发布。`validate_question_set` 以 `questions[*].target_gaps` 与 `required_gaps` 重算覆盖缺口，不信任 `coverage_json.gaps`（伪造/不一致 map 永不通过并 fail-closed 报错）。**年限证据**：`years_quote` 按语义边界匹配（阿拉伯/中文数字 + 年 + 工作/经验语境，排除 19xx/20xx 毕业年份与子串误命中），不再用裸子串 `s in quote`。
+- **第二次蓝军失败不丢旗标**：首次蓝军复核失败保持旧语义（`triggered=false`、`resolved=true`）；复评（≤1 次，不触发第三次）若失败，保留 `reflection.triggered=true`、`resolved=false`、`reflection_unresolved=true`、`re_evaluated=true`，并把 `blue_team_failed:*` 与 `reflection_unresolved` 同时写入 `evidence_flags`、`match_report.flags`、落库 `report_json` 与 API 视图，四处一致，路由 `hr_gate`。
 - **矛盾检测与跨轮记忆**：面试中记录 `claims_to_verify` 与前后矛盾，后续追问引用原话，报告里每条风险都能追到轮次与原文。
 - **HR 决策飞轮**：HR 的通过 / 驳回 / 淘汰与理由（驳回仅场景一）写入 `decision_feedback`（待定仅记入 `hr_decisions` 并保持挂起，不写反馈；通过 / 驳回 / 淘汰的反馈按决策幂等键幂等写入并透传 `operator`）；后续相似岗位的判定可参考历史决策的**校准示例**（不改 rubric、不改权重）；看板展示 HR–AI 一致率、题质量分（采用率 / 区分度 / 使用次数）、Prompt 版本对比。
 - **评测驱动**：固定金标集（3 JD × 10–15 份简历 + 注入样本，另留 2–3 份 held-out 样本，调 Prompt 时不得查看、仅最终回归用）；`make eval` 产出一致率、证据命中率、覆盖 100%、循环上限测试通过率等指标。硬门槛（v0.1）：schema 100%、证据/降级 100%、must-have 覆盖 100%、循环上限与 validator 测试全过、注入样本拦截、未知角色 100% 拒绝、判断类 Prompt 0 个人设字段。Mock/模板结果不得包装成模型效果，`EVAL_REPORT.md` 必须标注模式。
@@ -356,17 +357,22 @@ total           = min(100, base_100 + education_bonus)
 
 > [!NOTE]
 > **M0 候选已可实测（Windows + Git Bash，无需 API Key）**：`make test`（或 `.venv/Scripts/python.exe -m pytest -o addopts="" -q`）、`make demo`（或 `python -m app.cli demo --use-golden-sample`）、`python scripts/validate_golden.py --strict`、`make config-sync`（或 `python scripts/config_sync.py`）。
-> **M1 已签收（`m1-accepted` → `dc7c445`）**：`python -m app.cli screen`（1 JD × 3 简历端到端，Mock LLM）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
+> **M1 已签收（`m1-accepted` → `dc7c445`）**：`python -m app.cli screen`（1 JD × 3 简历端到端；CLI 跟随 `LLM_MODE`，默认 `mock` 无需 Key，`real` 调用真实 Provider）、`python scripts/seed_demo.py`（示例 JD/简历 + 种子题库索引）、`make up` / `make down`（`docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379）、`make dev`（`uvicorn app.main:app` FastAPI 服务，路由见下）。
 > **M2 已签收（`m2-accepted` → `9b33759`；Mock 全流程可跑，无网络/Key）**：`python -m app.cli interview --data-dir <数据目录> --json`（需先用场景一 CLI/API 产生已锁版题单，例如 `python -m app.cli screen --data-dir <数据目录>`；`--persona strict_tech_director|friendly_hr|structured_hiring_manager` 可换角；`--answers-file` / `--answers-json` 可注入回答脚本；`--hr-decision` 默认 `通过`，`--hr-reason` 默认空；仅 `通过` 允许省略理由，`待定`/`淘汰` 缺失或空白理由退出码 `2` + `HR_REASON_REQUIRED`，且不写 `decision_feedback`、不推进终局）；FastAPI 提供 `/api/interviews` 创建/状态/回答/提前结束/HR 终局/报告/SSE（见下）。CLI 退出码：`0` 完成并产出报告；`2` 输入/业务校验失败（未锁题单、未知角色、待定/淘汰空理由等）；`3` 运行/上游错误；`4` 未到终局（如 HR 待定，仍挂起）。
 > **M3 前端工作台已内部签收（待用户验收；代码基线 `m3-candidate-2` → `56201d2`，`m3-accepted` 签收记录见 `docs/reviews/m3-signoff-001.md`）**：Vue 3 + TypeScript + Vite 工作台、6 个页面（岗位管理、上传与候选人排行、匹配报告、锁版题单、面试间、终评报告）、FastAPI 同源静态托管 `web/dist`（缺失时中文 503 引导页）、`GET /api/personas`、`GET /api/screenings` 增补 `filename` / `job_title`、Playwright E2E 两场景与 23 张真实浏览器截图（`docs/assets/m3/`）均已提交；详见下方「M3 前端工作台」。`python scripts/seed_demo.py --data-dir <目录>` 可在隔离目录写入演示数据（不写仓库默认 `data/`）。**evaluator 窄复评 `docs/reviews/m3-review-002.md` 通过 P0 38/38；按用户 m01731 指令暂停于 M4 之前，待用户验收后方可启动 M4。** `make install` 的完整前后端安装口径、`make eval`（`scripts/run_eval.py` 未创建）、飞书 Bot、真实 LLM 与真实外部服务（Milvus/MinIO/Redis）的独立验收仍未落地 / 未验收。本地 Milvus 2.6.7、MinIO、Redis 容器与对应适配器/客户端仅有开发环境自测记录（见上方环境实测记录），不等同于业务验收；Redis L2 真实客户端已接入并有单元测试与开发环境本地自测。完整命令与目标状态见[里程碑](#里程碑)。
+
+> **fresh-eval 修复口径（task-14，候选待独立复评）**：
+> - **CLI 跟随 `LLM_MODE`**：`demo` / `screen` / `interview` 统一经 `create_provider_from_settings`（优先 `LLM_MODE` 配置）选择 Provider；`mock` 使用 `MockProvider`，`real` 使用真实 OpenAI 兼容 Provider（缺 `LLM_API_KEY` 等配置时中文报错、非零退出，禁止静默回退 Mock）；`summary.mode`、`step_runs.mode`、`MatchReport.mode` / `QuestionSet.mode` / 面试报告 meta 均取 `provider.mode.value`（不再硬编码 `mock`）；确定性节点与图节点统一记录同一 `provider.mode`，不混写。
+> - **并发与错误口径**：同申请筛选/决策在单进程事件循环内通过 `ScreeningEngine.run_guard(application_id, run_version)` + `BusinessStore._write_lock` 串行化（见「HR 人工门规则」），`save_question_set` 捕获 `IntegrityError` 回滚重读（同内容幂等/异内容 `QuestionSetImmutableError` → API 409）；未处理异常 500 固定 `INTERNAL_ERROR` 文案 + `trace_id`，内部异常细节只进日志。
+> - **API 幂等与校验**：`POST /api/resumes` 先后缀白名单与流式 20MB 限长再去重解析；`POST /api/interviews/{id}/answers` 的 `turn_no` 可省略，紧邻同文重放幂等；`/api/health` 增 `rag` 状态段；`GET /api/screenings/{id}/report` 与题单摘要带 `rag_status`（降级/模型来源可观察）。`validate_question_set` 重算 gap 覆盖并拦截跨轮重复题干；蓝军复评失败保留 `blue_team_failed:*` 与 `reflection_unresolved` 双旗标。测试：`tests/test_fresh_eval_fixes.py`（34 项）+ `tests/test_fresh_eval_api_concurrency.py`（7 项并发/幂等）。
 
 ### M1 已落地 API 路由（已签收，`m1-accepted` → `dc7c445`）
 
 | 路由 | 说明 |
 | --- | --- |
-| `GET /api/health` | 健康检查（模式、对象存储后端/回退状态；不返回密钥） |
+| `GET /api/health` | 健康检查（模式、对象存储后端/回退状态、`rag` 状态段：backend/degraded/degraded_reason/fallback_reason/embedding_backend/reranker_backend/collection/indexed_count；只读最近状态缓存，不每次重载模型；不返回密钥） |
 | `GET/POST /api/jobs` · `GET/PUT/DELETE /api/jobs/{job_id}` | 岗位 CRUD；被 `documents` 引用时删除转为 `archived` |
-| `POST /api/resumes` | multipart 上传简历，`sha256` 幂等（首次 201、重复 200 `idempotent=true`） |
+| `POST /api/resumes` | multipart 上传简历，`sha256` 幂等（首次 201、重复 200 `idempotent=true`）。校验顺序：`job_id` 存在性（404）→ 后缀白名单（415 `UNSUPPORTED_FILE_TYPE`，即使同字节已存在也先拒绝）→ 流式分块累计限长（>20MB 立即 413 `FILE_TOO_LARGE`，不读完整/不落临时目录/不写对象存储与 documents）→ `sha256` 去重 → 解析（解析失败 422） |
 | `POST /api/screenings` · `GET /api/screenings` · `GET /api/screenings/{application_id}` | 创建筛选（跑到 `hr_gate` 挂起）、列表、快照查询（支持 `run_version`） |
 | `GET /api/screenings/{application_id}/report` · `GET /api/screenings/{application_id}/events` | 匹配报告、事件序列（outbox / hr_decision / run_status / snapshot，非 SSE） |
 | `POST /api/decisions` · `GET /api/decisions` | HR 决策四值 + 非空理由（通过 / 待定 / 驳回 / 淘汰），与 CLI 同一 interrupt/resume 语义；硬门槛终态（`rejected_hard_gate` / `needs_manual_education`）再决策 → `409 SCREENING_NOT_ACTIONABLE`（无可执行 HR 决策）；旧版本/已决策只读终态（驳回后的旧版本 `rejected_by_hr` / 已淘汰 / 已完成）再决策 → `409 RUN_READ_ONLY`（M0 冻结码）；线程存在但不在可恢复 interrupt 点 → `409 SCREENING_NOT_ACTIONABLE` |
@@ -381,7 +387,7 @@ total           = min(100, base_100 + education_bonus)
 | --- | --- |
 | `POST /api/interviews` | 创建面试。body：`interview_id?`（缺省生成）、`application_id`、`persona_id`、`question_set_id?`、`run_version?`、`total_turns_max?`；题单必须已锁版（`400 QUESTION_SET_NOT_LOCKED` / `404 QUESTION_SET_NOT_FOUND`），未知角色 `400 UNKNOWN_PERSONA`；初始化不调用 LLM；成功 `201`，落库 `interviews` 锁角快照（`persona_id` / `persona_version` / `prompt_hash` / `persona_locked=1`） |
 | `GET /api/interviews` · `GET /api/interviews/{id}` · `GET /api/interviews/{id}/messages?after_turn_no=` | 列表（可选 `application_id`）、单场快照（`status` / `turn_no` / `current_question` / `interrupt` / `persona_snapshot` / `report` 摘要 / `error`）、消息（`turn_no` + 角色 `interviewer` / `candidate` / `hr` / `system`） |
-| `POST /api/interviews/{id}/answers` | 提交回答。body：`answer`（非空字符串）、`turn_no?`、`early_end?`、`trace_id?`。推进 `analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer`；重复提交同一 `turn_no` 幂等返回（`already_processed=true`，不重复写消息/不重复调 LLM）；跳号 `409`；空回答 `422` |
+| `POST /api/interviews/{id}/answers` | 提交回答。body：`answer`（非空字符串）、`turn_no?`、`early_end?`、`trace_id?`。推进 `analyze_answer → plan_turn → validate_turn_plan → compose_reply → update_state → evaluate_answer`。**`turn_no` 可省略（保持可选），规则**：① 带 `turn_no`：非法（0/负/布尔/非整数）`422 INVALID_TURN_NO`，跳号 `409 TURN_NO_MISMATCH`，旧轮次重放 `200 already_processed=true`；② 不带 `turn_no`：服务端把「与最近一轮已处理候选人回答**紧邻同文**」的重复提交识别为重放（`200 already_processed=true`，`turn_no` 不前进、不重复写消息、LLM 增量 0）；不同回答或非紧邻同文（上一轮已是更早内容）按新回答正常推进一轮；终态同内容重放（带/不带 `turn_no`）幂等返回，不同回答 `409`；③ 并发同文不带 `turn_no` 只推进一轮、只调用一次分析（按 interview 锁串行化）；④ `/end` 的重复提前结束同样幂等，不 500/不双调 LLM/不破坏终评；空回答 `422` |
 | `POST /api/interviews/{id}/end` | 提前结束面试：跳过剩余题进入维度聚合/终评报告，未覆盖维度与条目写入 `unexamined_items`（含“未充分考察”），随后挂起等待 HR 终局 |
 | `POST /api/interviews/{id}/hr-decision` | HR 终局决策。body：`decision` ∈ `通过|待定|淘汰`、`reason`、`operator?`。待定保持 `awaiting_hr` 并累加 `pending_rounds`；淘汰必须非空理由（`422 HR_REASON_REQUIRED`）；非法决策 `422`；合法终局写 `interview_reports.hr_*` 与 `decision_feedback`（幂等，不重复写）；终态后再回答/再决策 `409` |
 | `GET /api/interviews/{id}/report` | 终评报告（含 `persona_snapshot` 完整 `prompt_hash`/`persona_version`、`question_scores`（分数+原文 quote+锚点）、`dimension_scores`、`communication`、`strengths`（带轮次/原文引用）、`risks`（严重度+轮次引用）、`next_round_suggestions`、`recommendation`、`evidence_refs`、`unexamined_items`、`prompt_meta` 元数据）。状态契约（D-M2-06，以“终评报告是否已生成”为界，统一错误信封）：面试不存在 `404 INTERVIEW_NOT_FOUND`；面试存在但终评报告尚未生成（`in_progress`/`aborted` 等未结束）`409 REPORT_NOT_READY`；`awaiting_hr`（报告已生成、尚未 HR 决策时 `hr_decision=null`）与 `completed` 返回 `200`。终评报告由确定性代码聚合生成，`prompts/interview_report.jinja2` 为预留模板（纳入 persona bundle 校验，不参与生成）；报告 `prompt_meta` 记录实际生效的 persona / evaluate / compose Prompt 元数据 |

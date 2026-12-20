@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from typing import Any
 
 from app.core.prompts import PromptError, PromptLoader, RenderedPrompt
@@ -282,12 +283,39 @@ def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
     return bool(ranks) and max(ranks) == expected
 
 
+# 年限语义绑定：数字必须紧邻“年”，且后接经验/工作等语境词；年份（如 2013年本科）不算年限。
+_YEARS_MENTION_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*年\s*"
+    r"(?=(?:以上|及以上|工作经验|工作经历|开发经验|从业经验|实践经验|经验|工作|开发|从业|实践|经历))"
+)
+_FRESH_GRADUATE_RE = re.compile(r"应届|无工作经验|无经验|零经验")
+
+
+def _years_mentions(quote: str) -> list[float]:
+    """从 quote 抽取带经验语境的年限数字（排除毕业年份、日期区间等裸年份 token）。"""
+    values: list[float] = []
+    for match in _YEARS_MENTION_RE.finditer(str(quote or "")):
+        try:
+            values.append(float(match.group(1)))
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
 def _years_quote_matches(years: float, quote: str) -> bool:
-    """年限字段语义绑定：quote 必须含对应数字或「应届」（防跨字段引用）。"""
-    if years == 0:
-        return ("应届" in quote) or ("0" in quote)
-    s = str(int(years)) if float(years).is_integer() else str(years)
-    return s in quote
+    """年限字段语义绑定：quote 必须含与 years 语义匹配的年限表达（防跨字段/年份误判）。
+
+    - 0 年：仅「应届/无经验/零经验」或“0年+经验语境”命中；不因 2020 年中的 0 命中；
+    - 正数：仅带经验语境且数值相等的“N年”表达命中；15年/10年/2.5年 不误命中 5/1/2。
+    """
+    text = str(quote or "")
+    target = float(years)
+    mentions = _years_mentions(text)
+    if target == 0:
+        if _FRESH_GRADUATE_RE.search(text):
+            return True
+        return any(abs(v - 0.0) < 1e-6 for v in mentions)
+    return any(abs(v - target) <= 0.05 for v in mentions)
 
 
 def _build_verified_profile(
@@ -780,29 +808,42 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
     reference_hits = [
         dict(r) for r in (payload.get("reference_hits") or []) if isinstance(r, dict)
     ]
+    # F-07：补题轮携带上一轮题单题目（整份重出、避免重复）；首轮不携带任何旧题单。
+    previous_questions: list[dict[str, Any]] = []
+    if round_no > 0:
+        previous_questions = [
+            {
+                "id": q.get("id"),
+                "question": q.get("question"),
+                "category": q.get("category"),
+                "difficulty": q.get("difficulty"),
+                "target_gaps": list(q.get("target_gaps") or []),
+            }
+            for q in (payload.get("previous_questions") or [])
+            if isinstance(q, dict) and str(q.get("question") or "").strip()
+        ]
 
     redacted_text = _llm_redacted_view(payload, parsed_text)
     min_questions = int(ctx.bundle.questions.get("min_questions", 10))
     must_have = [str(m) for m in (job.get("must_have") or []) if str(m).strip()]
     template_name = "question-gen" if round_no == 0 else "question-supplement"
-    rendered = _render_prompt(
-        template_name,
-        {
-            "job": job,
-            "rubric_dims": rubric_public_dims(ctx.bundle),
-            "min_questions": min_questions,
-            "difficulty_quota": quota,
-            "must_have": must_have,
-            "required_gaps": required_gaps,
-            "gap_texts": gap_texts,
-            "evidence_ids": evidence_ids,
-            "question_round": round_no,
-            "previous_errors": previous_errors,
-            "reference_hits": reference_hits,
-            "llm_redacted_text": redacted_text,
-        },
-        ctx,
-    )
+    render_ctx: dict[str, Any] = {
+        "job": job,
+        "rubric_dims": rubric_public_dims(ctx.bundle),
+        "min_questions": min_questions,
+        "difficulty_quota": quota,
+        "must_have": must_have,
+        "required_gaps": required_gaps,
+        "gap_texts": gap_texts,
+        "evidence_ids": evidence_ids,
+        "question_round": round_no,
+        "previous_errors": previous_errors,
+        "reference_hits": reference_hits,
+        "llm_redacted_text": redacted_text,
+    }
+    if round_no > 0:
+        render_ctx["previous_questions"] = previous_questions
+    rendered = _render_prompt(template_name, render_ctx, ctx)
     input_data = {
         "job": job,
         "llm_redacted_text": redacted_text,
@@ -813,6 +854,8 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
         "round": round_no,
         "reference_hits": reference_hits,
     }
+    if round_no > 0:
+        input_data["previous_questions"] = previous_questions
     purpose = "draft_questions" if round_no == 0 else "supplement_questions"
     raw, tokens, model = await call_llm_json(
         ctx,

@@ -494,7 +494,7 @@ async def test_question_gen_fixable_and_unqualified_markers(registry, bundle):
     assert r1.ok, r1.error
     assert all(r1.data["question_set"]["coverage_json"]["gaps"].get(g) for g in required_gaps)
     assert all(q["id"].startswith("r1-") for q in r1.data["question_set"]["questions"])
-    assert r1.meta.prompt_version == "question-supplement@v0.1"
+    assert r1.meta.prompt_version == "question-supplement@v0.2"
 
     bad = RESUME_A + f"\n{MOCK_NEG_QUESTIONS_UNQUALIFIED}\n"
     for round_no in (0, 1, 2):

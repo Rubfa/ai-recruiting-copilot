@@ -387,8 +387,13 @@ def wrap_node_with_recorder(
     store: Any,
     graph_id: str = GRAPH_ID,
     graph_version: str = GRAPH_VERSION,
+    default_mode: str | None = None,
 ) -> Callable[[dict[str, Any]], Any]:
-    """包装图节点：执行前后采集元数据并写 step_runs，异常/中断如实记录后继续抛出。"""
+    """包装图节点：执行前后采集元数据并写 step_runs，异常/中断如实记录后继续抛出。
+
+    H2：确定性节点或未调用 LLM 的节点没有 skill meta.mode，此时必须透传当前
+    provider 的模式（``default_mode``），真实模式下不得回落为 ``mock``。
+    """
 
     async def wrapped(state: dict[str, Any]) -> Any:
         from langgraph.errors import GraphInterrupt
@@ -454,7 +459,7 @@ def wrap_node_with_recorder(
                             f"persona:{persona_snapshot.get('persona_id', '')}@{persona_snapshot.get('persona_version', '')}"
                         ),
                         "prompt_hash": str(persona_snapshot.get("prompt_hash") or ""),
-                        "mode": str(meta.get("mode") or "mock"),
+                        "mode": str(meta.get("mode") or default_mode or "mock"),
                     }
             # 错误优先级：节点抛异常 > 节点返回 error > Skill 失败 > 校验错误（仅记摘要）
             if not error_text and isinstance(result, dict):
@@ -487,7 +492,7 @@ def wrap_node_with_recorder(
                 "trace_id": trace_id,
                 "prompt_version": str(meta.get("prompt_version") or ""),
                 "prompt_hash": str(meta.get("prompt_hash") or ""),
-                "mode": str(meta.get("mode") or "mock"),
+                "mode": str(meta.get("mode") or default_mode or "mock"),
                 "created_at": utc_now_iso(),
             }
             # 记录失败不得覆盖/吞掉节点原始异常：仅告警（脱敏）

@@ -194,7 +194,8 @@ async def test_six_llm_skills_report_prompt_loader_versions(bundle):
         assert res.ok, res.error
         assert res.meta.mode == "mock"
         assert res.meta.prompt_version == loader.prompt_version(template), skill
-        assert res.meta.prompt_version == f"{template}@v0.1", skill
+        expected_version = "v0.2" if template == "question-supplement" else "v0.1"
+        assert res.meta.prompt_version == f"{template}@{expected_version}", skill
 
 
 async def test_llm_only_receives_redacted_view_with_untrusted_boundary(bundle):
@@ -376,14 +377,14 @@ async def test_supplement_round_renders_supplement_template(bundle):
     }
     res = await registry.invoke("supplement-questions", payload, _ctx(bundle, provider))
     assert res.ok, res.error
-    assert res.meta.prompt_version == "question-supplement@v0.1"
+    assert res.meta.prompt_version == "question-supplement@v0.2"
     assert isinstance(provider.calls, int) and provider.calls == 1
     assert len(provider.requests) == 1
     system = provider.requests[0].messages[0]["content"]
     user = provider.requests[0].messages[1]["content"]
     # 渲染自 question-supplement 模板：system 为补题专家指令（含不可信数据边界），
     # user 携带本轮 previous_errors 与缺口上下文；版本号由 meta.prompt_version 透出。
-    assert "定向补题专家" in system
+    assert "补题与修订专家" in system
     assert "<<<UNTRUSTED_DOCUMENT>>>" in user and "<<<END_UNTRUSTED_DOCUMENT>>>" in user
     # Jinja tojson 默认把非 ASCII 转成 \uXXXX 转义；先还原转义再断言错误原文确实进入模型输入。
     decoded_user = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), user)

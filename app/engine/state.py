@@ -76,6 +76,8 @@ class ScreeningState(TypedDict, total=False):
     # ---- 题单 ----
     question_round: int
     question_set: dict[str, Any] | None
+    # F-07：上一轮生成的题单（补题轮整份重出时作为 previous_questions 传给模型；round 0 为空）
+    previous_question_set: dict[str, Any] | None
     # D-RAG-03：出题参考检索的 RAG 后端/降级状态事实（随题集落盘并供 health/报告透传）
     rag_status: dict[str, Any] | None
     validation_errors: list[str]

@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -536,12 +538,30 @@ def _decode_interview_report_row(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+
+
+def _serialized_write(method):
+    """串行化业务库写操作：同一连接上的事务/提交/回滚不得并发交错。
+
+    说明：asyncio.Lock 仅在单进程单事件循环内有效（多进程部署需改为独立连接或
+    数据库行锁）；锁内不等待 LLM/网络等长耗时操作，锁序固定为 engine -> store。
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        async with self._write_lock:
+            return await method(self, *args, **kwargs)
+
+    return wrapper
+
 class BusinessStore:
     """业务库访问层（aiosqlite，async）。"""
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
         self._conn.row_factory = aiosqlite.Row
+        # 单进程事件循环内串行化全部写方法（所有 BEGIN IMMEDIATE/commit/rollback 同锁）
+        self._write_lock = asyncio.Lock()
 
     @classmethod
     async def open(cls, db_path: str | Path, *, busy_timeout_ms: int = 5000) -> "BusinessStore":
@@ -557,6 +577,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # screening_runs 筛选运行记录表
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def upsert_run(
         self,
         application_id: str,
@@ -645,6 +666,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # match_reports 匹配报告表
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def save_match_report(
         self,
         application_id: str,
@@ -691,6 +713,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # HR 决策（按 decision_id 幂等）
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def insert_hr_decision(self, record: HRDecisionRecord) -> bool:
         """INSERT OR IGNORE；返回是否新插入。重复 decision_id 不覆盖已有记录（幂等）。"""
         cur = await self._conn.execute(
@@ -715,6 +738,7 @@ class BusinessStore:
         )
         return [dict(r) for r in await cur.fetchall()]
 
+    @_serialized_write
     async def transition_reject(
         self,
         *,
@@ -848,12 +872,14 @@ class BusinessStore:
         except RunVersionConflictError:
             raise
         except Exception:
-            await self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                await self._conn.execute("ROLLBACK")
             raise
 
     # ------------------------------------------------------------------ #
     # 题单（草稿可覆盖；locked / unqualified 后不可覆盖/回退）
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def save_question_set(
         self,
         application_id: str,
@@ -865,24 +891,36 @@ class BusinessStore:
         status = str(question_set.get("status", "draft"))
         qs_hash = str(question_set.get("hash", ""))
         now = utc_now_iso()
-        cur = await self._conn.execute(
-            "SELECT status, hash FROM question_sets WHERE id=? AND application_id=? AND run_version=?",
-            (qs_id, application_id, run_version),
-        )
-        existing = await cur.fetchone()
+
+        async def _read_existing():
+            cur = await self._conn.execute(
+                "SELECT status, hash FROM question_sets WHERE id=? AND application_id=? AND run_version=?",
+                (qs_id, application_id, run_version),
+            )
+            return await cur.fetchone()
+
+        existing = await _read_existing()
         body = json.dumps(question_set, ensure_ascii=False, sort_keys=True)
         if existing is None:
-            await self._conn.execute(
-                """INSERT INTO question_sets
-                (id, application_id, run_version, version, status, hash, question_set_json, created_at, locked_at)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    qs_id, application_id, run_version, version, status, qs_hash, body, now,
-                    now if status in _FINAL_QS_STATUSES and status == QuestionSetStatus.LOCKED.value else "",
-                ),
-            )
-            await self._conn.commit()
-            return
+            try:
+                await self._conn.execute(
+                    """INSERT INTO question_sets
+                    (id, application_id, run_version, version, status, hash, question_set_json, created_at, locked_at)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        qs_id, application_id, run_version, version, status, qs_hash, body, now,
+                        now if status in _FINAL_QS_STATUSES and status == QuestionSetStatus.LOCKED.value else "",
+                    ),
+                )
+                await self._conn.commit()
+                return
+            except sqlite3.IntegrityError:
+                # 其他连接/进程抢先插入同主键：回滚后重读，按同一套幂等/不可变口径判定
+                if self._conn.in_transaction:
+                    await self._conn.rollback()
+                existing = await _read_existing()
+                if existing is None:
+                    raise
         if existing["status"] in _FINAL_QS_STATUSES:
             if existing["status"] == status and existing["hash"] == qs_hash:
                 return  # 同内容重放：幂等
@@ -918,6 +956,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # outbox（按 event_id 幂等）
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def insert_outbox(
         self,
         *,
@@ -953,6 +992,7 @@ class BusinessStore:
             out.append(d)
         return out
 
+    @_serialized_write
     async def dispatch_outbox(self, notifier: Callable[[dict[str, Any]], None]) -> list[str]:
         """投递未发送事件并标记 delivered=1；返回本次投递的 event_id 列表（重复调用不会重复投递）。"""
         pending = await self.list_outbox(only_pending=True)
@@ -967,6 +1007,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # jobs（JD 岗位 CRUD，M1 FastAPI 接入层使用）
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def upsert_job(self, job: dict[str, Any], *, status: str = "active") -> dict[str, Any]:
         """写入/更新岗位（按 job_id 幂等 upsert）；返回落库后的岗位视图。"""
         job_id = str(job.get("job_id") or "").strip()
@@ -1028,6 +1069,7 @@ class BusinessStore:
             )
         return [_decode_job_row(dict(r)) for r in await cur.fetchall()]
 
+    @_serialized_write
     async def set_job_status(self, job_id: str, status: str) -> bool:
         cur = await self._conn.execute(
             "UPDATE jobs SET status=?, updated_at=? WHERE job_id=?", (status, utc_now_iso(), job_id)
@@ -1035,6 +1077,7 @@ class BusinessStore:
         await self._conn.commit()
         return cur.rowcount == 1
 
+    @_serialized_write
     async def delete_job(self, job_id: str) -> bool:
         """物理删除；被引用时由外键/业务层拒绝（调用方先做引用检查或归档）。"""
         cur = await self._conn.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
@@ -1044,6 +1087,7 @@ class BusinessStore:
     # ------------------------------------------------------------------ #
     # documents（上传文档登记；sha256 幂等查询）
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def save_document(self, doc: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         await self._conn.execute(
@@ -1133,6 +1177,7 @@ class BusinessStore:
     # 场景二：模拟面试（interviews / interview_messages / interview_reports /
     # decision_feedback）——全部按业务主键幂等 upsert，供 resume/重放安全使用
     # ------------------------------------------------------------------ #
+    @_serialized_write
     async def save_interview(self, record: dict[str, Any]) -> dict[str, Any]:
         """创建或更新面试会话行（interviews 主键 interview_id；不覆盖 started_at/created_at）。"""
         now = utc_now_iso()
@@ -1218,6 +1263,7 @@ class BusinessStore:
                 out.append(item)
         return out
 
+    @_serialized_write
     async def save_interview_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """幂等写入单条面试消息：唯一键 (interview_id, turn_no, role)。"""
         interview_id = str(message.get("interview_id") or "").strip()
@@ -1278,6 +1324,7 @@ class BusinessStore:
             )
         return [_decode_interview_message_row(dict(r)) for r in await cur.fetchall()]
 
+    @_serialized_write
     async def save_interview_report(
         self,
         interview_id: str,
@@ -1331,6 +1378,7 @@ class BusinessStore:
             raise RuntimeError(f"面试报告 {interview_id} 写入后读取失败")
         return row
 
+    @_serialized_write
     async def update_interview_report_hr(
         self,
         interview_id: str,
@@ -1389,6 +1437,7 @@ class BusinessStore:
                 out.append(item)
         return out
 
+    @_serialized_write
     async def record_decision_feedback(self, feedback: dict[str, Any]) -> dict[str, Any]:
         """幂等写入 HR 决策反馈（feedback_id 确定性派生；同一条重放不重复插入）。"""
         feedback_id = str(feedback.get("feedback_id") or "").strip()
@@ -1450,6 +1499,7 @@ class BusinessStore:
         )
         return [dict(r) for r in await cur.fetchall()]
 
+    @_serialized_write
     async def record_step_run(self, record: dict[str, Any]) -> None:
         """幂等写入节点级审计行（同一 step_run_id 重放/resume 时覆盖为最新一次执行结果）。"""
         await self._conn.execute(

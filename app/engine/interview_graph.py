@@ -1228,7 +1228,16 @@ async def aggregate_dimensions_node(
     return {"dimensions": dimensions, "unexamined_items": unexamined}
 
 
-def _final_report_with_runtime(state: InterviewState, bundle: ConfigBundle) -> dict[str, Any]:
+def _provider_mode_value(engine_rt: InterviewRuntime | None) -> str:
+    """取运行时 provider 的模式字符串（mock/real）；无运行时返回空串。"""
+    provider = getattr(engine_rt, "provider", None)
+    raw = getattr(provider, "mode", "")
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+def _final_report_with_runtime(
+    state: InterviewState, bundle: ConfigBundle, engine_rt: InterviewRuntime | None = None
+) -> dict[str, Any]:
     """运行时终评报告：全部字段来自代码聚合/会话语料，不臆造分数与引文。"""
     dimensions = state.get("dimensions") or {}
     scores = list(state.get("question_scores") or [])
@@ -1370,7 +1379,12 @@ def _final_report_with_runtime(state: InterviewState, bundle: ConfigBundle) -> d
             "compose": compose_meta,
         },
         "config_snapshot": config_snapshot,
-        "mode": str(evaluate_meta.get("mode") or compose_meta.get("mode") or "mock"),
+        "mode": str(
+            evaluate_meta.get("mode")
+            or compose_meta.get("mode")
+            or _provider_mode_value(engine_rt)
+            or "mock"
+        ),
     }
     return {"final_report": report, "next_action": "final_report"}
 
@@ -1380,7 +1394,7 @@ async def final_report_node(
 ) -> dict[str, Any]:
     """生成 FinalReport 字典（确定性；不含真实 LLM 文本）。"""
     if engine_rt is not None:
-        return _final_report_with_runtime(state, bundle)
+        return _final_report_with_runtime(state, bundle, engine_rt)
     dimensions = state.get("dimensions") or {}
     scores = list(state.get("question_scores") or [])
     vals = [float(v) for v in dimensions.values() if isinstance(v, (int, float))]
@@ -1510,6 +1524,7 @@ def build_interview_graph(
         "hr_decide": hr_decide_node,
         "fallback_plan": fallback_plan_node,
     }
+    provider_mode = _provider_mode_value(runtime)
     for name, fn in nodes.items():
         bound = partial(fn, bundle=cfg, engine_rt=runtime)
         if runtime is not None and store is not None:
@@ -1521,6 +1536,7 @@ def build_interview_graph(
                     store=store,
                     graph_id=INTERVIEW_GRAPH_ID,
                     graph_version=INTERVIEW_GRAPH_VERSION,
+                    default_mode=provider_mode or None,
                 ),
             )
         else:

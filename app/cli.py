@@ -67,6 +67,20 @@ def _load_demo_inputs(args: argparse.Namespace) -> tuple[dict[str, Any], str, st
     return jd, resume_text, resume_path.stem
 
 
+def _create_provider(settings: Any) -> Any:
+    """按 ``LLM_MODE`` 创建 Provider（H1：CLI 不再硬编码 MockProvider）。
+
+    - mock：返回 MockProvider；
+    - real：经 ``create_provider_from_settings`` 真实接线，缺 LLM_API_KEY 等配置时
+      抛出 ProviderConfigError，由 CLI 顶层转非零退出码，绝不静默回落 mock。
+    """
+    from app.core.config import load_config
+    from app.providers.llm import create_provider_from_settings
+
+    bundle = load_config(getattr(settings, "config_dir", None) or None)
+    return create_provider_from_settings(settings, bundle)
+
+
 def _gate_summary(payload: dict[str, Any]) -> dict[str, Any]:
     bonus = payload.get("education_bonus")
     return {
@@ -106,7 +120,6 @@ class _Notifier:
 async def _run_demo(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     from app.core.settings import load_settings
     from app.engine import ScreeningEngine
-    from app.providers.llm import MockProvider
     from app.skills import build_registry
 
     jd, resume_text, resume_stem = _load_demo_inputs(args)
@@ -133,7 +146,7 @@ async def _run_demo(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     gate_payloads: list[dict[str, Any]] = []
     notifier = _Notifier()
-    provider = MockProvider()
+    provider = _create_provider(settings)
     registry = build_registry()
 
     async with ScreeningEngine(
@@ -327,7 +340,6 @@ async def _run_screen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     from app.core.settings import load_settings
     from app.engine import ScreeningEngine
-    from app.providers.llm import MockProvider
     from app.skills import build_registry
 
     jd_path = Path(args.jd)
@@ -351,7 +363,7 @@ async def _run_screen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     checkpoint_db = data_dir / "checkpoints.sqlite"
 
     settings = load_settings()
-    provider = MockProvider()
+    provider = _create_provider(settings)
     registry = build_registry()
     results: list[dict[str, Any]] = []
 
@@ -525,7 +537,6 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
         InterviewServiceError,
         InterviewValidationError,
     )
-    from app.providers.llm import MockProvider
 
     if args.data_dir:
         data_dir = Path(args.data_dir)
@@ -541,7 +552,7 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
 
     answers = _load_interview_answers(args)
     settings = load_settings()
-    provider = MockProvider()
+    provider = _create_provider(settings)
     interview_id = (args.interview_id or "").strip() or f"iv-{_uuid.uuid4().hex[:8]}"
     trace_base = f"cli-{interview_id}"
 

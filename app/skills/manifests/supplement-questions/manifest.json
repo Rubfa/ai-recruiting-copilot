@@ -4,9 +4,9 @@
   "name": "supplement-questions",
   "version": "1.0.0",
   "scenario": "scenario1",
-  "description": "按 validator 错误定向补题（最多 2 轮；复用 question-gen 处理器）",
+  "description": "按 validator 错误与上一轮题单整份重出补题（最多 2 轮；复用 question-gen 处理器）",
   "handler": "_question_gen",
-  "prompt_version": "question-supplement@v0.1",
+  "prompt_version": "question-supplement@v0.2",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 4096,
@@ -62,6 +62,17 @@
         "items": {
           "type": "string"
         }
+      },
+      "previous_questions": {
+        "type": "array",
+        "description": "上一轮题单题目（id/question/category/difficulty/target_gaps），补题整份重出时传入；round 0 不携带",
+        "items": {
+          "type": "object"
+        }
+      },
+      "previous_question_set": {
+        "type": "object",
+        "description": "上一轮完整题单元信息（id/version/hash/questions），供补题轮审计/重出参考"
       },
       "llm_redacted_text": {
         "type": "string",

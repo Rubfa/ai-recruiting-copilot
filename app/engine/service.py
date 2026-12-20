@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -88,8 +89,24 @@ def _clean_state(result: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in result.items() if k != "__interrupt__"}
 
 
+class _RunGuard:
+    """同一 (application_id, run_version) 的可重入运行锁条目（仅单进程事件循环有效）。"""
+
+    __slots__ = ("lock", "owner", "depth")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.owner: Any = None
+        self.depth = 0
+
+
 class ScreeningEngine:
-    """场景一筛选引擎（一个实例绑定一对业务库/检查点库；测试可传临时路径）。"""
+    """场景一筛选引擎（一个实例绑定一对业务库/检查点库；测试可传临时路径）。
+
+    并发约定：同一 ``(application_id, run_version)`` 的 start/resume/record_awaiting_hr_run
+    由 ``run_guard`` 串行化（asyncio.Lock 仅在单进程事件循环内有效；多进程部署需改用
+    数据库事务/CAS 或分布式锁）。锁序固定为 engine -> store，store 写锁内不等待 LLM。
+    """
 
     def __init__(
         self,
@@ -124,6 +141,7 @@ class ScreeningEngine:
         self._saver: AsyncSqliteSaver | None = None
         self._graph: Any = None
         self.last_notifications: list[dict[str, Any]] = []
+        self._run_guards: dict[tuple[str, int], _RunGuard] = {}
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -163,6 +181,34 @@ class ScreeningEngine:
         self._saver = None
         self._graph = None
 
+    @asynccontextmanager
+    async def run_guard(self, application_id: str, run_version: int = 1):
+        """按 (application_id, run_version) 串行化运行/恢复操作；同任务重入安全。"""
+        key = (str(application_id or "").strip(), int(run_version))
+        entry = self._run_guards.get(key)
+        if entry is None:
+            entry = _RunGuard()
+            self._run_guards[key] = entry
+        task = asyncio.current_task()
+        if entry.owner is task and entry.depth > 0:
+            entry.depth += 1
+            try:
+                yield
+            finally:
+                entry.depth -= 1
+            return
+        await entry.lock.acquire()
+        entry.owner = task
+        entry.depth = 1
+        try:
+            yield
+        finally:
+            entry.depth -= 1
+            if entry.depth <= 0:
+                entry.owner = None
+                entry.depth = 0
+                entry.lock.release()
+
     def _require(self) -> None:
         if self._graph is None or self.store is None:
             raise RuntimeError("ScreeningEngine 未打开：请使用 `async with ScreeningEngine(...)` 或先 await engine.open()")
@@ -178,6 +224,29 @@ class ScreeningEngine:
         }
 
     async def start(
+        self,
+        application_id: str,
+        job: JobSpec | dict[str, Any],
+        *,
+        resume_text: str | None = None,
+        resume_doc_id: str = "",
+        resume_path: str | None = None,
+        run_version: int = 1,
+        trace_id: str = "",
+    ) -> EngineResult:
+        """启动一次筛选运行（到 hr_gate interrupt 或终态）；同 (app, version) 串行。"""
+        async with self.run_guard(application_id, run_version):
+            return await self._start_unlocked(
+                application_id,
+                job,
+                resume_text=resume_text,
+                resume_doc_id=resume_doc_id,
+                resume_path=resume_path,
+                run_version=run_version,
+                trace_id=trace_id,
+            )
+
+    async def _start_unlocked(
         self,
         application_id: str,
         job: JobSpec | dict[str, Any],
@@ -242,6 +311,23 @@ class ScreeningEngine:
         run_version: int = 1,
         trace_id: str = "",
     ) -> EngineResult:
+        """从 HR 挂起点恢复运行；同 (app, version) 串行，驳回新版本亦在锁内推进。"""
+        async with self.run_guard(application_id, run_version):
+            return await self._resume_unlocked(
+                application_id,
+                resume_payload,
+                run_version=run_version,
+                trace_id=trace_id,
+            )
+
+    async def _resume_unlocked(
+        self,
+        application_id: str,
+        resume_payload: Any,
+        *,
+        run_version: int = 1,
+        trace_id: str = "",
+    ) -> EngineResult:
         """从 HR 挂起点恢复运行（trace_id 为本次恢复请求的 trace_id，写入新执行节点审计行）。
 
         - 旧版本只读终态（如驳回后的 v1）→ 抛 ``ThreadReadOnlyError``；
@@ -281,7 +367,8 @@ class ScreeningEngine:
             new_ver = int(res.state["reject_new_version"])
             new_tid = str(res.state.get("reject_new_thread_id") or thread_id_for(application_id, new_ver))
             if res.state.get("reject_existing"):
-                existing = await self._await_existing_run(new_tid, timeout_s=5.0)
+                async with self.run_guard(application_id, new_ver):
+                    existing = await self._await_existing_run(new_tid, timeout_s=5.0)
                 if existing is not None:
                     return existing
                 return EngineResult(
@@ -298,13 +385,25 @@ class ScreeningEngine:
                         "reject_existing": True,
                     },
                 )
-            seed = self._rerun_seed(application_id, new_ver, new_tid, tid, {**values, **res.state})
-            with step_trace_scope(trace_id):
-                result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
-            return self._to_result(new_tid, result2)
+            async with self.run_guard(application_id, new_ver):
+                seed = self._rerun_seed(application_id, new_ver, new_tid, tid, {**values, **res.state})
+                with step_trace_scope(trace_id):
+                    result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
+                return self._to_result(new_tid, result2)
         return res
 
     async def record_awaiting_hr_run(self, result: EngineResult) -> bool:
+        """把 hr_gate 挂起结果投影到 screening_runs；按 (app, version) 与 start/resume 同锁。"""
+        state = result.state or {}
+        payload = result.interrupt_payload or {}
+        app_id = str(state.get("application_id") or payload.get("application_id") or "").strip()
+        if not app_id:
+            return await self._record_awaiting_hr_run_unlocked(result)
+        run_version = int(state.get("run_version") or payload.get("run_version") or 1)
+        async with self.run_guard(app_id, run_version):
+            return await self._record_awaiting_hr_run_unlocked(result)
+
+    async def _record_awaiting_hr_run_unlocked(self, result: EngineResult) -> bool:
         """把 hr_gate 挂起结果投影到 screening_runs（API 读模型层）。
 
         - 图的 hr_gate 节点在 interrupt 之前保持零业务库写入（M0 契约不变）；

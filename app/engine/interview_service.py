@@ -964,6 +964,18 @@ class InterviewService:
                 (payload or {}).get("turn_no")
                 or (int(values.get("turn_no") or 0) + 1)
             )
+            # 省略 turn_no 时的紧邻重放识别：最新已完成轮次的回答与本次完全相同，则视为
+            # 重放（不推进、不重复调用 LLM、不重复写消息）。如需连续两轮提交完全相同的回答，
+            # 请显式传入 turn_no；带 turn_no 的既有重放/跳号规则保持不变。
+            if turn_no is None:
+                turns = [
+                    t for t in (values.get("turns") or [])
+                    if isinstance(t, dict) and int(t.get("turn_no") or 0) >= 1
+                ]
+                if turns:
+                    latest = max(turns, key=lambda t: int(t.get("turn_no") or 0))
+                    if str(latest.get("answer") or "").strip() == text:
+                        turn_no = int(latest.get("turn_no") or 0) or None
             if turn_no is not None:
                 if isinstance(turn_no, bool) or not isinstance(turn_no, int) or turn_no < 1:
                     raise InterviewValidationError(

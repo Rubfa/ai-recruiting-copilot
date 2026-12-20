@@ -136,6 +136,7 @@ def validate_question_set(
     *,
     required_gaps: Iterable[str] | None = None,
     known_evidence_ids: set[str] | None = None,
+    previous_questions: Iterable[str] | None = None,
 ) -> QuestionValidationResult:
     """题单 validator：全部确定性检查；errors 非空即不通过（由调用方走补题 / unqualified）。"""
     errors: list[str] = []
@@ -224,17 +225,39 @@ def validate_question_set(
     if must_have_missing:
         errors.append(f"must_have 未覆盖：{must_have_missing}")
 
-    # 5. 高危 gap 覆盖 100%（来自 coverage_json.gaps）
-    gap_map = (question_set.coverage_json or {}).get("gaps", {})
-    gap_missing = [g for g in req_gaps if not gap_map.get(g)]
+    # 5. 高危 gap 覆盖 100%：必须以题目 target_gaps 重算，coverage_json.gaps 只作输出/对照。
+    # 任何声明与重算不一致都 fail-closed（伪造 gaps 映射不能绕过覆盖校验）。
+    computed_gaps: dict[str, list[str]] = {g: [] for g in req_gaps}
+    for q in questions:
+        for g in (getattr(q, "target_gaps", None) or []):
+            gs = str(g)
+            if gs in computed_gaps and q.id not in computed_gaps[gs]:
+                computed_gaps[gs].append(q.id)
+    declared_raw = (question_set.coverage_json or {}).get("gaps", {})
+    declared_gaps: dict[str, list[str]] = {}
+    if not isinstance(declared_raw, dict):
+        errors.append("coverage_json.gaps 结构非法（必须为对象）")
+    else:
+        for g, qids in declared_raw.items():
+            if not isinstance(qids, list):
+                errors.append(f"coverage_json.gaps[{g}] 结构非法（必须为题号数组）")
+                continue
+            declared_gaps[str(g)] = [str(x) for x in qids]
+        all_keys = sorted(set(computed_gaps) | set(declared_gaps))
+        for g in all_keys:
+            computed_ids = computed_gaps.get(g)
+            declared_ids = declared_gaps.get(g)
+            if computed_ids is None or declared_ids is None or set(computed_ids) != set(declared_ids):
+                errors.append(
+                    f"coverage_json.gaps 与题目 target_gaps 不一致：gap={g} "
+                    f"声明={declared_ids if declared_ids is not None else '缺失'} "
+                    f"重算={computed_ids if computed_ids is not None else '缺失'}"
+                )
+    gap_missing = [g for g in req_gaps if not computed_gaps.get(g)]
     if gap_missing:
         errors.append(f"高危 gap 未覆盖：{gap_missing}")
-    valid_ids = set(ids)
-    for g, qids in gap_map.items():
-        if g in req_gaps and any(qid not in valid_ids for qid in qids):
-            errors.append(f"gap {g} 的覆盖题号不存在: {[q for q in qids if q not in valid_ids]}")
 
-    # 6. 判重：Jaccard >= 阈值
+    # 6. 判重：Jaccard >= 阈值（整套题单内，包含完全相同题干）
     threshold = float((cfg.get("dedupe") or {}).get("jaccard_threshold", 0.85))
     duplicate_pairs: list[tuple[str, str]] = []
     for i in range(len(questions)):
@@ -245,6 +268,13 @@ def validate_question_set(
                 errors.append(
                     f"重复题：{questions[i].id} 与 {questions[j].id} 相似度 {sim:.2f} ≥ {threshold}"
                 )
+    # 补题轮（整份重出）若声明了上一轮题干：完全相同题干仍直接判重（防止把旧题原样当新题）。
+    prev_texts = [str(t) for t in (previous_questions or []) if str(t).strip()]
+    if prev_texts:
+        prev_norm = {normalize_question_text(t) for t in prev_texts}
+        for q in questions:
+            if normalize_question_text(q.question) in prev_norm:
+                errors.append(f"重复题：{q.id} 与上一轮题单题干完全相同")
 
     return QuestionValidationResult(
         passed=not errors,
