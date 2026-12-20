@@ -59,7 +59,7 @@ const sortBy = ref<'total_desc' | 'updated_desc' | 'total_asc'>('total_desc')
 // 上传表单
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploadPanel = ref<HTMLElement | null>(null)
-// 选中的文件队列：单文件沿用原有自动跳转报告流程，多文件走顺序批量上传。
+// 选中的文件队列：单文件沿用原有自动跳转报告流程，多文件走并发批量上传。
 const pickedFiles = ref<File[]>([])
 const uploadJobId = ref('')
 const uploadAppId = ref('')
@@ -68,9 +68,10 @@ const uploading = ref(false)
 const uploadError = ref('')
 const uploadStage = ref<'idle' | 'uploading' | 'screening' | 'done'>('idle')
 const progress = ref(0)
-const batchIndex = ref(0)
+const BATCH_CONCURRENCY = 3
 const batchTotal = ref(0)
-const batchCurrentName = ref('')
+const batchDone = ref(0)
+const batchActiveNames = ref<string[]>([])
 const batchSummary = ref<{ total: number; ok: number; failed: number; items: UploadBatchItem[] } | null>(
   null,
 )
@@ -88,17 +89,25 @@ const STATUS_OPTIONS = [
 
 const stageText = computed(() => {
   const isBatch = batchTotal.value > 1
-  const prefix = isBatch ? `第 ${batchIndex.value}/${batchTotal.value} 份：` : ''
-  if (uploadStage.value === 'uploading') {
-    return `${prefix}正在上传并解析${isBatch ? ` ${batchCurrentName.value} ` : '简历'}（脱敏与注入检查由后端完成）…`
-  }
-  if (uploadStage.value === 'screening') {
-    return `${prefix}简历解析完成，正在生成 11 维匹配报告${isBatch ? `（${batchCurrentName.value}）` : ''}…`
-  }
-  if (uploadStage.value === 'done') {
-    if (isBatch && batchSummary.value) {
+  if (isBatch) {
+    if (uploadStage.value === 'done' && batchSummary.value) {
       return `批量处理完成：成功 ${batchSummary.value.ok} 份，失败 ${batchSummary.value.failed} 份`
     }
+    if (uploadStage.value !== 'idle') {
+      const active = batchActiveNames.value.length
+        ? `，进行中 ${batchActiveNames.value.length} 份（${batchActiveNames.value.join('、')}）`
+        : ''
+      return `并发处理中（并发 ${BATCH_CONCURRENCY} 路）：已完成 ${batchDone.value}/${batchTotal.value} 份${active}，正在解析并生成 11 维匹配报告…`
+    }
+    return ''
+  }
+  if (uploadStage.value === 'uploading') {
+    return '正在上传并解析简历（脱敏与注入检查由后端完成）…'
+  }
+  if (uploadStage.value === 'screening') {
+    return '简历解析完成，正在生成 11 维匹配报告…'
+  }
+  if (uploadStage.value === 'done') {
     return '上传与筛选创建完成，即将打开匹配报告…'
   }
   return ''
@@ -302,9 +311,9 @@ function clearPickedFile(): void {
   uploadError.value = ''
   uploadStage.value = 'idle'
   progress.value = 0
-  batchIndex.value = 0
   batchTotal.value = 0
-  batchCurrentName.value = ''
+  batchDone.value = 0
+  batchActiveNames.value = []
   batchSummary.value = null
 }
 
@@ -343,8 +352,8 @@ async function handleUpload(): Promise<void> {
   batchSummary.value = null
   const files = [...pickedFiles.value]
   batchTotal.value = files.length
-  batchIndex.value = 0
-  batchCurrentName.value = ''
+  batchDone.value = 0
+  batchActiveNames.value = []
   try {
     if (files.length === 1) {
       await handleSingleUpload(files[0])
@@ -393,13 +402,14 @@ async function handleSingleUpload(file: File): Promise<void> {
 
 async function handleBatchUpload(files: File[]): Promise<void> {
   const jobId = uploadJobId.value
-  const items: UploadBatchItem[] = []
-  for (let i = 0; i < files.length; i += 1) {
-    const file = files[i]
-    batchIndex.value = i + 1
-    batchCurrentName.value = file.name
-    uploadStage.value = 'uploading'
-    progress.value = Math.round((i / files.length) * 100)
+  const results: Array<UploadBatchItem | undefined> = new Array(files.length).fill(undefined)
+  let nextIdx = 0
+  uploadStage.value = 'screening'
+  progress.value = 0
+
+  async function processOne(index: number): Promise<void> {
+    const file = files[index]
+    batchActiveNames.value = [...batchActiveNames.value, file.name]
     try {
       const uploaded = await uploadResume(file, jobId)
       const doc = uploaded.document
@@ -407,28 +417,40 @@ async function handleBatchUpload(files: File[]): Promise<void> {
       if (doc.parse_status && doc.parse_status !== 'parsed') {
         throw new Error(`简历解析未成功（状态：${doc.parse_status}），请检查文件内容后重试。`)
       }
-      uploadStage.value = 'screening'
-      progress.value = Math.round(((i + 0.6) / files.length) * 100)
       // 批量模式每份申请由后端自动生成独立申请编号。
       const created = await createScreening({ job_id: jobId, resume_doc_id: doc.doc_id })
-      items.push({
+      results[index] = {
         name: file.name,
         ok: true,
         message: '已创建筛选并生成匹配报告',
         applicationId: created.application_id,
         runVersion: created.run_version || 1,
-      })
+      }
     } catch (err) {
-      items.push({ name: file.name, ok: false, message: describeUploadError(err) })
+      results[index] = { name: file.name, ok: false, message: describeUploadError(err) }
+    } finally {
+      batchActiveNames.value = batchActiveNames.value.filter((name) => name !== file.name)
+      batchDone.value += 1
+      progress.value = Math.round((batchDone.value / files.length) * 100)
     }
-    progress.value = Math.round(((i + 1) / files.length) * 100)
   }
+
+  async function worker(): Promise<void> {
+    while (true) {
+      const current = nextIdx
+      if (current >= files.length) return
+      nextIdx += 1
+      await processOne(current)
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, files.length) }, () => worker()))
+  const items = results.filter((item): item is UploadBatchItem => Boolean(item))
   const okCount = items.filter((item) => item.ok).length
   const failed = files.length - okCount
   batchSummary.value = { total: files.length, ok: okCount, failed, items }
   uploadStage.value = 'done'
   progress.value = 100
-  batchCurrentName.value = ''
   pickedFiles.value = []
   uploadAppId.value = ''
   if (okCount) await refresh()
@@ -572,7 +594,7 @@ onMounted(async () => {
                 </template>
                 <template v-else>
                   共 {{ formatSize(pickedFiles.reduce((total, file) => total + file.size, 0)) }} ·
-                  将按顺序逐份上传并生成匹配报告
+                  将按 {{ BATCH_CONCURRENCY }} 路并发上传并生成匹配报告
                 </template>
               </p>
             </template>

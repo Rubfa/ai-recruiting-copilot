@@ -627,46 +627,70 @@ test.describe.serial('场景一：岗位、上传排行、匹配报告与锁版�
     tracker.assertClean()
   })
 
-  test('批量上传：多选简历按队列逐份上传并生成匹配报告', async ({ page, request }) => {
+  test('批量上传：多选简历并发上传并生成匹配报告', async ({ page, request }) => {
     const tracker = trackPage(page)
     const jobCreated = await request.post('/api/jobs', {
       data: { job_id: 'job-m3-e2e-batch', title: '批量上传测试岗位', must_have: ['Python', 'FastAPI'] },
     })
     expect(jobCreated.status()).toBe(201)
 
+    // 人为延迟 120ms 并统计同时处于处理中的 POST /api/screenings 数量：
+    // 串行实现峰值只能是 1，3 路并发实现峰值应达到 2 以上（避免 Mock 太快导致偶发）。
+    let inFlight = 0
+    let peak = 0
+    await page.route('**/api/screenings', async (route) => {
+      const isCreate = route.request().method() === 'POST' && route.request().url().endsWith('/api/screenings')
+      if (isCreate) {
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+      }
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        await route.continue()
+      } finally {
+        if (isCreate) inFlight -= 1
+      }
+    })
+
     await page.goto('/candidates')
     const input = page.locator('[data-testid="resume-file-input"]')
     await expect(input).toBeAttached()
-    // 多选两份简历：浏览器 file input 必须带 multiple 才能一次选中多份
+    // 多选三份简历：浏览器 file input 必须带 multiple 才能一次选中多份
     await expect(input).toHaveAttribute('multiple', '')
     await input.setInputFiles([
       `${FIXTURE_RESUMES}/res-jd-ai-agent-02.md`,
       `${FIXTURE_RESUMES}/res-jd-ai-agent-03.md`,
+      `${FIXTURE_RESUMES}/res-jd-ai-agent-04.md`,
     ])
     await expect(page.locator('[data-testid="resume-file-input"]').locator('xpath=ancestor::div[1]')).toContainText(
-      '已选择 2 份简历',
+      '已选择 3 份简历',
     )
     await page.locator('[data-testid="upload-job-select"]').selectOption('job-m3-e2e-batch')
     const submit = page.locator('[data-testid="upload-submit-btn"]')
-    await expect(submit).toContainText('批量上传并创建筛选（2 份）')
+    await expect(submit).toContainText('批量上传并创建筛选（3 份）')
     await expect(submit).toBeEnabled()
     await submit.click()
 
     const summary = page.locator('[data-testid="upload-batch-summary"]')
     await expect(summary).toBeVisible({ timeout: 90_000 })
-    await expect(summary).toContainText('批量上传结果：成功 2 / 2 份，失败 0 份')
-    await expect(summary.locator('.batch-item')).toHaveCount(2)
+    expect(peak, '批量上传应并发发出创建筛选请求（峰值 >= 2）').toBeGreaterThanOrEqual(2)
+    await expect(summary).toContainText('批量上传结果：成功 3 / 3 份，失败 0 份')
+    await expect(summary.locator('.batch-item')).toHaveCount(3)
     await expect(summary.locator('.batch-item.is-failed')).toHaveCount(0)
-    await expect(summary.locator('.batch-link')).toHaveCount(2)
+    await expect(summary.locator('.batch-link')).toHaveCount(3)
     // 批量模式不填申请编号，后端为每份简历自动生成独立申请编号并落库
     const rows = await apiData<{
       total: number
       screenings: Array<{ application_id: string; job_id: string; filename?: string }>
     }>(request, '/api/screenings?job_id=job-m3-e2e-batch')
-    expect(rows.total).toBe(2)
-    expect(new Set(rows.screenings.map((row) => row.application_id)).size).toBe(2)
+    expect(rows.total).toBe(3)
+    expect(new Set(rows.screenings.map((row) => row.application_id)).size).toBe(3)
     for (const row of rows.screenings) {
-      expect(row.filename === 'res-jd-ai-agent-02.md' || row.filename === 'res-jd-ai-agent-03.md').toBe(true)
+      expect(
+        ['res-jd-ai-agent-02.md', 'res-jd-ai-agent-03.md', 'res-jd-ai-agent-04.md'].includes(
+          String(row.filename),
+        ),
+      ).toBe(true)
     }
     // 点击第一条结果可进入匹配报告详情页
     await summary.locator('.batch-link').first().click()
