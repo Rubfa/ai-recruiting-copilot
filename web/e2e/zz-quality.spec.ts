@@ -8,9 +8,9 @@
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { isAbsolute, join, relative } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
-import { WEB_ROOT, apiData, shot, trackPage } from './helpers'
+import { SHOT_DIR, WEB_ROOT, apiData, shot, trackPage } from './helpers'
 
 const BASE_URL = `http://127.0.0.1:${process.env.M3_E2E_PORT || '8907'}`
 
@@ -373,6 +373,29 @@ test.describe.serial('质量门禁：卫生、可访问性、响应式与错误�
       { cwd: join(WEB_ROOT, '..'), encoding: 'utf8' },
     ).trim()
     expect(tracked, 'web/dist、node_modules、测试产物与 data/ 不应入库').toBe('')
+
+    // 4) E2E 截图产物必须落在未跟踪目录，绝不能写回受跟踪的 docs/ 交付截图。
+    const repoRoot = join(WEB_ROOT, '..')
+    const shotRel = relative(repoRoot, SHOT_DIR).replace(/\\/g, '/')
+    expect(
+      shotRel === 'docs' || shotRel.startsWith('docs/'),
+      `E2E 截图目录不得位于受跟踪的 docs/ 下：${shotRel}`,
+    ).toBe(false)
+    const shotOutsideRepo = shotRel === '..' || shotRel.startsWith('../') || isAbsolute(shotRel)
+    if (!shotOutsideRepo) {
+      let ignored = true
+      try {
+        execFileSync('git', ['check-ignore', '-q', join(shotRel, 'probe.png')], { cwd: repoRoot })
+      } catch {
+        ignored = false
+      }
+      expect(ignored, `仓库内 E2E 截图目录必须被 .gitignore 忽略：${shotRel}`).toBe(true)
+    }
+    const docShotsDirty = execFileSync('git', ['status', '--porcelain', '--', 'docs/assets/m3'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }).trim()
+    expect(docShotsDirty, 'E2E 运行不得改动受跟踪的 docs/assets/m3/ 交付截图').toBe('')
   })
 
   test('主路由零错误、同源请求、无占位文案、html lang=zh-CN', async ({ page, request }) => {

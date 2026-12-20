@@ -20,6 +20,8 @@ web/node_modules/
 web/dist/
 web/playwright-report/
 web/test-results/
+# E2E 截图产物默认输出目录（不写受跟踪的 docs/assets/m3/；可用 E2E_ARTIFACT_DIR 覆盖）
+web/test-results/e2e-artifacts/
 web/blob-report/
 # 操作系统 / 编辑器
 .DS_Store

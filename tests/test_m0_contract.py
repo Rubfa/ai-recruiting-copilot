@@ -11,7 +11,7 @@
 - P0-G5-2：同输入同配置连续两次 Mock 结构化输出逐字段一致；
 - P0-G5-3：2 份不同合成输入各自 quote 来自各自解析文本并通过回验，输出随输入变化；
 - P0-G9-1：`.env.example` 变量齐全、仅占位值、无真实密钥、`.env` 不被追踪；
-- P0-G9-3：README 状态诚实（M0 候选 + 未验收，不写已验收）；
+- P0-G9-3：README 当前状态诚实（`## 当前状态` 的全量 passed 计数与 `pytest --collect-only` 一致 + 标签驱动阶段词不陈旧 + 保留未验收/未开始，不写已验收）；
 - P0-G9-4：app/ 无本机绝对路径、git 不追踪 `.env`/数据/调试目录。
 """
 from __future__ import annotations
@@ -615,21 +615,107 @@ def test_env_example_complete_placeholders_and_gitignored() -> None:
     assert not any(p.startswith(".tmp_learn/") for p in tracked)
 
 
+def _git_tags() -> set[str]:
+    """读取本地 git 标签集合，作为 README 阶段声明的唯一真源。"""
+    proc = subprocess.run(
+        ["git", "tag", "-l"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, f"git tag -l 失败：{proc.stderr}"
+    return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+
+
+def _collect_test_count() -> int:
+    """用 `pytest --collect-only` 统计与全量门禁同一集合的测试数（权威计数来源）。"""
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+    )
+    assert proc.returncode == 0, f"pytest --collect-only 失败：\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+    matches = re.findall(r"^(\d+)\s+tests?\s+collected\b", proc.stdout, flags=re.MULTILINE)
+    assert matches, f"pytest --collect-only 未输出汇总行：\n{proc.stdout[-2000:]}"
+    return int(matches[-1])
+
+
+def _readme_current_status_block(readme: str) -> str:
+    """截取 README `## 当前状态` 标题到下一个水平分隔线/二级标题之间的当前声明区。"""
+    m = re.search(r"^## 当前状态\s*$", readme, flags=re.MULTILINE)
+    assert m, "README 缺少 `## 当前状态` 段落"
+    tail = readme[m.end() :]
+    end = re.search(r"^(?:---\s*$|## )", tail, flags=re.MULTILINE)
+    return tail[: end.start()] if end else tail
+
+
 def test_readme_status_is_honest() -> None:
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "M0 候选" in readme
-    assert "未验收" in readme
-    assert "未开始" in readme
-    # M0 不得写成「已验收通过」
+    status = _readme_current_status_block(readme)
+
+    # 1) 真实计数契约：当前状态块声明的「全量 <N> passed」必须等于 pytest 实际收集的测试数。
+    #    任何增删测试后未同步 README，这里都会以实际收集数报错，而不是靠过低阈值放行。
+    actual_count = _collect_test_count()
+    assert actual_count > 0
+    count_claims = [int(n) for n in re.findall(r"全量\s+(\d+)\s+passed", status)]
+    assert count_claims, "README `## 当前状态` 必须声明 `全量 <N> passed` 当前测试基线"
+    stale_counts = sorted({n for n in count_claims if n != actual_count})
+    assert not stale_counts, (
+        f"README `## 当前状态` 的全量测试计数已陈旧：README={sorted(set(count_claims))}，"
+        f"pytest --collect-only 实际收集 {actual_count} 条；请将当前状态块同步为 `全量 {actual_count} passed`"
+    )
+
+    # 2) 阶段词由 git 标签驱动：已签收阶段必须引用对应标签与签收记录，且不得残留过期状态词。
+    tags = _git_tags()
+    accepted_evidence = sorted(
+        int(m.group(1)) for tag in tags if (m := re.fullmatch(r"evidence-v2-s(\d+)-accepted", tag))
+    )
+    assert accepted_evidence, "缺少 evidence-v2-s*-accepted 标签，无法校验 README 的 S 阶段声明"
+    for n in accepted_evidence:
+        tag = f"evidence-v2-s{n}-accepted"
+        assert tag in status, f"README 当前状态块应引用已签收标签 {tag}"
+        signoff = f"docs/reviews/evidence-v2-s{n}-signoff-001.md"
+        assert signoff in status, f"README 当前状态块缺少 S{n} 签收记录链接 {signoff}"
+        for suffix in ("候选", "进行中", "待启动", "待签收", "尚未签收", "未签收", "待验收", "未开始"):
+            stale = f"S{n} {suffix}"
+            assert stale not in status, f"README 当前状态块仍含过期阶段词 `{stale}`（{tag} 已签收）"
+
+    accepted_milestones: set[int] = set()
+    for tag in tags:
+        m = re.fullmatch(r"m(\d+)-a(?:-(?:accepted|signed))?", tag) or re.fullmatch(r"m(\d+)-(?:accepted|signed)", tag)
+        if m:
+            accepted_milestones.add(int(m.group(1)))
+    assert accepted_milestones, "缺少 m*-accepted/m0-a 标签，无法校验 README 的里程碑声明"
+    for n in sorted(accepted_milestones):
+        assert re.search(rf"M{n}(?:-A)?\s*已(?:内部)?签收", status), (
+            f"README 当前状态块应把已签收里程碑 M{n} 标为已签收"
+        )
+        for code in (f"M{n}", f"M{n}-A"):
+            for suffix in ("候选", "进行中", "待启动", "待签收", "尚未签收", "未签收", "待验收", "未开始"):
+                stale = f"{code} {suffix}"
+                assert stale not in status, f"README 当前状态块仍含过期阶段词 `{stale}`（M{n} 已签收）"
+            assert f"{code} candidate" not in status, f"README 当前状态块仍含过期阶段词 `{code} candidate`"
+    # 路线图 M0–M5 中尚未签收的里程碑不得被标成已签收/已验收。
+    for n in range(0, 6):
+        if n in accepted_milestones:
+            continue
+        for word in (f"M{n} 已签收", f"M{n} 已内部签收", f"M{n} 已验收通过"):
+            assert word not in status, f"README 当前状态块把未签收里程碑写成了已签收：`{word}`"
+
+    # 3) 诚实性底线：未实现/未验收项必须保留标记，不得宣称全部验收或 M0 已验收通过。
+    assert "未验收" in status
+    assert "未开始" in status
     assert "M0 已验收通过" not in readme
     assert "已全部验收" not in readme
-    # M0 候选已可实测命令在 README 中给出
+    # 可实测命令仍在 README 中给出
     assert "python -m app.cli demo" in readme
     assert "python scripts/config_sync.py" in readme
-    # 诚实计数：pytest 通过数必须与 README 声明一致（本文件运行后由收尾步骤回填）
-    m = re.search(r"pytest -o addopts=\"\" -q`\s*(\d+)\s*passed", readme)
-    assert m, "README 应记录当前 pytest passed 数"
-    assert int(m.group(1)) >= 235
 
 
 def test_repo_hygiene_no_absolute_paths_or_tracked_secrets() -> None:

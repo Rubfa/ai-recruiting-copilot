@@ -2,7 +2,7 @@
  * E2E 公共工具：隔离目录读取、截图落盘、浏览器错误追踪与 SQLite 只读复核。
  */
 import { mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Page } from '@playwright/test'
 import { expect } from '@playwright/test'
@@ -11,7 +11,31 @@ import { DatabaseSync } from 'node:sqlite'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const REPO_ROOT = join(__dirname, '..', '..')
 export const WEB_ROOT = join(REPO_ROOT, 'web')
-export const SHOT_DIR = join(REPO_ROOT, 'docs', 'assets', 'm3')
+
+/** 受跟踪的交付文档根目录：E2E 运行产物绝不能写进去（否则会把工作树写脏）。 */
+const TRACKED_DOCS_ROOT = resolve(REPO_ROOT, 'docs')
+
+/**
+ * E2E 截图产物目录（未跟踪目录，不污染 docs/assets/m3/ 下的交付截图）：
+ * - 默认：web/test-results/e2e-artifacts（位于 Playwright outputDir 下，已被 .gitignore 忽略）；
+ * - 覆盖：环境变量 E2E_ARTIFACT_DIR，相对路径按仓库根解析；
+ * - 红线：不得指向 docs/（模块加载时即 fail fast，避免误写受跟踪目录）。
+ */
+function resolveShotDir(): string {
+  const override = process.env.E2E_ARTIFACT_DIR?.trim()
+  return override ? resolve(REPO_ROOT, override) : join(WEB_ROOT, 'test-results', 'e2e-artifacts')
+}
+
+function isInsideDir(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+export const SHOT_DIR = resolveShotDir()
+if (isInsideDir(TRACKED_DOCS_ROOT, SHOT_DIR)) {
+  throw new Error(`E2E 截图目录不得指向受跟踪的 docs/ 目录：${SHOT_DIR}（请改用未跟踪目录或 E2E_ARTIFACT_DIR）`)
+}
+
 export const FIXTURE_RESUMES = join(REPO_ROOT, 'tests', 'fixtures', 'golden', 'jd-ai-agent', 'resumes')
 
 export function runRoot(): string {
@@ -24,7 +48,7 @@ export function dbPath(): string {
   return join(runRoot(), 'recruit.sqlite')
 }
 
-/** 把截图写入 docs/assets/m3/（稳定文件名供 README / 交付文档引用）。 */
+/** 把截图写入未跟踪的 E2E 产物目录 SHOT_DIR（默认 web/test-results/e2e-artifacts），不写 docs/assets/m3/。 */
 export async function shot(page: Page, name: string, options?: { fullPage?: boolean }): Promise<void> {
   mkdirSync(SHOT_DIR, { recursive: true })
   // 等待全局 Toast 自然消失，避免旧提示（如“已记录待定”）盖在后续状态截图上。

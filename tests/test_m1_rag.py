@@ -51,6 +51,12 @@ def test_seed_bank_loads_and_validates():
         assert rec.question.question.strip()
         assert rec.status == "published"
         assert rec.source == "seed_bank"
+        # fixture 完整性：每题必须声明非空且已规范化的岗位族，过滤契约测试才有可验证的种子数据
+        families = rec.tags.get("job_family")
+        assert isinstance(families, list) and families, f"种子题 {rec.question_id} 缺少非空 tags.job_family"
+        assert all(isinstance(fam, str) and fam == normalize_job_family(fam) for fam in families), (
+            f"种子题 {rec.question_id} 的 tags.job_family 存在空值或未规范化值: {families!r}"
+        )
 
 
 def test_local_seed_retriever_no_milvus_is_explicit_fallback():
@@ -80,6 +86,23 @@ def test_local_seed_search_returns_hybrid_rrf_cliff_result():
 
 
 def test_search_filters_by_job_family():
+    # 先校验种子题 fixture 完整性：每题 tags.job_family 必须非空且为规范值，避免过滤断言建立在空集合上。
+    seeds = load_seed_questions()
+    assert len(seeds) >= 10
+    seed_families: set[str] = set()
+    checked_families = 0
+    for rec in seeds:
+        families = rec.tags.get("job_family")
+        assert isinstance(families, list) and families, f"种子题 {rec.question_id} 缺少非空 tags.job_family"
+        for fam in families:
+            assert isinstance(fam, str) and fam, f"种子题 {rec.question_id} 含空岗位族"
+            assert fam == normalize_job_family(fam), f"种子题 {rec.question_id} 含非规范岗位族: {fam!r}"
+            seed_families.add(fam)
+            checked_families += 1
+    assert checked_families > 0
+    # 下方过滤用到的两个岗位族必须真实存在于种子题库，防止过滤命中集合退化为空断言。
+    assert {"ai-agent", "fusion-data"} <= seed_families, f"种子题库岗位族覆盖不足: {sorted(seed_families)}"
+
     retriever, _ = build_knowledge_retriever(_settings())
     # 种子题库 tags.job_family 规范口径为连字符形式（ai-agent / fusion-data / ai-fullstack）。
     result = retriever.search("Agent 工作流", filters={"job_family": "ai-agent"}, top_k=10)
@@ -107,11 +130,6 @@ def test_search_filters_by_job_family():
     for hit in fusion.hits:
         meta = hit.get("metadata") or {}
         assert meta.get("job_family", hit.get("job_family")) in ("fusion-data", "")
-
-    # 种子题元数据中的 job_family 已统一为连字符小写规范值
-    for rec in load_seed_questions():
-        for fam in rec.tags.get("job_family") or []:
-            assert fam == normalize_job_family(fam)
 
 
 class _FailingPrimary:
