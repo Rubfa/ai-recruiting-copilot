@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from app.api import create_app
 from app.core.db import BusinessStore, QuestionSetImmutableError
 from app.core.settings import REPO_ROOT, load_settings
-from app.domain.enums import HRDecision, LLMMode, QuestionSetStatus
+from app.domain.enums import HRDecision, LLMMode, QuestionSetStatus, RunStatus
 from app.domain.models import HRDecisionRecord, QuestionSet
 from app.engine import ScreeningEngine
 from app.engine.graph import _validator_cfg
@@ -114,6 +114,22 @@ def _upload_via_api(
         (5.0, "5年以上", True),
         (5.0, "15年以上", False),
         (2.0, "15年及以上工作经验", False),
+        # 中文数字口径（一~九十九 + 两）：与阿拉伯数字同等语义边界
+        (3.0, "三年工作经验", True),
+        (5.0, "五年以上", True),
+        (5.0, "五年开发经验", True),
+        (15.0, "十五年经验", True),
+        (5.0, "十五年经验", False),
+        (2.0, "两年经验", True),
+        (2.0, "两年工作经验", True),
+        (10.0, "十年工作经验", True),
+        (11.0, "十一年开发经验", True),
+        (20.0, "二十年工作经验", True),
+        (25.0, "二十五年工作经验", True),
+        (5.0, "二十五年工作经验", False),
+        (3.0, "三年本科毕业", False),
+        (0.0, "零年工作经验", True),
+        (15.0, "十五年及以上工作经验", True),
     ],
 )
 def test_years_quote_matches_semantics_table(years: float, quote: str, expected: bool) -> None:
@@ -591,6 +607,105 @@ def test_supplement_round_carries_previous_questions_in_graph(tmp_path: Path) ->
             assert qs.status == QuestionSetStatus.LOCKED
             assert "question-supplement@v0.2" in (qs.prompt_version or "")
             assert qs.version == 2
+
+    asyncio.run(run())
+
+
+class _EchoStemProvider(MockProvider):
+    """补题轮把返回题干的题干替换为上一轮题单题干：验证图节点确实接线跨轮判重。"""
+
+    async def complete(self, request):
+        resp = await super().complete(request)
+        if request.purpose == "supplement_questions":
+            prev = (request.input_data or {}).get("previous_questions") or []
+            prev_stems = [
+                str(p.get("question") or "")
+                for p in prev
+                if isinstance(p, dict) and str(p.get("question") or "").strip()
+            ]
+            data = json.loads(resp.content)
+            items = data.get("questions") or []
+            if prev_stems:
+                for idx, item in enumerate(items):
+                    if isinstance(item, dict):
+                        # 让每道补题都与上一轮某道题干完全相同（至少覆盖首题）
+                        item["question"] = prev_stems[idx % len(prev_stems)]
+            resp = replace(resp, content=json.dumps(data, ensure_ascii=False))
+        return resp
+
+
+@pytest.mark.integration
+def test_supplement_round_duplicate_stems_blocked_in_graph(tmp_path: Path) -> None:
+    """F-07 F3 图级回归：补题轮照抄上一轮题干时校验节点拦截、两轮仍受限、最终不落 locked。"""
+    from tests.test_graph import JOB, RESUME
+
+    prov = _EchoStemProvider()
+    eng = ScreeningEngine(_settings_for_engine(tmp_path), provider=prov, registry=build_registry())
+
+    async def run():
+        async with eng:
+            app_id = "app-dup-stems-task14"
+            r1 = await eng.start(
+                app_id,
+                JOB,
+                resume_text=RESUME + "\\nMOCK_NEG_QUESTIONS_FIXABLE\\n",
+                resume_doc_id="resume:dup",
+            )
+            assert r1.interrupted
+            r2 = await eng.resume(app_id, {"decision": "通过", "reason": "证据充分"})
+            # 两轮补题都照抄上一轮题干：耗尽补题轮次后仍不合格，不得 locked/completed
+            assert r2.status == RunStatus.UNQUALIFIED.value
+            assert not r2.interrupted
+            supp_reqs = [req for req in prov.requests if req.purpose == "supplement_questions"]
+            assert len(supp_reqs) == 2, "校验失败应继续补题至上限（下一轮仍受跨轮判重约束）"
+            for req in supp_reqs:
+                assert (req.input_data or {}).get("previous_questions"), "补题轮必须携带上一轮题单"
+            st = r2.state
+            errors = list(st.get("validation_errors") or []) + list(st.get("previous_errors") or [])
+            assert any("上一轮题单题干完全相同" in e for e in errors), errors
+            qs_raw = st.get("question_set") or {}
+            assert qs_raw.get("status") == QuestionSetStatus.UNQUALIFIED.value
+            rows = _sqlite_rows(
+                tmp_path / "recruit.sqlite",
+                "SELECT status FROM question_sets WHERE application_id=?",
+                (app_id,),
+            )
+            assert [r["status"] for r in rows] == [QuestionSetStatus.UNQUALIFIED.value]
+            assert all(r["status"] != QuestionSetStatus.LOCKED.value for r in rows)
+
+    asyncio.run(run())
+
+
+def test_engine_close_clears_run_guards_without_blocking(tmp_path: Path) -> None:
+    """C-02 锁表生命周期：close() 不获取 run_guard 锁、不被持锁协程阻塞，并清空锁表。"""
+    eng = ScreeningEngine(_settings_for_engine(tmp_path), provider=MockProvider(), registry=build_registry())
+
+    async def run():
+        await eng.open()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def holder():
+            async with eng.run_guard("app-guard", 1):
+                entered.set()
+                await release.wait()
+
+        async def waiter():
+            async with eng.run_guard("app-guard", 1):
+                return "acquired"
+
+        h = asyncio.create_task(holder())
+        await entered.wait()
+        w = asyncio.create_task(waiter())
+        await asyncio.sleep(0.02)
+        assert ("app-guard", 1) in eng._run_guards
+        # close() 不得等待持有/等待 run_guard 的协程；直接清空锁表
+        await asyncio.wait_for(eng.close(), timeout=1.0)
+        assert eng._run_guards == {}
+        assert not w.done(), "持锁期间等待者应仍在等待（close 只清表不释放/阻塞）"
+        release.set()
+        assert await asyncio.wait_for(w, timeout=1.0) == "acquired"
+        await asyncio.wait_for(h, timeout=1.0)
 
     asyncio.run(run())
 

@@ -152,7 +152,7 @@ flowchart TB
 **两种“挂起”的 HR 操作（已冻结，前端按运行状态区分按钮）**：
 - `hr_gate 待定` = 图内循环 `interrupt()`，运行状态 `awaiting_hr`：HR 在报告页可「通过 / 驳回 / 淘汰 / 人工核实学历」，均通过 `Command(resume=...)` 继续当前 thread；驳回可带 `rerun_from`。
 - `needs_manual_education` / `rejected_hard_gate` = 图落库 END 终态（不设 interrupt）：HR 在详情页可「人工核实 / 改判学历」→ 写核实记录与理由 → 生成新 `run_version` 从 `hard_filter` 重跑；旧运行只读。`rejected_by_hr` / `unqualified` / `completed` 终态只读，继续只能「重新评估 / 新上传」产生新版本。
-- 并发保护：`run_version` 递增使用唯一约束 `(application_id, run_version)` + 乐观锁（`active_run_version` CAS）；同一申请并发驳回/通过/待定在 API 层由 `ScreeningEngine.run_guard(application_id, run_version)`（`asyncio.Lock`，同任务可重入）串行化，`BusinessStore` 全部写方法另以进程内 `asyncio.Lock` 串行化 `BEGIN IMMEDIATE…COMMIT/ROLLBACK`（锁序固定为 engine → store，store 锁内不等待 LLM）；冲突方等待后返回 409（`RUN_READ_ONLY` / `SCREENING_NOT_ACTIONABLE`）或幂等结果，绝不撞版本号/重复写题单；`parent_run_id` 指向旧运行。**限制**：`asyncio.Lock` 仅在单进程单事件循环内有效，多进程部署需改用数据库事务/CAS 或分布式锁。未处理异常对外统一返回固定文案 `INTERNAL_ERROR` + `trace_id`，异常类型/堆栈/脱敏详情只写服务端日志（不返回 SQL/表名/堆栈）。
+- 并发保护：`run_version` 递增使用唯一约束 `(application_id, run_version)` + 乐观锁（`active_run_version` CAS）；同一申请并发驳回/通过/待定在 API 层由 `ScreeningEngine.run_guard(application_id, run_version)`（`asyncio.Lock`，同任务可重入）串行化，`BusinessStore` 全部写方法另以进程内 `asyncio.Lock` 串行化 `BEGIN IMMEDIATE…COMMIT/ROLLBACK`（锁序固定为 engine → store，store 锁内不等待 LLM）；冲突方等待后返回 409（`RUN_READ_ONLY` / `SCREENING_NOT_ACTIONABLE`）或幂等结果，绝不撞版本号/重复写题单；`parent_run_id` 指向旧运行。**限制**：`asyncio.Lock` 仅在单进程单事件循环内有效，多进程部署需改用数据库事务/CAS 或分布式锁。锁表生命周期：`ScreeningEngine.close()` 不获取任何运行锁，直接清空 `_run_guards` 条目引用（不被持锁协程阻塞，等待中的旧协程继续持有旧 entry），锁表不随申请数无界增长。未处理异常对外统一返回固定文案 `INTERNAL_ERROR` + `trace_id`，异常类型/堆栈/脱敏详情只写服务端日志（不返回 SQL/表名/堆栈）。
 
 ### 场景二：AI 模拟面试官 Agent
 
@@ -346,7 +346,7 @@ total           = min(100, base_100 + education_bonus)
 ## 创新与飞轮
 
 - **蓝军复核**：LLM 初评后由蓝军角色反向挑战「哪些题证据最弱、哪些分可能虚高」；初评与蓝军复核均分差 > 1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥ 2 触发复评（≤1 次），复评后仍分歧 → 转 HR 确认门，不让模型互相说服。阈值在 `config/rubrics/match_11d.yaml` 可配，待黄金集校准。
-- **定向补题**：题单校验发现 must-have / 高危 gap 未覆盖时，最多补题 2 轮；补题轮**整份重出**（`prompts/question-supplement.jinja2` v0.2 携带上一轮题单 `previous_questions`，要求输出完整题单、不得重复/照抄上一轮题干，不得只输出增量）；代码层对照上一轮题干做归一化/Jaccard 判重（完全相同必拦），校验失败只记录 `previous_errors`/`validation_errors` 不落 locked，耗尽仍不通过 → 标 `unqualified`，不发布。`validate_question_set` 以 `questions[*].target_gaps` 与 `required_gaps` 重算覆盖缺口，不信任 `coverage_json.gaps`（伪造/不一致 map 永不通过并 fail-closed 报错）。**年限证据**：`years_quote` 按语义边界匹配（阿拉伯/中文数字 + 年 + 工作/经验语境，排除 19xx/20xx 毕业年份与子串误命中），不再用裸子串 `s in quote`。
+- **定向补题**：题单校验发现 must-have / 高危 gap 未覆盖时，最多补题 2 轮；补题轮**整份重出**（`prompts/question-supplement.jinja2` v0.2 携带上一轮题单 `previous_questions`，要求输出完整题单、不得重复/照抄上一轮题干，不得只输出增量）；代码层在图节点 `question_validate` 把上一轮题单题干传入 validator 对照归一化/Jaccard 判重（完全相同必拦；round 0 不受跨轮约束），校验失败只记录 `previous_errors`/`validation_errors` 不落 locked，耗尽仍不通过 → 标 `unqualified`，不发布。`validate_question_set` 以 `questions[*].target_gaps` 与 `required_gaps` 重算覆盖缺口，不信任 `coverage_json.gaps`（伪造/不一致 map 永不通过并 fail-closed 报错）。**年限证据**：`years_quote` 按语义边界匹配（阿拉伯/中文数字 + 年 + 工作/经验语境，排除 19xx/20xx 毕业年份与子串误命中），不再用裸子串 `s in quote`。
 - **第二次蓝军失败不丢旗标**：首次蓝军复核失败保持旧语义（`triggered=false`、`resolved=true`）；复评（≤1 次，不触发第三次）若失败，保留 `reflection.triggered=true`、`resolved=false`、`reflection_unresolved=true`、`re_evaluated=true`，并把 `blue_team_failed:*` 与 `reflection_unresolved` 同时写入 `evidence_flags`、`match_report.flags`、落库 `report_json` 与 API 视图，四处一致，路由 `hr_gate`。
 - **矛盾检测与跨轮记忆**：面试中记录 `claims_to_verify` 与前后矛盾，后续追问引用原话，报告里每条风险都能追到轮次与原文。
 - **HR 决策飞轮**：HR 的通过 / 驳回 / 淘汰与理由（驳回仅场景一）写入 `decision_feedback`（待定仅记入 `hr_decisions` 并保持挂起，不写反馈；通过 / 驳回 / 淘汰的反馈按决策幂等键幂等写入并透传 `operator`）；后续相似岗位的判定可参考历史决策的**校准示例**（不改 rubric、不改权重）；看板展示 HR–AI 一致率、题质量分（采用率 / 区分度 / 使用次数）、Prompt 版本对比。
@@ -364,7 +364,7 @@ total           = min(100, base_100 + education_bonus)
 > **fresh-eval 修复口径（task-14，候选待独立复评）**：
 > - **CLI 跟随 `LLM_MODE`**：`demo` / `screen` / `interview` 统一经 `create_provider_from_settings`（优先 `LLM_MODE` 配置）选择 Provider；`mock` 使用 `MockProvider`，`real` 使用真实 OpenAI 兼容 Provider（缺 `LLM_API_KEY` 等配置时中文报错、非零退出，禁止静默回退 Mock）；`summary.mode`、`step_runs.mode`、`MatchReport.mode` / `QuestionSet.mode` / 面试报告 meta 均取 `provider.mode.value`（不再硬编码 `mock`）；确定性节点与图节点统一记录同一 `provider.mode`，不混写。
 > - **并发与错误口径**：同申请筛选/决策在单进程事件循环内通过 `ScreeningEngine.run_guard(application_id, run_version)` + `BusinessStore._write_lock` 串行化（见「HR 人工门规则」），`save_question_set` 捕获 `IntegrityError` 回滚重读（同内容幂等/异内容 `QuestionSetImmutableError` → API 409）；未处理异常 500 固定 `INTERNAL_ERROR` 文案 + `trace_id`，内部异常细节只进日志。
-> - **API 幂等与校验**：`POST /api/resumes` 先后缀白名单与流式 20MB 限长再去重解析；`POST /api/interviews/{id}/answers` 的 `turn_no` 可省略，紧邻同文重放幂等；`/api/health` 增 `rag` 状态段；`GET /api/screenings/{id}/report` 与题单摘要带 `rag_status`（降级/模型来源可观察）。`validate_question_set` 重算 gap 覆盖并拦截跨轮重复题干；蓝军复评失败保留 `blue_team_failed:*` 与 `reflection_unresolved` 双旗标。测试：`tests/test_fresh_eval_fixes.py`（34 项）+ `tests/test_fresh_eval_api_concurrency.py`（7 项并发/幂等）。
+> - **API 幂等与校验**：`POST /api/resumes` 先后缀白名单与流式 20MB 限长再去重解析；`POST /api/interviews/{id}/answers` 的 `turn_no` 可省略，紧邻同文重放幂等；`/api/health` 增 `rag` 状态段；`GET /api/screenings/{id}/report` 与题单摘要带 `rag_status`（降级/模型来源可观察）。`validate_question_set` 重算 gap 覆盖并拦截跨轮重复题干；蓝军复评失败保留 `blue_team_failed:*` 与 `reflection_unresolved` 双旗标。测试：`tests/test_fresh_eval_fixes.py`（51 项）+ `tests/test_fresh_eval_api_concurrency.py`（7 项并发/幂等）；全量 571 passed。
 
 ### M1 已落地 API 路由（已签收，`m1-accepted` → `dc7c445`）
 

@@ -1334,12 +1334,22 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         rag_status = dict(state.get("rag_status") or qs.rag_status or {})
         if rag_status:
             qs.rag_status = rag_status
+        # F-07 F3：补题轮把上一轮题单题干传给 validator，代码层拦截“原样照抄旧题”；
+        # round 0 不传旧题单，首轮不受跨轮判重约束。
+        prev_stems: list[str] = []
+        if round_no > 0:
+            prev_stems = [
+                str(q.get("question") or "")
+                for q in ((state.get("previous_question_set") or {}).get("questions") or [])
+                if isinstance(q, dict) and str(q.get("question") or "").strip()
+            ]
         result = validate_question_set(
             qs,
             job,
             _validator_cfg(bundle),  # 校验规则配置（最少题数、覆盖要求等）
             required_gaps=state.get("required_gaps") or [],  # 必须覆盖的短板
             known_evidence_ids=set(state.get("evidence_ids") or []),  # 允许引用的证据 id 白名单
+            previous_questions=prev_stems,
         )
         if result.passed:
             # 校验通过：去锁版节点（锁版后题单只读，进入终态）

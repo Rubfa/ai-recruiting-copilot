@@ -502,6 +502,9 @@ def _build_questions(inp: dict[str, Any]) -> list[dict[str, Any]]:
         question = (
             f"请围绕【{topics}】结合你在「{title}」相关经历，具体谈谈在「{angle}」上的做法、判断依据与最终结果。"
         )
+        if round_no > 0:
+            # F-07：补题轮整份重出且不得与上一轮题干完全相同；Mock 用轮次后缀体现“重新命题”。
+            question = f"{question}（补题第{round_no}轮）"
         ev_refs = [evidence_ids[i % len(evidence_ids)]] if evidence_ids else []
         resume_refs = evidence_ids[:3]
         category = QUESTION_CATEGORIES[i % len(QUESTION_CATEGORIES)]

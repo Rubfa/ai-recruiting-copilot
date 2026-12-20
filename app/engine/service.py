@@ -180,6 +180,10 @@ class ScreeningEngine:
                 self.store = None
         self._saver = None
         self._graph = None
+        # C-02 锁表生命周期：close() 不获取任何 run_guard 锁，直接清空条目引用，
+        # 因此不会被仍持有锁的协程阻塞；等待中的旧协程继续使用自己持有的 entry，
+        # 不会卡死。清空后锁表不随申请数无界增长（单进程事件循环内有效）。
+        self._run_guards.clear()
 
     @asynccontextmanager
     async def run_guard(self, application_id: str, run_version: int = 1):

@@ -283,20 +283,58 @@ def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
     return bool(ranks) and max(ranks) == expected
 
 
-# 年限语义绑定：数字必须紧邻“年”，且后接经验/工作等语境词；年份（如 2013年本科）不算年限。
+# 年限语义绑定：数字（阿拉伯数字或常见中文数字，如 三/十五/二十五/两）必须紧邻“年”，
+# 且后接经验/工作等语境词；年份（如 2013年本科、二〇一三年毕业）不算年限。
 _YEARS_MENTION_RE = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?)\s*年\s*"
+    r"(?<![\d.])((?:\d+(?:\.\d+)?)|[零〇一二两三四五六七八九十]+)\s*年\s*"
     r"(?=(?:以上|及以上|工作经验|工作经历|开发经验|从业经验|实践经验|经验|工作|开发|从业|实践|经历))"
 )
 _FRESH_GRADUATE_RE = re.compile(r"应届|无工作经验|无经验|零经验")
+# 中文数字字符表（仅覆盖年限常见写法：一~九十九 + 两 + 零/〇）
+_CN_DIGITS: dict[str, int] = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+
+
+def _parse_cn_number(token: str) -> float | None:
+    """解析常见中文数字（一~九十九、两、零）；非法写法返回 None（宁可不命中也不误判）。"""
+    text = str(token or "").strip()
+    if not text:
+        return None
+    if "十" in text:
+        if text.count("十") != 1:
+            return None
+        left, right = text.split("十", 1)
+        if len(left) > 1 or len(right) > 1:
+            return None
+        if left and left not in _CN_DIGITS:
+            return None
+        if right and right not in _CN_DIGITS:
+            return None
+        tens = _CN_DIGITS[left] if left else 1
+        ones = _CN_DIGITS[right] if right else 0
+        if tens == 0 or (left and left in ("零", "〇")):
+            return None
+        return float(tens * 10 + ones)
+    if len(text) == 1 and text in _CN_DIGITS:
+        # 单字“零/〇”可作为 0 年，但仅在带经验语境（如“零年经验”）时才会被正则捕获
+        return float(_CN_DIGITS[text])
+    return None
 
 
 def _years_mentions(quote: str) -> list[float]:
-    """从 quote 抽取带经验语境的年限数字（排除毕业年份、日期区间等裸年份 token）。"""
+    """从 quote 抽取带经验语境的年限数字（支持阿拉伯数字与常见中文数字，排除毕业年份）。"""
     values: list[float] = []
     for match in _YEARS_MENTION_RE.finditer(str(quote or "")):
+        token = str(match.group(1) or "").strip()
         try:
-            values.append(float(match.group(1)))
+            if any(ch.isdigit() for ch in token):
+                values.append(float(token))
+            else:
+                parsed = _parse_cn_number(token)
+                if parsed is not None:
+                    values.append(parsed)
         except (TypeError, ValueError):
             continue
     return values
@@ -306,7 +344,8 @@ def _years_quote_matches(years: float, quote: str) -> bool:
     """年限字段语义绑定：quote 必须含与 years 语义匹配的年限表达（防跨字段/年份误判）。
 
     - 0 年：仅「应届/无经验/零经验」或“0年+经验语境”命中；不因 2020 年中的 0 命中；
-    - 正数：仅带经验语境且数值相等的“N年”表达命中；15年/10年/2.5年 不误命中 5/1/2。
+    - 正数：仅带经验语境且数值相等的“N年”表达命中（阿拉伯数字或中文数字，如 5/五/十五/二十五/两）；
+      15年/十五年/10年/2.5年 不误命中 5/1/2。
     """
     text = str(quote or "")
     target = float(years)
