@@ -25,8 +25,8 @@
 > [!IMPORTANT]
 > **2026-12-20：M0-A 已签收（35/35 条 P0 通过，evaluator 窄复核通过）；M1 已签收（`m1-accepted` → `dc7c445`，依据 `docs/reviews/m1-review-003.md` + `docs/reviews/m1-signoff-001.md`，P0=0）；M2 已签收（`m2-accepted` → `9b33759`，代码基线 `m2-candidate-3` → `8b8166a`，依据 `docs/reviews/m2-review-003.md` + `docs/reviews/m2-signoff-001.md`，P0 36/36、全量 471 tests、冻结变异 16/16 KILLED；旧标签 `m2-candidate` → `9cbc448`、`m2-candidate-2` → `bda90c0`）；**M3 已内部签收（`m3-accepted` → 签收文档提交；代码基线 `m3-candidate-2` → `56201d2`；evaluator 窄复评 `docs/reviews/m3-review-002.md` 通过 P0 38/38；按用户 m01731 指令暂停于 M4 之前，待用户验收）**；M4–M5 未开始。**
 > M0 已落地并可实测：`app/` 领域契约与配置加载、两条 LangGraph 图结构（场景一 12 主节点 + 4 辅助节点，驳回走乐观锁新开 `run_version` 新 thread、旧版本只读；场景二 12 节点）、SkillRegistry + JSON manifest 驱动注册（7 个 Skill，manifest.json + JSON Schema）、MockProvider、SQLite 业务库 18 张表 DDL 与约束（17 张冻结表 + `screening_runs` 运行态表）、配置三级缓存 L1 + L2 Redis + L3（L2 真实 Redis 客户端已接入；未配置/不可用时显式 NullCache 降级）、`scripts/config_sync.py`、`scripts/validate_golden.py`、金标 3 JD × 36 份合成简历（`tests/fixtures/golden/`）以及 `python -m app.cli demo` 演示命令。
-> M1 已落地并签收（`m1-accepted`）：解析器（PDF/DOCX/MD/TXT + 注入检测 + `llm_redacted_text` PII 脱敏视图）、对象存储适配器（MinIO S3 兼容 + 显式本地回退）、真实 OpenAI 兼容 LLM Provider（`httpx` 注入、JSON 修复 ≤2、schema 校验、失败显式报错不静默回退 Mock）、`prompts/` 模板加载器（front-matter 版本 + Jinja2 真实中文初稿，M1 已接入 6 个场景一模板：4 个 Skill 模板 + 2 个辅助模板）、证据回验接入脱敏视图（回验切片仍用 `parsed_text` 偏移）、RAG Spike 适配器（Milvus REST 优先、失败显式回退本地种子题库；`config/seed_questions.yaml`；面试鸭参考源默认关闭）、FastAPI 路由（health / jobs / resumes / screenings / decisions / question-sets + 统一错误信封与 `trace_id`）、节点级 `step_runs` 审计（每个图节点幂等 upsert，记录真实 `prompt_version`/`prompt_hash`/`mode` 与请求 `trace_id`，PII 只入摘要/哈希）、`MatchReport` / `QuestionSet` JSON 写入 `prompt_version`/`prompt_hash`/`model`/`mode`、`app.cli screen`（1 JD × 3 简历端到端）、`scripts/seed_demo.py`、`docker-compose.yml`（本地编排 Milvus 2.6.7 + MinIO + Redis；MinIO 使用可拉取的 `bitnamilegacy/minio:latest` 镜像，宿主机端口 19000/19001；Redis 6379），以及对应测试资产文件。
-> 环境实测记录（2026-12-19，开发环境自测，不构成独立验收证据）：DeepSeek 真实 LLM 最小连通检查在 Lead 本地曾通过（`mode=real`、`model=deepseek-flash`）；evaluator 独立探针受 `.env` 安全策略限制，记为**未验收**。本地 Milvus 2.6.7 容器（`recruit-milvus`，19530 端口，嵌入式 etcd + 本地存储；适配器完成建集合、10 条种子索引与检索自测 3 命中）、MinIO 容器（`recruit-minio`，19000/19001，bucket `recruiting`；`MinioObjectStore` 自测 `put/get/exists`）、Redis 容器（`recruit-redis`，6379；PING 与 SET/GET）同属开发环境自测，本轮验收未独立复测，记为**未验收**。
+> M1 已落地并签收（`m1-accepted`）：解析器（PDF/DOCX/MD/TXT + 注入检测 + `llm_redacted_text` PII 脱敏视图）、对象存储适配器（MinIO S3 兼容 + 显式本地回退）、真实 OpenAI 兼容 LLM Provider（`httpx` 注入、JSON 修复 ≤2、schema 校验、失败显式报错不静默回退 Mock）、`prompts/` 模板加载器（front-matter 版本 + Jinja2 真实中文初稿，M1 已接入 6 个场景一模板：4 个 Skill 模板 + 2 个辅助模板）、证据回验接入脱敏视图（回验切片仍用 `parsed_text` 偏移）、RAG 检索适配器（`app/services/knowledge.py`：BGE-M3 1024 维稠密 + 进程内稀疏权重 + RRF k=60 + BGE-Reranker-Large 重排 + 断崖 TopK，Milvus REST 仅存稠密向量与元数据；未配置/加载失败/不可用时显式降级为哈希 64 维 + 确定性公式重排，`degraded=true` 与原因可见；本地种子题库 `config/seed_questions.yaml`；面试鸭参考源默认关闭）、FastAPI 路由（health / jobs / resumes / screenings / decisions / question-sets + 统一错误信封与 `trace_id`）、节点级 `step_runs` 审计（每个图节点幂等 upsert，记录真实 `prompt_version`/`prompt_hash`/`mode` 与请求 `trace_id`，PII 只入摘要/哈希）、`MatchReport` / `QuestionSet` JSON 写入 `prompt_version`/`prompt_hash`/`model`/`mode`、`app.cli screen`（1 JD × 3 简历端到端）、`scripts/seed_demo.py`、`docker-compose.yml`（本地编排 Milvus 2.6.7 + MinIO + Redis；MinIO 使用可拉取的 `bitnamilegacy/minio:latest` 镜像，宿主机端口 19000/19001；Redis 6379），以及对应测试资产文件。
+> 环境实测记录（2026-12-19，开发环境自测，不构成独立验收证据）：DeepSeek 真实 LLM 最小连通检查在 Lead 本地曾通过（`mode=real`、`model=deepseek-flash`）；evaluator 独立探针受 `.env` 安全策略限制，记为**未验收**。本地 Milvus 2.6.7 容器（`recruit-milvus`，19530 端口，嵌入式 etcd + 本地存储；适配器完成建集合、10 条种子索引与检索自测 3 命中；task-13 真实 BGE-M3 / BGE-Reranker-Large 本地 CPU 探针 + Milvus 1024 维重建、RRF + 重排 + 断崖检索 3 命中，证据见 `docs/assets/m3/task13-rag-real-smoke.json`，属开发环境自测、不构成独立验收）、MinIO 容器（`recruit-minio`，19000/19001，bucket `recruiting`；`MinioObjectStore` 自测 `put/get/exists`）、Redis 容器（`recruit-redis`，6379；PING 与 SET/GET）同属开发环境自测，本轮验收未独立复测，记为**未验收**。
 > 未实现 / 未验收：M3 已内部签收（`m3-accepted` 附注标签 → 含 `docs/reviews/m3-signoff-001.md` 的签收文档提交；代码基线 `m3-candidate-2` → `56201d2`；evaluator 窄复评 `docs/reviews/m3-review-002.md` 通过、P0 38/38；**按用户 m01731 指令暂停于 M4 之前，待用户验收**）、M4–M5 功能、飞书 Bot、`make eval` 真实评测数字、Demo 录屏视频、真实 LLM / 真实外部服务（Milvus/MinIO/Redis）的 M2/M3 独立验收、真实用户可用性调研。M2 已签收（`m2-accepted` → `9b33759`；代码基线 `m2-candidate-3` → `8b8166a`；P0 36/36、471 tests、变异 16/16）：人设 E 方案（`config/interview_core.md`、3 个白名单角色包、确定性装配器与 `core:interview` / `persona:<id>` 配置项）；配置 bundle（5 个面试 Prompt 模板 `prompts/interview_*.jinja2`，`bundle:persona:<id>` = `core:interview` + `persona:<id>` + `settings:global` + 5 个 Prompt 的版本+真实 sha256，Prompt 不写入 `config_items`，模板变化时 L1/L2 缓存 bundle 失效回源；人设资产默认不进 `make config-sync`，显式用 `python scripts/config_sync.py --with-personas`）；场景二 4 个 Skill（`analyze-answer` / `plan-turn` / `compose-reply` / `evaluate-answer`，位于 `app/skills/manifests_scenario2/`，JSON manifest + SKILL.md + 外部 `prompts/interview_*.jinja2`；判断类 3 个 Skill 不接收人设字段，仅 `compose-reply` 注入锁定人设；Mock 输入感知；证据回验失败降级未充分考察）；`InterviewGraph` 运行时闭环（12 节点 / 2 处 interrupt 冻结契约不变，`runtime=None` 时保留 M0 确定性骨架）、`InterviewService`、`/api/interviews` API/SSE、CLI `interview`、`step_runs` 面试审计与 M2 测试；**M2 已签收（`m2-accepted` → `9b33759`）**。5 个面试 Prompt 模板中 `prompts/interview_report.jinja2` 为**预留模板**（已纳入 `bundle:persona:<id>` 版本+sha256 与模板加载/渲染校验，但当前终评报告由确定性代码聚合生成，不调用该模板渲染；报告的 `prompt_meta` 记录实际生效的 persona / evaluate / compose Prompt 元数据）。Redis L2 真实客户端已接入并有单元测试与开发环境本地自测（跨实例命中、TTL 30 天 + jitter，未配置/连接失败显式降级 `NullCache`，详见 `tests/test_redis_cache.py`），仍待验收。本 README 中尚无可执行证据的命令与指标一律按「**未验收**」对待，不构成已完成声明。
 
 | 项 | 状态 |
@@ -207,7 +207,7 @@ flowchart TB
 
     subgraph SKILLS["④ 能力层：Skill Registry（版本化 · schema 约束 · 不传控制流）"]
         K1["场景一 4 Skill<br/>ingest-parse · extract-profile · match-score · question-gen"]
-        K2["kb-search 共享检索<br/>hybrid + RRF k=60 + BGE-Reranker + 断崖 TopK"]
+        K2["kb-search 共享检索<br/>BGE-M3 稠密+稀疏（进程内） + RRF k=60<br/>BGE-Reranker-Large + 断崖 TopK"]
         K3["场景二 Skill<br/>analyze-answer · plan-turn · compose-reply（唯一读人设）· evaluate-answer"]
         KV["确定性代码节点/服务（不入 Registry）<br/>evidence_verify · aggregate_score · validate_turn_plan · lock_question_set"]
     end
@@ -220,7 +220,7 @@ flowchart TB
 
     subgraph MODELS["⑥ RAG 与模型层（只召回 + 引用，不产出结论、不参与评分）"]
         LLM["LLM Provider<br/>OpenAI 兼容（DeepSeek / Qwen / Kimi / OpenAI）+ Mock 兜底"]
-        EMB["BGE-M3 稠密+稀疏双索引 · RRF k=60<br/>BGE-Reranker-Large · 断崖 TopK"]
+        EMB["BGE-M3 1024 维稠密（Milvus）+ 稀疏权重（进程内镜像）· RRF k=60<br/>BGE-Reranker-Large 重排 · 断崖 TopK<br/>不可用时显式降级：哈希 64 维 + 公式重排"]
         VDB["Milvus 2.x（可重建向量索引）<br/>MinIO（原件 / 解析件 / 图片回填）"]
         MSY["面试鸭 A 方案：只读参考源<br/>标题/标签/难度/链接 · 默认关闭 · 不搬题、不取题解"]
     end
@@ -284,7 +284,7 @@ flowchart TB
 | 业务真源 | SQLite（可切 MySQL） | 文档/岗位/候选人/证据/匹配报告/题单/面试/报告/决策/step_runs |
 | 对象存储 | MinIO | 原文件、解析 Markdown、图片 VLM 回填产物；sha256 幂等 |
 | 配置缓存（三级） | L1 进程内 LRU → L2 Redis（仅配置；配置 REDIS_URL 才启用，优先级高于 settings.yaml cache.l2.enabled；未配置或不可用显式 NullCache 降级）→ L3 SQLite `config_items` | 配置读多写少；运行开始冻结 `ConfigSnapshot`；Redis 不存业务真源；详见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)（M0 已实现 L1 + L3 + `config-sync` 写库后失效；M1 已接入真实 L2 Redis 客户端，保留 `NullCache(l2=disabled)` 显式降级与失效测试；**L2 Redis 仍待验收**） |
-| 向量库 | Milvus 2.x（BGE-M3 + BGE-Reranker-Large） | 复用前序校园 RAG 链路：稠密+稀疏双索引、`hybrid_search`、RRF k=60、重排、断崖 TopK；不可用时回退 Chroma 本地适配器 |
+| 向量库 | Milvus 2.x（BGE-M3 稠密 1024 维 + 进程内稀疏权重 + BGE-Reranker-Large） | 稠密向量与元数据存 Milvus；稀疏权重在进程内镜像计算，融合用 RRF k=60，BGE-Reranker-Large sigmoid 重排、断崖 TopK；不调用 Milvus 服务端 `hybrid_search`，无 Chroma；未配置/加载失败/不可用时显式降级为哈希 64 维 + 确定性公式重排（`degraded=true` 与原因可见）；维度不符仅自动重建本应用集合 |
 | 模型 | OpenAI 兼容 LLM + Mock 兜底 | 无 Key 可跑；Embedding / Rerank 本地模型可配置路径 |
 | 渠道 | 飞书 Bot（`lark-oapi` 长连接 / 事件回调） | Web 上传为必达兜底；未配置飞书时自动关闭且不影响主流程 |
 | 角色运行时（E 方案） | 角色白名单 3 角色：`strict_tech_director` / `friendly_hr` / `structured_hiring_manager` | 每个角色一份 Profile（`interview_core.md` + `persona.md` + `methodology.md`）；编译一份 InterviewGraph，每场独立 `thread_id`；锁 `persona_id/version/prompt_hash`；人设只进 `compose_reply` |
@@ -340,7 +340,7 @@ total           = min(100, base_100 + education_bonus)
 | 面试中人设污染判断 / 上下文串味 | E 方案：白名单角色、`persona_locked`、一会话一角色、人格只进 `compose_reply`、判断 Skill 不读人设 | `tests/test_persona_isolation.py`、未知角色被拒测试 |
 | 面试节奏失控 / 越界提问 | 代码 validator 校验题号、动作白名单、追问预算与轮次上限；非法计划回退确定性策略 | `tests/test_turn_validator.py` |
 | 解析失败 / 扫描件 / 空文件 | 明确的 `parse_status` 与错误码（如“该 PDF 无文本层，可能为扫描件”），不丢数据、不误评分 | 异常样本测试 + `step_runs` |
-| 无 LLM Key / Milvus 不可用 | 无 Key 自动走 Mock 并显式标识；Milvus 不可用时适配器回退 Chroma 本地目录（检索能力降级但主线不崩，错误可见） | `make eval` Mock 报告、回退 smoke |
+| 无 LLM Key / Milvus 不可用 | 无 Key 自动走 Mock 并显式标识；Milvus 不可用/未配置/模型加载失败时适配器回退哈希 64 维向量 + 确定性公式重排（检索能力降级但主线不崩，`embedding_backend=hash`、`reranker_backend=hash`、`degraded=true` 与原因可见） | `make eval` Mock 报告、回退 smoke |
 | 飞书事件重复 / 处理超时 | 3 秒内 ACK + 异步任务；`source_channel + message_id + file_key + sha256` 幂等去重；Web 上传必达 | 重复事件幂等测试、飞书联调记录 |
 
 ## 创新与飞轮
@@ -468,7 +468,7 @@ cd web && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run e2e
 
 - Python 3.12（推荐 `uv` 管理）
 - Node.js 20+（仅前端；本机实测 Node v25.8.0 / npm 11.11.0）
-- Docker Desktop（用于 `docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379；不可用时走 Chroma / 本地文件回退适配器，Redis 缺省则关闭 L2 并显式记录）
+- Docker Desktop（用于 `docker-compose.yml`：Milvus 2.6.7 + MinIO 19000/19001 + Redis 6379；未配置/不可用时回退哈希 64 维向量 + 确定性公式重排并显式标注降级原因，Redis 缺省则关闭 L2 并显式记录）
 - 可选：LLM API Key（OpenAI 兼容：DeepSeek / Qwen / Kimi / OpenAI 等）；**无 Key 默认 Mock 模式**
 
 ### 三步启动（目标）
@@ -608,7 +608,7 @@ AI_ meeting/
 - **AI 不自动决定录用**：除学历门槛（`degree_rank < JD.min_degree` 由代码淘汰）外，推进/待定/淘汰均由 HR 决策并留存理由；缺学历信息/无法判定一律转人工。
 - **公平与隐私**：受保护属性（性别/年龄/地域/院校等）不进入评分；简历材料仅用于本次评估；候选人可要求人工复核；参考模型输出不是对「人」的客观度量。
 - **题库来源**：面试鸭仅作**出题参考源**（官方搜索 / MCP 只取标题、标签、难度、链接，不取题解、不搬运题库内容；生成结果必须改写并附 `source_question_id / source_question_url`），默认关闭；离线使用本地种子/自研题；不保证第三方接口长期可用。
-- **检索回退不是等价**：默认 Milvus + MinIO（BGE-M3 双索引 + hybrid + RRF + Rerank + 断崖）；权重提前下载，演示现场零下载；D1 Spike 时间盒 ≤60 分钟，不通过或运行期 Milvus 不可用时回退 Chroma/种子题库本地适配器，检索能力降级但主线可用、错误可见。
+- **检索回退不是等价**：默认 Milvus + MinIO（BGE-M3 1024 维稠密 + 进程内稀疏权重 + RRF k=60 + BGE-Reranker-Large 重排 + 断崖 TopK）；权重提前下载，演示现场零下载；D1 Spike 时间盒 ≤60 分钟，不通过或运行期 Milvus 不可用时回退哈希 64 维向量 + 确定性公式重排（`degraded=true` 与原因可见），检索能力降级但主线可用、错误可见。
 - **飞书接入为可选模块**：需要飞书应用凭证与发布版本；不配置时 Web 上传全流程可用；长连接失败时需事件回调 + 公网穿透。
 - **无多租户 / 无 SSO**：仅演示级权限与本地使用；不接入企业真实员工数据。
 - **评测数据集有限**：金标集为手写合成样本（3 JD × 10–15 份简历，另留 2–3 份 held-out 仅最终回归），阈值与权重为 v0.1 建议值，需黄金集校准；Mock 模式输出不得冒充真实模型效果。

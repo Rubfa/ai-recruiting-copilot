@@ -1,0 +1,401 @@
+{
+  "task": "task-13",
+  "generated_at": "2026-12-20T02:18:29.887351+00:00",
+  "host": {
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.12.11",
+    "torch": "2.16.0+cpu",
+    "cuda_available": false
+  },
+  "inputs": {
+    "m3_path": "D:/ai_models/modelscope_cache/models/BAAI--bge-m3/snapshots/master",
+    "reranker_path": "D:/ai_models/modelscope_cache/models/BAAI--bge-reranker-large/snapshots/master",
+    "device": "cpu",
+    "milvus_uri": "http://localhost:19530",
+    "collection": "recruit_knowledge_v1",
+    "top_k": 5,
+    "query": "LangGraph 多步 Agent 工作流如何编排与恢复？",
+    "seed_chunks": 10
+  },
+  "legacy_baseline": {
+    "purpose": "用旧哈希 64 维路径重建旧基线集合（仅配置集合），验证真实 BGE 路径自动 64→1024 重建",
+    "info": {
+      "backend": "milvus",
+      "fallback": false,
+      "degraded": true,
+      "fallback_reason": "未配置 BGE_M3_MODEL_PATH / BGE_RERANKER_PATH，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）",
+      "collection": "recruit_knowledge_v1",
+      "indexed_count": 10,
+      "mianshiya_enabled": false,
+      "embedding_backend": "hash",
+      "reranker_backend": "hash"
+    },
+    "search_backend": "milvus",
+    "search_embedding_backend": "hash",
+    "search_reranker_backend": "hash",
+    "collection_state": {
+      "exists": true,
+      "dim": 64,
+      "row_count": 10,
+      "list_collections": [
+        "recruit_knowledge_v1"
+      ]
+    },
+    "elapsed_ms": 2322.65
+  },
+  "models": {
+    "bge_m3": {
+      "path": "D:\\ai_models\\modelscope_cache\\models\\BAAI--bge-m3\\snapshots\\master",
+      "weights_file": "pytorch_model.bin",
+      "weights_bytes": 2271145830,
+      "backend": "bge-m3",
+      "dim": 1024,
+      "load_ms": 15943.08
+    },
+    "reranker": {
+      "path": "D:\\ai_models\\modelscope_cache\\models\\BAAI--bge-reranker-large\\snapshots\\master",
+      "weights_file": "model.safetensors",
+      "weights_bytes": 2239618772,
+      "backend": "bge-reranker-large",
+      "load_ms": 15943.08
+    }
+  },
+  "collection": {
+    "before": {
+      "exists": true,
+      "dim": 64,
+      "row_count": 10,
+      "list_collections": [
+        "recruit_knowledge_v1"
+      ]
+    },
+    "after_build": {
+      "exists": true,
+      "dim": 1024,
+      "row_count": 10,
+      "list_collections": [
+        "recruit_knowledge_v1"
+      ]
+    },
+    "after_search": {
+      "exists": true,
+      "dim": 1024,
+      "row_count": 10,
+      "list_collections": [
+        "recruit_knowledge_v1"
+      ]
+    },
+    "collection_action": "recreated",
+    "dim_before": 64,
+    "dim_after": 1024,
+    "build_ms": 8918.05
+  },
+  "store_info": {
+    "backend": "milvus",
+    "fallback": false,
+    "degraded": false,
+    "fallback_reason": "",
+    "collection": "recruit_knowledge_v1",
+    "indexed_count": 10,
+    "mianshiya_enabled": false,
+    "embedding_backend": "bge-m3",
+    "reranker_backend": "bge-reranker-large"
+  },
+  "timings_ms": {
+    "model_load": 15943.08,
+    "build_and_index": 8918.05,
+    "search_total": 7075.97,
+    "embed_documents_total": 7469.39,
+    "embed_query_total": 236.71,
+    "rerank_total": 6780.79
+  },
+  "counters": {
+    "embedder_encode_calls": 2,
+    "embedder_cache_hits": 21,
+    "embedder_doc_calls": 3,
+    "embedder_doc_texts": 30,
+    "embedder_query_calls": 2,
+    "reranker_score_calls": 1,
+    "reranker_pairs": 10,
+    "reranker_timed_calls": 1,
+    "reranker_timed_pairs": 10
+  },
+  "store_dim": 1024,
+  "search": {
+    "backend": "milvus",
+    "degraded": false,
+    "degraded_reason": "",
+    "embedding_backend": "bge-m3",
+    "reranker_backend": "bge-reranker-large",
+    "cliff": {
+      "cutoff_at": 3,
+      "reason": "断崖截断：第 3 名与第 4 名 gap=0.0012，rel=64.3%（阈值 abs_gap=0.5 或 rel_gap=25%），保留前 3 条",
+      "rrf_k": 60,
+      "weights": {
+        "dense": 0.5,
+        "sparse": 0.5
+      },
+      "candidate_count": 10,
+      "kept": 3,
+      "rerank_backend": "bge-reranker-large"
+    },
+    "hits_count": 3,
+    "hits": [
+      {
+        "chunk_id": "seed:seed-s05",
+        "doc_id": "doc:seed-s05",
+        "text_preview": "在 LangGraph 中，StateGraph 的状态更新与 interrupt/resume 机制如何配合实现人工审批门？请说明持久化检查点为什么必不可少。",
+        "score": 0.01778,
+        "rerank_score": 0.01778,
+        "rerank_mode": "bge-reranker-large",
+        "dense_score": 0.592295,
+        "sparse_score": 0.176402
+      },
+      {
+        "chunk_id": "seed:seed-s06",
+        "doc_id": "doc:seed-s06",
+        "text_preview": "请设计一个 RAG 检索链路：如何组合稠密检索、稀疏检索、RRF 融合与断崖截断？并说明如何防止检索结果把生成模型带偏。\n考察点：双路召回与加权 RRF；断崖截",
+        "score": 0.004884,
+        "rerank_score": 0.004884,
+        "rerank_mode": "bge-reranker-large",
+        "dense_score": 0.516648,
+        "sparse_score": 0.038078
+      },
+      {
+        "chunk_id": "seed:seed-s10",
+        "doc_id": "doc:seed-s10",
+        "text_preview": "请描述一次你主导的前后端联调与性能优化：如何定位瓶颈、制定灰度验证方案，并量化优化效果？\n考察点：瓶颈定位与证据链；灰度验证与回滚方案；优化效果的量化指标\n参考",
+        "score": 0.001881,
+        "rerank_score": 0.001881,
+        "rerank_mode": "bge-reranker-large",
+        "dense_score": 0.464902,
+        "sparse_score": 0.017492
+      }
+    ],
+    "store_dim": 1024
+  },
+  "negative_cases": [
+    {
+      "case": "no_bge_configured",
+      "elapsed_ms": 36.34,
+      "info": {
+        "backend": "local_seed",
+        "fallback": true,
+        "degraded": true,
+        "fallback_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；未配置 BGE_M3_MODEL_PATH / BGE_RERANKER_PATH，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）",
+        "collection": "recruit_knowledge_v1",
+        "indexed_count": 10,
+        "mianshiya_enabled": false,
+        "embedding_backend": "hash",
+        "reranker_backend": "hash"
+      },
+      "local_dim": 64,
+      "result": {
+        "backend": "local_seed",
+        "degraded": true,
+        "degraded_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；未配置 BGE_M3_MODEL_PATH / BGE_RERANKER_PATH，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）",
+        "embedding_backend": "hash",
+        "reranker_backend": "hash",
+        "cliff": {
+          "cutoff_at": null,
+          "reason": "无断崖，保留上限内全部",
+          "rrf_k": 60,
+          "weights": {
+            "dense": 0.5,
+            "sparse": 0.5
+          },
+          "candidate_count": 10,
+          "kept": 10,
+          "rerank_backend": "hash"
+        },
+        "hits_count": 3,
+        "hits": [
+          {
+            "chunk_id": "seed:seed-s05",
+            "doc_id": "doc:seed-s05",
+            "text_preview": "在 LangGraph 中，StateGraph 的状态更新与 interrupt/resume 机制如何配合实现人工审批门？请说明持久化检查点为什么必不可少。",
+            "score": 0.883803,
+            "rerank_score": 0.883803,
+            "rerank_mode": "formula",
+            "dense_score": 0.152765,
+            "sparse_score": 0.175581
+          },
+          {
+            "chunk_id": "seed:seed-s08",
+            "doc_id": "doc:seed-s08",
+            "text_preview": "请设计一个高并发简历解析服务：上传接口如何保证幂等？解析失败和超时如何隔离与重试？\n考察点：上传幂等键与重复请求处理；解析失败/超时隔离与重试预算；状态可观测与",
+            "score": 0.871653,
+            "rerank_score": 0.871653,
+            "rerank_mode": "formula",
+            "dense_score": 0.266192,
+            "sparse_score": 0.15
+          },
+          {
+            "chunk_id": "seed:seed-s07",
+            "doc_id": "doc:seed-s07",
+            "text_preview": "请结合你参与过的项目，说明如何用 SQL 窗口函数分析留存或漏斗转化，并验证统计口径的准确性。\n考察点：窗口函数分区与排序逻辑；留存/漏斗口径定义；结果校验与回",
+            "score": 0.859846,
+            "rerank_score": 0.859846,
+            "rerank_mode": "formula",
+            "dense_score": 0.366982,
+            "sparse_score": 0.084591
+          }
+        ],
+        "store_dim": 64
+      },
+      "check_passed": true
+    },
+    {
+      "case": "model_path_missing",
+      "elapsed_ms": 33.34,
+      "info": {
+        "backend": "local_seed",
+        "fallback": true,
+        "degraded": true,
+        "fallback_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；BGE 模型加载失败，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）: RagModelError: BGE-M3 模型路径不存在: D:\\PythonProject\\AI_ meeting\\data\\no-such-bge-m3",
+        "collection": "recruit_knowledge_v1",
+        "indexed_count": 10,
+        "mianshiya_enabled": false,
+        "embedding_backend": "hash",
+        "reranker_backend": "hash"
+      },
+      "local_dim": 64,
+      "result": {
+        "backend": "local_seed",
+        "degraded": true,
+        "degraded_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；BGE 模型加载失败，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）: RagModelError: BGE-M3 模型路径不存在: D:\\PythonProject\\AI_ meeting\\data\\no-such-bge-m3",
+        "embedding_backend": "hash",
+        "reranker_backend": "hash",
+        "cliff": {
+          "cutoff_at": null,
+          "reason": "无断崖，保留上限内全部",
+          "rrf_k": 60,
+          "weights": {
+            "dense": 0.5,
+            "sparse": 0.5
+          },
+          "candidate_count": 10,
+          "kept": 10,
+          "rerank_backend": "hash"
+        },
+        "hits_count": 3,
+        "hits": [
+          {
+            "chunk_id": "seed:seed-s05",
+            "doc_id": "doc:seed-s05",
+            "text_preview": "在 LangGraph 中，StateGraph 的状态更新与 interrupt/resume 机制如何配合实现人工审批门？请说明持久化检查点为什么必不可少。",
+            "score": 0.883803,
+            "rerank_score": 0.883803,
+            "rerank_mode": "formula",
+            "dense_score": 0.152765,
+            "sparse_score": 0.175581
+          },
+          {
+            "chunk_id": "seed:seed-s08",
+            "doc_id": "doc:seed-s08",
+            "text_preview": "请设计一个高并发简历解析服务：上传接口如何保证幂等？解析失败和超时如何隔离与重试？\n考察点：上传幂等键与重复请求处理；解析失败/超时隔离与重试预算；状态可观测与",
+            "score": 0.871653,
+            "rerank_score": 0.871653,
+            "rerank_mode": "formula",
+            "dense_score": 0.266192,
+            "sparse_score": 0.15
+          },
+          {
+            "chunk_id": "seed:seed-s07",
+            "doc_id": "doc:seed-s07",
+            "text_preview": "请结合你参与过的项目，说明如何用 SQL 窗口函数分析留存或漏斗转化，并验证统计口径的准确性。\n考察点：窗口函数分区与排序逻辑；留存/漏斗口径定义；结果校验与回",
+            "score": 0.859846,
+            "rerank_score": 0.859846,
+            "rerank_mode": "formula",
+            "dense_score": 0.366982,
+            "sparse_score": 0.084591
+          }
+        ],
+        "store_dim": 64
+      },
+      "check_passed": true
+    },
+    {
+      "case": "cuda_unavailable",
+      "elapsed_ms": 40.8,
+      "info": {
+        "backend": "local_seed",
+        "fallback": true,
+        "degraded": true,
+        "fallback_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；BGE 模型加载失败，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）: RagModelError: EMBEDDING_DEVICE=cuda 但当前 PyTorch 无可用 CUDA 设备（torch.cuda.is_available()=False）",
+        "collection": "recruit_knowledge_v1",
+        "indexed_count": 10,
+        "mianshiya_enabled": false,
+        "embedding_backend": "hash",
+        "reranker_backend": "hash"
+      },
+      "local_dim": 64,
+      "result": {
+        "backend": "local_seed",
+        "degraded": true,
+        "degraded_reason": "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）；BGE 模型加载失败，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）: RagModelError: EMBEDDING_DEVICE=cuda 但当前 PyTorch 无可用 CUDA 设备（torch.cuda.is_available()=False）",
+        "embedding_backend": "hash",
+        "reranker_backend": "hash",
+        "cliff": {
+          "cutoff_at": null,
+          "reason": "无断崖，保留上限内全部",
+          "rrf_k": 60,
+          "weights": {
+            "dense": 0.5,
+            "sparse": 0.5
+          },
+          "candidate_count": 10,
+          "kept": 10,
+          "rerank_backend": "hash"
+        },
+        "hits_count": 3,
+        "hits": [
+          {
+            "chunk_id": "seed:seed-s05",
+            "doc_id": "doc:seed-s05",
+            "text_preview": "在 LangGraph 中，StateGraph 的状态更新与 interrupt/resume 机制如何配合实现人工审批门？请说明持久化检查点为什么必不可少。",
+            "score": 0.883803,
+            "rerank_score": 0.883803,
+            "rerank_mode": "formula",
+            "dense_score": 0.152765,
+            "sparse_score": 0.175581
+          },
+          {
+            "chunk_id": "seed:seed-s08",
+            "doc_id": "doc:seed-s08",
+            "text_preview": "请设计一个高并发简历解析服务：上传接口如何保证幂等？解析失败和超时如何隔离与重试？\n考察点：上传幂等键与重复请求处理；解析失败/超时隔离与重试预算；状态可观测与",
+            "score": 0.871653,
+            "rerank_score": 0.871653,
+            "rerank_mode": "formula",
+            "dense_score": 0.266192,
+            "sparse_score": 0.15
+          },
+          {
+            "chunk_id": "seed:seed-s07",
+            "doc_id": "doc:seed-s07",
+            "text_preview": "请结合你参与过的项目，说明如何用 SQL 窗口函数分析留存或漏斗转化，并验证统计口径的准确性。\n考察点：窗口函数分区与排序逻辑；留存/漏斗口径定义；结果校验与回",
+            "score": 0.859846,
+            "rerank_score": 0.859846,
+            "rerank_mode": "formula",
+            "dense_score": 0.366982,
+            "sparse_score": 0.084591
+          }
+        ],
+        "store_dim": 64
+      },
+      "check_passed": true
+    }
+  ],
+  "checks": {
+    "negative_cases_explicit_degraded": true,
+    "real_models_loaded": true,
+    "milvus_backend_real": true,
+    "collection_dim_1024": true,
+    "seed_indexed": true,
+    "search_real_bge_not_degraded": true,
+    "hits_reranked_by_real_bge": true,
+    "query_encoded_1024_dim": true,
+    "legacy_64_to_1024_rebuilt": true
+  },
+  "passed": true
+}

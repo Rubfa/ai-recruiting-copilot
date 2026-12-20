@@ -77,6 +77,11 @@ class Settings:
     mianshiya_base_url: str = "https://www.mianshiya.com"
     mianshiya_timeout_seconds: float = 2.0
     mianshiya_max_results: int = 5
+    # ---- task-13：真实 BGE-M3 / BGE-Reranker-Large 本地模型目录（留空则显式降级哈希检索）----
+    # 仅保存本机路径，不进入日志、配置快照或 config_items；设备默认 cpu
+    bge_m3_model_path: str | None = None
+    bge_reranker_path: str | None = None
+    embedding_device: str = "cpu"
 
     @property
     def business_db_path(self) -> Path:
@@ -122,4 +127,7 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         mianshiya_base_url=os.environ.get("MIANSHIYA_BASE_URL") or "https://www.mianshiya.com",
         mianshiya_timeout_seconds=_env_float("MIANSHIYA_TIMEOUT_SECONDS") or 2.0,
         mianshiya_max_results=_env_int("MIANSHIYA_MAX_RESULTS") or 5,
+        bge_m3_model_path=(os.environ.get("BGE_M3_MODEL_PATH") or "").strip() or None,
+        bge_reranker_path=(os.environ.get("BGE_RERANKER_PATH") or "").strip() or None,
+        embedding_device=(os.environ.get("EMBEDDING_DEVICE") or "cpu").strip().lower() or "cpu",
     )

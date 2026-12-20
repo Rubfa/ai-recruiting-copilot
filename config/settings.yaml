@@ -52,3 +52,11 @@ rag:
   weights:
     dense: 0.5
     sparse: 0.5
+  # 真实 BGE 模型路径只来自环境变量 BGE_M3_MODEL_PATH / BGE_RERANKER_PATH / EMBEDDING_DEVICE（不写入本文件/快照）；
+  # 路径未配置、不存在、缺权重、设备不可用或加载失败时显式降级哈希 64 维（embedding_backend=hash, degraded=true）。
+  embedding:
+    backend: "bge-m3"          # 真实路径：BGE-M3 稠密 1024 维 + 稀疏 lexical_weights
+    reranker: "bge-reranker-large"  # 真实路径：sigmoid 0–1 重排分
+    dim: 1024
+    fallback_backend: "hash"   # 降级路径：确定性哈希 64 维 + 公式重排
+    fallback_dim: 64

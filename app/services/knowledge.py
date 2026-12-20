@@ -1,12 +1,17 @@
-"""切片 C：RAG Spike 检索服务（Milvus REST 适配器 + 显式本地种子回退 + 面试鸭可选参考源）。
+"""切片 C：RAG 检索服务（Milvus REST 适配器 + 真实 BGE-M3/BGE-Reranker + 显式哈希降级 + 面试鸭可选参考源）。
 
-口径（docs/MODULE_DESIGN.md Mod-03 / Mod-05 / Q5）：
+口径（docs/MODULE_DESIGN.md Mod-03 / Mod-05 / Q5、docs/reviews/rag-embedding-audit-001.md）：
 - 解析、结构化抽取、匹配评分**不得**经过 RAG；RAG 只服务出题参考（kb-search 共享检索）；
-- 向量库主适配器：Milvus 2.4.x standalone（REST API，稠密向量 ANN + pre-filter）；
-  稀疏词法分在同一进程内由同一份 chunk 镜像计算，两路召回后用 ``rrf_merge`` 加权融合，
-  再做确定性重排与 ``cliff_cutoff`` 断崖截断（复用 ``app.services.retrieval`` 纯函数）；
-- Milvus 不可用 / 未配置 / 初始化失败 → 显式回退本地种子适配器 ``LocalSeedVectorStore``，
-  日志与返回结果均携带 ``degraded=True`` 与可读原因，绝不静默假装等价；
+- 真实路径（``BGE_M3_MODEL_PATH`` + ``BGE_RERANKER_PATH`` 均配置且本机模型可用）：
+  BGE-M3 生成 1024 维 L2 归一化稠密向量 + 稀疏 lexical_weights；BGE-Reranker-Large
+  （sigmoid 0–1 分）对 RRF 融合候选重排；候选数超过断崖阈值时再走 ``cliff_cutoff``；
+- Milvus 2.x standalone（REST API）只存稠密向量（1024 维）+ 标量字段与 doc_json；
+  稀疏词法路在进程内由同一份 chunk 镜像计算（本适配器**不是** Milvus 服务端 hybrid 检索）；
+  集合维度与当前嵌入维度不一致时仅 drop+recreate 本应用集合（``MILVUS_COLLECTION``）；
+- 降级必须显式：未配置路径 / 路径不存在 / 权重缺失 / 设备不可用 / 加载失败 / 未配置 Milvus /
+  Milvus 初始化或检索失败 → 日志与返回结果携带 ``degraded=True``、可读原因，并用
+  ``embedding_backend``（``bge-m3`` 或 ``hash``）与 ``reranker_backend`` 区分真实与降级路径，
+  绝不静默把哈希 64 维路径冒充 BGE-M3；
 - 种子题库（``config/seed_questions.yaml``）必须带 source / version / status，且入库前通过
   与生成题同一套 ``validate_question_set`` 校验；检索只返回 status=published；
 - 面试鸭参考源：默认关闭（``MIANSHIYA_ENABLED=false``）；启用后只取标题/标签/难度/链接，
@@ -20,6 +25,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
+import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
@@ -29,6 +35,14 @@ import yaml
 from app.core.redaction import redact_text
 from app.domain.enums import QuestionSetStatus
 from app.domain.models import JobSpec, Question, QuestionSet
+from app.services.rag_models import (
+    BGE_M3_BACKEND,
+    BGE_M3_DIM,
+    BGE_RERANKER_BACKEND,
+    HASH_BACKEND,
+    HASH_FALLBACK_DIM,
+    load_bge_providers,
+)
 from app.services.retrieval import cliff_cutoff, rrf_merge
 from app.services.validators import validate_question_set
 
@@ -37,7 +51,8 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SEED_PATH = REPO_ROOT / "config" / "seed_questions.yaml"
 DEFAULT_COLLECTION = "recruit_knowledge_v1"
-EMBEDDING_DIM = 64
+# 哈希降级路径维度（旧口径）；真实 BGE-M3 路径维度见 BGE_M3_DIM=1024
+EMBEDDING_DIM = HASH_FALLBACK_DIM
 DEFAULT_RRF_MAX_RESULTS = 10
 DEFAULT_TOP_K = 10
 _MISSING = object()
@@ -127,6 +142,9 @@ class VectorStoreInfo:
     collection: str = ""
     indexed_count: int = 0
     mianshiya_enabled: bool = False
+    # 嵌入/重排后端事实：真实模型为 bge-m3 / bge-reranker-large，降级为 hash（绝不混称）
+    embedding_backend: str = HASH_BACKEND
+    reranker_backend: str = HASH_BACKEND
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +155,8 @@ class VectorStoreInfo:
             "collection": self.collection,
             "indexed_count": self.indexed_count,
             "mianshiya_enabled": self.mianshiya_enabled,
+            "embedding_backend": self.embedding_backend,
+            "reranker_backend": self.reranker_backend,
         }
 
 
@@ -175,6 +195,9 @@ class RetrievalResult:
     degraded_reason: str = ""
     cliff: dict[str, Any] = field(default_factory=dict)
     filters: dict[str, Any] = field(default_factory=dict)
+    # 本次检索实际使用的嵌入/重排后端（bge-m3 / bge-reranker-large / hash）
+    embedding_backend: str = HASH_BACKEND
+    reranker_backend: str = HASH_BACKEND
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +208,8 @@ class RetrievalResult:
             "degraded_reason": self.degraded_reason,
             "cliff": self.cliff,
             "filters": self.filters,
+            "embedding_backend": self.embedding_backend,
+            "reranker_backend": self.reranker_backend,
         }
 
 
@@ -501,6 +526,24 @@ def _rag_params(rag_cfg: Mapping[str, Any] | None) -> tuple[dict[str, float], in
     return {"dense": dense_w, "sparse": sparse_w}, rrf_k, cliff_cfg
 
 
+def _encode_docs(
+    embedder: Any | None, texts: Sequence[str]
+) -> tuple[list[list[float]], list[dict[str, float]]]:
+    """批量编码文档：有真实嵌入提供方走其 embed_documents，否则走哈希 64 维降级路径。"""
+    if embedder is not None:
+        dens, spars = embedder.embed_documents(list(texts))
+        return [list(d) for d in dens], [dict(s) for s in spars]
+    return [dense_embed(t) for t in texts], [sparse_weights(t) for t in texts]
+
+
+def _encode_query(embedder: Any | None, text: str) -> tuple[list[float], dict[str, float]]:
+    """编码查询：有真实嵌入提供方走其 embed_query，否则走哈希 64 维降级路径。"""
+    if embedder is not None:
+        dense, sparse = embedder.embed_query(text)
+        return list(dense), dict(sparse)
+    return dense_embed(text), sparse_weights(text)
+
+
 def _fuse_rankings(
     *,
     query: str,
@@ -508,8 +551,13 @@ def _fuse_rankings(
     sparse_ranked: list[dict[str, Any]],
     rag_cfg: Mapping[str, Any] | None,
     max_results: int = DEFAULT_RRF_MAX_RESULTS,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """加权 RRF 融合 → 确定性重排（归一化到 0–1）→ 断崖截断。"""
+    reranker: Any | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    """加权 RRF 融合 → 重排（真实 BGE-Reranker-Large 0–1 分；失败/缺失显式降级公式）→ 断崖截断。
+
+    返回 ``(kept, meta, rerank_degraded_reason)``；rerank_degraded_reason 非空表示真实重排不可用或
+    调用失败，本次已显式降级为确定性公式 ``0.85*rrf_norm + 0.15*lexical_overlap`` 并需向上暴露。
+    """
     weights, rrf_k, cliff_cfg = _rag_params(rag_cfg)
     merged = rrf_merge(
         [dense_ranked, sparse_ranked],
@@ -519,13 +567,38 @@ def _fuse_rankings(
         id_key="chunk_id",
     )
     max_rrf = (weights["dense"] + weights["sparse"]) / (rrf_k + 1)
-    for item in merged:
+    rerank_reason = ""
+    rerank_scores: list[float] = []
+    used_rerank_backend = HASH_BACKEND
+    if reranker is not None and merged:
+        try:
+            raw_scores = [float(s) for s in reranker.score(query, [str(item.get("text", "")) for item in merged])]
+            if len(raw_scores) != len(merged):
+                raise KnowledgeError(f"重排分数数量不匹配: 期望 {len(merged)}，实际 {len(raw_scores)}")
+            rerank_scores = [min(1.0, max(0.0, s)) for s in raw_scores]
+            used_rerank_backend = str(getattr(reranker, "backend", BGE_RERANKER_BACKEND))
+        except Exception as exc:  # noqa: BLE001 - 运行期重排失败必须显式降级并暴露原因
+            rerank_reason = (
+                f"BGE 重排失败，降级为确定性公式重排: {type(exc).__name__}: {redact_text(str(exc))[:160]}"
+            )
+            rerank_scores = []
+    for idx, item in enumerate(merged):
         norm = float(item.get("rrf_score", 0.0)) / max_rrf if max_rrf > 0 else 0.0
-        lex = _lexical_overlap(query, str(item.get("text", "")))
         item["dense_score"] = round(float(item.get("dense_score", 0.0)), 6)
         item["sparse_score"] = round(float(item.get("sparse_score", 0.0)), 6)
-        item["rerank_score"] = round(0.85 * norm + 0.15 * lex, 6)
+        if rerank_scores:
+            item["rerank_score"] = round(rerank_scores[idx], 6)
+            item["rerank_mode"] = used_rerank_backend
+        else:
+            lex = _lexical_overlap(query, str(item.get("text", "")))
+            item["rerank_score"] = round(0.85 * norm + 0.15 * lex, 6)
+            item["rerank_mode"] = "formula"
         item["score"] = item["rerank_score"]
+    # 真实重排分已具备 0–1 语义，按重排分降序重排（同分保持 RRF 原序以保证确定性）；
+    # 公式降级路径保持 RRF 融合顺序（其分值单调依赖于 RRF 排序）。
+    if rerank_scores:
+        order = sorted(range(len(merged)), key=lambda i: (-merged[i]["rerank_score"], i))
+        merged = [merged[i] for i in order]
     cliff = cliff_cutoff(merged, cliff_cfg)
     meta = {
         "cutoff_at": cliff.cutoff_at,
@@ -534,19 +607,36 @@ def _fuse_rankings(
         "weights": weights,
         "candidate_count": len(merged),
         "kept": len(cliff.kept),
+        "rerank_backend": used_rerank_backend,
     }
-    return cliff.kept, meta
+    return cliff.kept, meta, rerank_reason
 
 
 # --------------------------------------------------------------------------- #
 # 本地种子适配器（显式回退，不冒充 Milvus/BGE-M3）
 # --------------------------------------------------------------------------- #
 class LocalSeedVectorStore:
-    """本地种子题库适配器：确定性哈希嵌入 + 稀疏词法 + RRF + 断崖。"""
+    """本地种子题库适配器：真实嵌入/重排（可选注入）+ 稀疏词法 + RRF + 断崖；默认哈希 64 维降级。"""
 
     backend = "local_seed"
 
-    def __init__(self, chunks: Iterable[ChunkRecord] | None = None) -> None:
+    def __init__(
+        self,
+        chunks: Iterable[ChunkRecord] | None = None,
+        *,
+        embedder: Any | None = None,
+        reranker: Any | None = None,
+    ) -> None:
+        # embedder/reranker 为空表示显式降级路径（哈希 64 维 + 公式重排）
+        self.embedder = embedder
+        self.reranker = reranker
+        self.dim = int(getattr(embedder, "dim", EMBEDDING_DIM)) if embedder is not None else EMBEDDING_DIM
+        self.embedding_backend = (
+            str(getattr(embedder, "backend", BGE_M3_BACKEND)) if embedder is not None else HASH_BACKEND
+        )
+        self.reranker_backend = (
+            str(getattr(reranker, "backend", BGE_RERANKER_BACKEND)) if reranker is not None else HASH_BACKEND
+        )
         self._chunks: dict[str, ChunkRecord] = {}
         self._dense: dict[str, list[float]] = {}
         self._sparse: dict[str, dict[str, float]] = {}
@@ -559,10 +649,11 @@ class LocalSeedVectorStore:
         return len(self._chunks)
 
     def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
-        """幂等 upsert：同 chunk_id 且内容/版本一致则不重复写；返回写入统计。"""
+        """幂等 upsert：同 chunk_id 且内容/版本一致则不重复写；新/变更项批量编码后写入。"""
         inserted = 0
         updated = 0
         unchanged = 0
+        pending: list[ChunkRecord] = []
         for chunk in chunks:
             prev = self._chunks.get(chunk.chunk_id)
             if prev is not None and prev == chunk:
@@ -572,10 +663,14 @@ class LocalSeedVectorStore:
                 inserted += 1
             else:
                 updated += 1
-            self._chunks[chunk.chunk_id] = chunk
-            self._dense[chunk.chunk_id] = dense_embed(chunk.text)
-            self._sparse[chunk.chunk_id] = sparse_weights(chunk.text)
-            self._indexed_versions[chunk.chunk_id] = chunk.version
+            pending.append(chunk)
+        if pending:
+            dens, spars = _encode_docs(self.embedder, [c.text for c in pending])
+            for chunk, dense, sparse in zip(pending, dens, spars):
+                self._chunks[chunk.chunk_id] = chunk
+                self._dense[chunk.chunk_id] = dense
+                self._sparse[chunk.chunk_id] = sparse
+                self._indexed_versions[chunk.chunk_id] = chunk.version
         return {
             "backend": self.backend,
             "inserted": inserted,
@@ -600,9 +695,15 @@ class LocalSeedVectorStore:
         filters: Mapping[str, Any] | None = None,
         top_k: int = DEFAULT_TOP_K,
         rag_cfg: Mapping[str, Any] | None = None,
-        degraded_reason: str = "使用本地种子适配器（确定性强但非 Milvus/BGE-M3 等价能力）",
+        degraded_reason: str | None = None,
         backend: str | None = None,
     ) -> RetrievalResult:
+        if degraded_reason is None:
+            degraded_reason = (
+                "使用本地种子适配器（未启用 Milvus；嵌入/重排为真实 BGE 模型）"
+                if self.embedder is not None
+                else "使用本地种子适配器（哈希 64 维降级路径，非 BGE-M3/Milvus 等价能力）"
+            )
         return self._search_impl(
             query,
             filters=filters,
@@ -627,8 +728,7 @@ class LocalSeedVectorStore:
             raise KnowledgeError("检索 query 不能为空")
         top_k = max(1, int(top_k))
         candidate_ids = [cid for cid, chunk in self._chunks.items() if matches_filters(chunk, filters)]
-        q_dense = dense_embed(query)
-        q_sparse = sparse_weights(query)
+        q_dense, q_sparse = _encode_query(self.embedder, query)
 
         dense_ranked: list[dict[str, Any]] = []
         if extra_dense:
@@ -663,22 +763,28 @@ class LocalSeedVectorStore:
             item["sparse_score"] = sparse_by_id.get(item["chunk_id"], 0.0)
 
         max_results = max(top_k * 2, DEFAULT_RRF_MAX_RESULTS)
-        kept, cliff_meta = _fuse_rankings(
+        kept, cliff_meta, rerank_reason = _fuse_rankings(
             query=query,
             dense_ranked=dense_ranked,
             sparse_ranked=sparse_ranked,
             rag_cfg=rag_cfg,
             max_results=max_results,
+            reranker=self.reranker,
         )
+        # 降级原因合并：向量库/Milvus 降级 与 BGE 重排降级都要如实暴露
+        effective_reason = "；".join(p for p in (degraded_reason, rerank_reason) if p)
+        used_reranker_backend = self.reranker_backend if not rerank_reason else HASH_BACKEND
         hits = kept[:top_k]
         return RetrievalResult(
             query=query,
             hits=hits,
             backend=backend,
-            degraded=degraded_reason != "",
-            degraded_reason=degraded_reason,
+            degraded=effective_reason != "",
+            degraded_reason=effective_reason,
             cliff=cliff_meta,
             filters=dict(filters or {}),
+            embedding_backend=self.embedding_backend,
+            reranker_backend=used_reranker_backend,
         )
 
 
@@ -702,7 +808,9 @@ class MilvusVectorStore:
         uri: str,
         *,
         collection: str = DEFAULT_COLLECTION,
-        dim: int = EMBEDDING_DIM,
+        dim: int | None = None,
+        embedder: Any | None = None,
+        reranker: Any | None = None,
         timeout: float = 10.0,
         client: httpx.Client | None = None,
     ) -> None:
@@ -710,7 +818,26 @@ class MilvusVectorStore:
             raise VectorStoreError("MilvusVectorStore 需要非空 MILVUS_URI")
         self.uri = uri.rstrip("/")
         self.collection = collection
-        self.dim = dim
+        # dim 未显式指定时跟随嵌入提供方（BGE-M3=1024；哈希降级=64），避免 schema 与向量维度错配
+        if dim is not None:
+            self.dim = int(dim)
+        elif embedder is not None:
+            self.dim = int(getattr(embedder, "dim", EMBEDDING_DIM))
+        else:
+            self.dim = EMBEDDING_DIM
+        self.embedder = embedder
+        self.reranker = reranker
+        self.embedding_backend = (
+            str(getattr(embedder, "backend", BGE_M3_BACKEND)) if embedder is not None else HASH_BACKEND
+        )
+        self.reranker_backend = (
+            str(getattr(reranker, "backend", BGE_RERANKER_BACKEND)) if reranker is not None else HASH_BACKEND
+        )
+        # 集合生命周期事实（供状态汇报/真实 smoke 证据：created|reused|recreated 与维度变化）
+        self.collection_action = ""
+        self.dim_before: int | None = None
+        self.dim_after: int | None = None
+        self._collection_ready = False
         self._client = client or httpx.Client(base_url=self.uri, timeout=timeout)
         self._owns_client = client is None
         self._mirror: dict[str, ChunkRecord] = {}
@@ -751,9 +878,60 @@ class MilvusVectorStore:
             return bool(data.get("has"))
         return bool(data)
 
+    def _describe_dim(self) -> int:
+        """调用 Milvus describe 解析 dense_vector 字段维度；解析失败抛 VectorStoreError（fail-closed）。"""
+        data = self._post("/v2/vectordb/collections/describe", {"collectionName": self.collection})
+        fields = data.get("fields") if isinstance(data, dict) else None
+        if not isinstance(fields, list):
+            raise VectorStoreError(f"Milvus describe 响应缺少 fields: collection={self.collection}")
+        for item in fields:
+            if not isinstance(item, dict) or item.get("name") != "dense_vector":
+                continue
+            params = item.get("params") or item.get("elementTypeParams") or []
+            if isinstance(params, dict):
+                raw = params.get("dim")
+                if raw is not None:
+                    return int(raw)
+            elif isinstance(params, list):
+                for entry in params:
+                    if isinstance(entry, dict) and entry.get("key") == "dim":
+                        return int(entry.get("value"))
+            if item.get("dim") is not None:
+                return int(item["dim"])
+        raise VectorStoreError(
+            f"无法从 Milvus describe 响应解析 dense_vector 维度: collection={self.collection}"
+        )
+
     def ensure_collection(self) -> None:
-        if self.has_collection():
+        """确保本应用集合存在且 dense_vector 维度与当前嵌入维度一致；维度不符仅重建本集合。"""
+        if self._collection_ready:
             return
+        if self.has_collection():
+            existing_dim = self._describe_dim()
+            self.dim_before = existing_dim
+            if existing_dim == self.dim:
+                self.collection_action = "reused"
+                self.dim_after = self.dim
+                self._collection_ready = True
+                logger.info(
+                    "Milvus 集合可复用 collection=%s dim=%s", self.collection, self.dim
+                )
+                return
+            # 仅允许 drop 本应用配置的集合（MILVUS_COLLECTION），绝不触碰其它集合
+            logger.warning(
+                "Milvus 集合维度不匹配，自动 drop 并重建本应用集合 collection=%s existing_dim=%s expected_dim=%s",
+                self.collection,
+                existing_dim,
+                self.dim,
+            )
+            self._post("/v2/vectordb/collections/drop", {"collectionName": self.collection})
+            self._mirror.clear()
+            self._mirror_dense.clear()
+            self._mirror_sparse.clear()
+            self.collection_action = "recreated"
+        else:
+            self.dim_before = None
+            self.collection_action = "created"
         payload = {
             "collectionName": self.collection,
             "schema": {
@@ -789,12 +967,17 @@ class MilvusVectorStore:
             ],
         }
         self._post("/v2/vectordb/collections/create", payload)
-        logger.info("Milvus 集合已创建 collection=%s dim=%s", self.collection, self.dim)
+        self.dim_after = self.dim
+        self._collection_ready = True
+        logger.info(
+            "Milvus 集合已创建 collection=%s dim=%s action=%s", self.collection, self.dim, self.collection_action
+        )
 
-    def _row_of(self, chunk: ChunkRecord) -> dict[str, Any]:
+    def _row_of(self, chunk: ChunkRecord, dense_vector: Sequence[float] | None = None) -> dict[str, Any]:
+        vector = list(dense_vector) if dense_vector is not None else _encode_docs(self.embedder, [chunk.text])[0][0]
         return {
             "chunk_id": chunk.chunk_id,
-            "dense_vector": dense_embed(chunk.text, self.dim),
+            "dense_vector": vector,
             "text": chunk.text[:16000],
             "doc_type": chunk.doc_type,
             "status": chunk.status,
@@ -855,11 +1038,18 @@ class MilvusVectorStore:
             if chunk.chunk_id:
                 mirror[chunk.chunk_id] = chunk
         self._mirror = mirror
-        self._mirror_dense = {cid: dense_embed(c.text, self.dim) for cid, c in mirror.items()}
-        self._mirror_sparse = {cid: sparse_weights(c.text) for cid, c in mirror.items()}
+        if mirror:
+            mirror_chunks = list(mirror.values())
+            dens, spars = _encode_docs(self.embedder, [c.text for c in mirror_chunks])
+            self._mirror_dense = {c.chunk_id: d for c, d in zip(mirror_chunks, dens)}
+            self._mirror_sparse = {c.chunk_id: s for c, s in zip(mirror_chunks, spars)}
+        else:
+            self._mirror_dense = {}
+            self._mirror_sparse = {}
         return len(mirror)
 
-    def _parse_search_ids(self, data: Any) -> list[str]:
+    def _parse_search_rows(self, data: Any) -> list[tuple[str, float | None]]:
+        """解析 Milvus search 响应为 (chunk_id, 原始距离/分) 列表（兼容多种嵌套形态）。"""
         rows: list[Any]
         if isinstance(data, list) and data and isinstance(data[0], list):
             rows = data[0]
@@ -867,23 +1057,32 @@ class MilvusVectorStore:
             rows = data
         else:
             rows = []
-        ids: list[str] = []
+        parsed: list[tuple[str, float | None]] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
             cid = row.get("chunk_id") or (row.get("entity") or {}).get("chunk_id") or row.get("id")
-            if cid:
-                ids.append(str(cid))
-        return ids
+            if not cid:
+                continue
+            raw_dist = row.get("distance", row.get("score"))
+            dist: float | None
+            try:
+                dist = float(raw_dist) if raw_dist is not None else None
+            except (TypeError, ValueError):
+                dist = None
+            parsed.append((str(cid), dist))
+        return parsed
+
+    def _parse_search_ids(self, data: Any) -> list[str]:
+        return [cid for cid, _ in self._parse_search_rows(data)]
 
     def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
-        """幂等 upsert：按 chunk_id 先删后插（delete+insert 在集合内原子性有限，失败抛错交由上层降级）。"""
+        """幂等 upsert：仅对本批中新增/变更的 chunk_id 先删后插（不删除未变更行）。"""
         items = list(chunks)
         if not items:
             return {"backend": self.backend, "inserted": 0, "updated": 0, "unchanged": 0, "total": len(self._mirror)}
-        self.ensure_collection()
-        ids = [c.chunk_id for c in items]
-        inserted = 0
+        if not self._collection_ready:
+            self.ensure_collection()
         unchanged = 0
         new_items: list[ChunkRecord] = []
         for chunk in items:
@@ -894,15 +1093,20 @@ class MilvusVectorStore:
             new_items.append(chunk)
         if not new_items:
             return {"backend": self.backend, "inserted": 0, "updated": 0, "unchanged": unchanged, "total": len(self._mirror)}
+        # 只删除待写入的 chunk_id；未变更行不在 delete filter 内，避免混合批次误删既有数据
+        ids = [c.chunk_id for c in new_items]
         filter_expr = "chunk_id in [" + ",".join(json.dumps(i, ensure_ascii=False) for i in ids) + "]"
         self._post("/v2/vectordb/entities/delete", {"collectionName": self.collection, "filter": filter_expr})
-        rows = [self._row_of(c) for c in new_items]
+        dens, spars = _encode_docs(self.embedder, [c.text for c in new_items])
+        rows = [self._row_of(c, dense_vector=d) for c, d in zip(new_items, dens)]
         self._post("/v2/vectordb/entities/insert", {"collectionName": self.collection, "data": rows})
+        # Milvus 默认 Bounded 一致性：写入后短时间内 query/search 可能尚不可见，等待新行可见再返回
+        self._wait_visible(ids)
         inserted = len(new_items)
-        for chunk in new_items:
+        for chunk, dense, sparse in zip(new_items, dens, spars):
             self._mirror[chunk.chunk_id] = chunk
-            self._mirror_dense[chunk.chunk_id] = dense_embed(chunk.text, self.dim)
-            self._mirror_sparse[chunk.chunk_id] = sparse_weights(chunk.text)
+            self._mirror_dense[chunk.chunk_id] = dense
+            self._mirror_sparse[chunk.chunk_id] = sparse
         return {
             "backend": self.backend,
             "inserted": inserted,
@@ -910,6 +1114,40 @@ class MilvusVectorStore:
             "unchanged": unchanged,
             "total": len(self._mirror),
         }
+
+    def _wait_visible(self, ids: Sequence[str], *, timeout: float = 5.0) -> bool:
+        """等待新写入的 chunk_id 在 Milvus 查询中可见，避免紧随其后的 load_mirror 读到空集合。"""
+        expected = set(ids)
+        if not expected:
+            return True
+        filter_expr = "chunk_id in [" + ",".join(json.dumps(i, ensure_ascii=False) for i in ids) + "]"
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                data = self._post(
+                    "/v2/vectordb/entities/query",
+                    {
+                        "collectionName": self.collection,
+                        "filter": filter_expr,
+                        "outputFields": ["chunk_id"],
+                        "limit": max(1, len(ids)),
+                    },
+                )
+            except VectorStoreError:
+                data = []
+            rows = data if isinstance(data, list) else (data or {}).get("records", []) if isinstance(data, dict) else []
+            seen = {str(row.get("chunk_id")) for row in rows if isinstance(row, dict)}
+            if expected <= seen:
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Milvus 写入后等待可见超时 collection=%s expected=%s visible=%s",
+                    self.collection,
+                    len(expected),
+                    len(expected & seen),
+                )
+                return False
+            time.sleep(0.1)
 
     def index_seed_bank(
         self,
@@ -955,38 +1193,40 @@ class MilvusVectorStore:
             raise KnowledgeError("检索 query 不能为空")
         top_k = max(1, int(top_k))
         expr = self._build_filter_expr(filters)
+        q_dense, q_sparse = _encode_query(self.embedder, query)
         data = self._post(
             "/v2/vectordb/entities/search",
             {
                 "collectionName": self.collection,
-                "data": [dense_embed(query, self.dim)],
+                "data": [q_dense],
                 "annsField": "dense_vector",
                 "limit": max(top_k * 3, 20),
                 "filter": expr,
                 "outputFields": ["chunk_id", "doc_json"],
             },
         )
-        dense_ids = self._parse_search_ids(data)
+        dense_rows = self._parse_search_rows(data)
         # 稀疏路：本地镜像按同一 filter 过滤后打分（镜像缺失时显式告警，不伪造结果）
         candidate_ids = [cid for cid, chunk in self._mirror.items() if matches_filters(chunk, filters)]
-        q_sparse = sparse_weights(query)
         sparse_scored = sorted(
             ((sparse_dot(q_sparse, self._mirror_sparse[cid]), cid) for cid in candidate_ids),
             key=lambda t: (-t[0], t[1]),
         )
         dense_seen: set[str] = set()
         dense_ranked: list[dict[str, Any]] = []
-        for rank, cid in enumerate(dense_ids):
+        for rank, (cid, distance) in enumerate(dense_rows):
             if cid in dense_seen or cid not in self._mirror:
                 continue
             dense_seen.add(cid)
-            dense_ranked.append({**self._mirror[cid].to_dict(), "dense_score": round(1.0 / (rank + 1), 6)})
+            # 优先使用 Milvus 返回的真实距离/相似度；响应缺失该字段时退回倒数排名并保留排序语义
+            dense_score = distance if distance is not None else 1.0 / (rank + 1)
+            dense_ranked.append({**self._mirror[cid].to_dict(), "dense_score": round(float(dense_score), 6)})
         sparse_ranked = [
             {**self._mirror[cid].to_dict(), "sparse_score": round(score, 6)}
             for score, cid in sparse_scored
             if score > 0
         ]
-        local_view = LocalSeedVectorStore()
+        local_view = LocalSeedVectorStore(embedder=self.embedder, reranker=self.reranker)
         local_view._chunks = dict(self._mirror)
         local_view._dense = dict(self._mirror_dense)
         local_view._sparse = dict(self._mirror_sparse)
@@ -1032,14 +1272,17 @@ class KnowledgeRetriever:
         if self.primary is not None and not self.info.fallback:
             try:
                 result = self.primary.search(query, filters=filters, top_k=top_k, rag_cfg=cfg)
+                # 保留主检索结果的后端事实（含 BGE 重排运行期降级时 primary 给出的 degraded 状态）
                 return RetrievalResult(
                     query=result.query,
                     hits=result.hits,
                     backend="milvus",
-                    degraded=False,
-                    degraded_reason="",
+                    degraded=bool(self.info.degraded or result.degraded),
+                    degraded_reason=result.degraded_reason or self.info.fallback_reason,
                     cliff=result.cliff,
                     filters=result.filters,
+                    embedding_backend=result.embedding_backend or self.info.embedding_backend,
+                    reranker_backend=result.reranker_backend or self.info.reranker_backend,
                 )
             except Exception as exc:  # noqa: BLE001 - 运行期降级必须可见且不阻断主线
                 reason = f"Milvus 检索失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
@@ -1079,6 +1322,8 @@ class KnowledgeRetriever:
                     collection=self.info.collection,
                     indexed_count=local_stats.get("total", 0),
                     mianshiya_enabled=self.info.mianshiya_enabled,
+                    embedding_backend=self.info.embedding_backend,
+                    reranker_backend=self.info.reranker_backend,
                 )
                 result = dict(local_stats)
                 result.update({"fallback": True, "degraded": True, "fallback_reason": reason})
@@ -1109,6 +1354,52 @@ def _load_rag_cfg(settings: Any | None = None) -> dict[str, Any]:
         return {"weights": {"dense": 0.5, "sparse": 0.5}, "rrf_k": 60, "cliff": {}}
 
 
+def _resolve_model_providers(
+    settings: Any,
+) -> tuple[Any | None, Any | None, str, str, int, str]:
+    """按环境配置解析 BGE-M3 嵌入与 BGE-Reranker-Large 重排提供方。
+
+    返回 ``(embedder, reranker, embedding_backend, reranker_backend, dim, degraded_reason)``；
+    任一条件不满足（路径缺失/不存在/权重缺失/设备不可用/加载失败）都显式降级到哈希 64 维路径，
+    并返回可读原因，绝不静默冒充 BGE-M3。
+    """
+    m3_path = str(getattr(settings, "bge_m3_model_path", None) or "").strip()
+    rr_path = str(getattr(settings, "bge_reranker_path", None) or "").strip()
+    device = str(getattr(settings, "embedding_device", None) or "cpu").strip().lower() or "cpu"
+    if not m3_path and not rr_path:
+        reason = (
+            "未配置 BGE_M3_MODEL_PATH / BGE_RERANKER_PATH，显式降级哈希 64 维检索"
+            "（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）"
+        )
+        return None, None, HASH_BACKEND, HASH_BACKEND, EMBEDDING_DIM, reason
+    missing = [
+        name
+        for name, value in (("BGE_M3_MODEL_PATH", m3_path), ("BGE_RERANKER_PATH", rr_path))
+        if not value
+    ]
+    if missing:
+        reason = (
+            f"缺少 {' / '.join(missing)}（真实路径需同时配置 BGE_M3_MODEL_PATH 与 BGE_RERANKER_PATH），"
+            "显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）"
+        )
+        return None, None, HASH_BACKEND, HASH_BACKEND, EMBEDDING_DIM, reason
+    try:
+        embedder, reranker = load_bge_providers(m3_path, rr_path, device=device)
+        dim = int(getattr(embedder, "dim", BGE_M3_DIM))
+        if dim != BGE_M3_DIM:
+            raise KnowledgeError(f"BGE-M3 嵌入维度异常: 期望 {BGE_M3_DIM}，实际 {dim}")
+        emb_backend = str(getattr(embedder, "backend", BGE_M3_BACKEND))
+        rr_backend = str(getattr(reranker, "backend", BGE_RERANKER_BACKEND))
+        return embedder, reranker, emb_backend, rr_backend, dim, ""
+    except Exception as exc:  # noqa: BLE001 - 模型加载失败必须显式降级并暴露原因
+        reason = (
+            f"BGE 模型加载失败，显式降级哈希 64 维检索（embedding_backend=hash，reranker_backend=hash，"
+            f"非 BGE-M3）: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        )
+        logger.warning("kb-search bge_load_failed degraded=true reason=%s", reason)
+        return None, None, HASH_BACKEND, HASH_BACKEND, EMBEDDING_DIM, reason
+
+
 def build_knowledge_retriever(
     settings: Any | None = None,
     *,
@@ -1117,20 +1408,22 @@ def build_knowledge_retriever(
     client: httpx.Client | None = None,
     records: Sequence[SeedQuestionRecord] | None = None,
 ) -> tuple[KnowledgeRetriever, VectorStoreInfo]:
-    """构建检索服务：配置了 MILVUS_URI 则尝试 Milvus（失败显式回退），否则本地种子适配器。"""
+    """构建检索服务：解析 BGE 模型（失败显式降级哈希），配置了 MILVUS_URI 则尝试 Milvus，否则本地种子适配器。"""
     if settings is None:
         from app.core.settings import load_settings
 
         settings = load_settings()
     cfg = dict(rag_cfg) if rag_cfg is not None else _load_rag_cfg(settings)
     recs = list(records) if records is not None else load_seed_questions(seed_path)
-    local = LocalSeedVectorStore(seed_records_to_chunks(recs))
+    embedder, reranker, emb_backend, rr_backend, _dim, model_reason = _resolve_model_providers(settings)
+    local = LocalSeedVectorStore(seed_records_to_chunks(recs), embedder=embedder, reranker=reranker)
     milvus_uri = getattr(settings, "milvus_uri", None)
     collection = getattr(settings, "milvus_collection", DEFAULT_COLLECTION) or DEFAULT_COLLECTION
     mianshiya_enabled = bool(getattr(settings, "mianshiya_enabled", False))
 
     if not milvus_uri:
-        reason = "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）"
+        base_reason = "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）"
+        reason = f"{base_reason}；{model_reason}" if model_reason else base_reason
         logger.warning("kb-search backend=local_seed fallback=true degraded=true reason=%s", reason)
         info = VectorStoreInfo(
             backend="local_seed",
@@ -1140,33 +1433,47 @@ def build_knowledge_retriever(
             collection=collection,
             indexed_count=local.indexed_count,
             mianshiya_enabled=mianshiya_enabled,
+            embedding_backend=emb_backend,
+            reranker_backend=rr_backend,
         )
         return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
 
     try:
-        primary = MilvusVectorStore(milvus_uri, collection=collection, client=client)
+        primary = MilvusVectorStore(
+            milvus_uri, collection=collection, embedder=embedder, reranker=reranker, client=client
+        )
         primary.health()
         primary.ensure_collection()
         primary.load_mirror()
         primary.index_seed_bank(seed_path, records=recs)
         primary.load_mirror()
         logger.info(
-            "kb-search backend=milvus fallback=false degraded=false collection=%s indexed=%s",
+            "kb-search backend=milvus fallback=false degraded=%s collection=%s indexed=%s "
+            "embedding_backend=%s reranker_backend=%s collection_action=%s dim_before=%s dim_after=%s",
+            bool(model_reason),
             collection,
             len(primary._mirror),  # noqa: SLF001 - 读取适配器镜像计数用于状态汇报
+            emb_backend,
+            rr_backend,
+            primary.collection_action,
+            primary.dim_before,
+            primary.dim_after,
         )
         info = VectorStoreInfo(
             backend="milvus",
             fallback=False,
-            degraded=False,
-            fallback_reason="",
+            degraded=bool(model_reason),
+            fallback_reason=model_reason,
             collection=collection,
             indexed_count=len(primary._mirror),  # noqa: SLF001
             mianshiya_enabled=mianshiya_enabled,
+            embedding_backend=emb_backend,
+            reranker_backend=rr_backend,
         )
         return KnowledgeRetriever(primary, local, info, rag_cfg=cfg), info
     except Exception as exc:  # noqa: BLE001 - 初始化失败必须显式回退并记录原因
-        reason = f"Milvus 初始化失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        base_reason = f"Milvus 初始化失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        reason = f"{base_reason}；{model_reason}" if model_reason else base_reason
         logger.warning("kb-search backend=local_seed fallback=true degraded=true reason=%s", reason)
         info = VectorStoreInfo(
             backend="local_seed",
@@ -1176,6 +1483,8 @@ def build_knowledge_retriever(
             collection=collection,
             indexed_count=local.indexed_count,
             mianshiya_enabled=mianshiya_enabled,
+            embedding_backend=emb_backend,
+            reranker_backend=rr_backend,
         )
         return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
 

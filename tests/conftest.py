@@ -27,6 +27,10 @@ _TEST_ENV_DEFAULTS: dict[str, str] = {
     "MILVUS_URI": "",
     "MILVUS_COLLECTION": "",
     "MIANSHIYA_ENABLED": "",
+    # 测试默认不加载真实 BGE 模型（避免 .env/外壳环境导致慢加载或外部依赖）；真实模型由 smoke 脚本覆盖
+    "BGE_M3_MODEL_PATH": "",
+    "BGE_RERANKER_PATH": "",
+    "EMBEDDING_DEVICE": "",
 }
 for _key, _value in _TEST_ENV_DEFAULTS.items():
     os.environ.setdefault(_key, _value)
