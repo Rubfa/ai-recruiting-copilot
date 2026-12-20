@@ -46,7 +46,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | Mod-01 | 渠道接入 | 飞书 Bot 正式入口 + Web 上传兜底；验签、幂等、异步、回执 | ② 系统完整性、⑤ Demo | M1 / M4 |
 | Mod-02 | 解析与结构化 | 文件→Markdown/ParsedDocument→ResumeProfile / JobSpec，含证据 span 与注入防护 | ① 工程化、② 完整性 | M1 |
-| Mod-03 | 存储与 RAG 知识库 | SQLite 真源 + MinIO 对象 + Milvus 双索引 + 题库/知识库 + 面试鸭只读参考适配 | ② 完整性、③ 飞轮、④ 可维护 | M0 / M1 / M4 |
+| Mod-03 | 存储与 RAG 知识库 | SQLite 真源 + MinIO 对象 + Milvus 向量索引（稠密 1024，稀疏权重进程内镜像）+ 题库/知识库 + 面试鸭只读参考适配 | ② 完整性、③ 飞轮、④ 可维护 | M0 / M1 / M4 |
 | Mod-04 | 匹配评分 | 学历硬门槛 + 11 维 × 100 分 + 证据逐字回验 + 代码聚合 + 蓝军复核 | ① 工程化、③ 反思、② | M1 |
 | Mod-05 | 试题生成与锁版 | 覆盖清单→题库检索→生成/补题→确定性校验→锁版题单→导出 | ① 工程化、② 完整性、③ | M1 |
 | Mod-06 | 面试官 Agent | 锁题单上的有界多轮面试、记忆、动态追问、实时评估、终评报告 | ① 编排、② 闭环、③ 深度 | M2 |
@@ -72,7 +72,7 @@ flowchart LR
 | 题库 RAG | RAG 只负责解析之后的检索；不进入解析/抽取/评分；只服务出题参考、知识库、飞轮回查；1 题 1 chunk 入 `doc_type=question`；检索结果只作参考、必须改写、标 `source_question_id` | 已定 |
 | 面试鸭 | **A 方案**：官方搜索 / MCP 接口仅作「出题参考源」——只取标题、标签、难度、链接；不取题解、不搬题库内容；LLM 结合 JD × 简历重写；带 `source_question_url`；默认关闭，离线用本地种子/自研题 | **已拍板（A吧）** |
 | 人设（E 方案） | 每个角色 = 一份独立 Agent Profile（`interview_core.md` + `personas/<id>/`）；白名单 3 角色；一场面试 = 一个角色 = 一个独立会话；初始化确定性装配、不调 LLM；**人格只进 `compose_reply`**，判断类 Skill 不读人设；换角/重开一律新会话 | **已拍板 Q7** |
-| 存储 | SQLite（业务真源）+ MinIO（对象存储）+ Milvus（BGE-M3 稠密 1024 + 稀疏 `lexical_weights` 双索引；hybrid_search；RRF k=60；BGE-Reranker-Large；断崖动态 TopK `abs_gap≥0.5` / `rel_gap≥25%`，min 3 / max 10） | 已定（D1 Spike 未执行） |
+| 存储 | SQLite（业务真源）+ MinIO（对象存储）+ Milvus（仅存 BGE-M3 稠密 1024 向量 + 元数据；稀疏 `lexical_weights` 由进程内镜像参与 RRF，k=60，无 `hybrid_search`；BGE-Reranker-Large；断崖动态 TopK `abs_gap≥0.5` / `rel_gap≥25%`，min 3 / max 10；未配置/模型不完整/加载失败/运行期编码失败显式降级 64 维哈希 + 公式重排，`degraded` 与原因可观察） | 已实现并由 rag-bge-review-002 复评（P0=0；task-13/task-16；见 §3.3） |
 | 配置缓存（三级） | **L1 进程内 LRU**（冻结结构体，TTL 3min+jitter）→ **L2 Redis**（JSON，TTL 30 天+jitter，默认路线；不可用显式 NullCache 降级）→ **L3 SQLite `config_items`**（唯一权威；YAML 仅 seed）；启动/每场运行冻结 `ConfigSnapshot`；写先库后删 L1+L2+依赖 bundle；业务真源 / 密钥 / PII 一律不进缓存。详见 [config-cache-architecture.html](./config-cache-architecture.html) | 已定（M0 实施，未验收） |
 | 解析路线 | PDF → Markdown（复用前序 RAG 流水线，图片 VLM 回填）；DOCX → Markdown；解析只做一次，产物统一登记 `documents` 分发给抽取与 RAG | 已定 |
 | 接入 | 飞书 Bot：事件 `im.message.receive_v1` + 3 秒 ACK 异步 + 资源下载 + 幂等 + 卡片回执；Web 上传保留必达；无飞书配置静默关闭 | 已定（旧飞书项目/参考链接未提供） |
@@ -135,11 +135,11 @@ flowchart LR
 | --- | --- | --- |
 | SQLite | `documents / jobs / candidates / evidence_spans / match_reports / hr_decisions / question_sets / questions / interviews / interview_messages / interview_reports / decision_feedback / step_runs / outbox` | 业务真源；配置快照随结果落库；里程碑切换可换 MySQL |
 | MinIO | `raw/` 原始文件、`parsed/` 解析 Markdown、`assets/` 图片与 VLM 回填产物、`kb/` 题库/JD 知识/评分标准 | 对象不可变；key 带 sha256；可重建索引 |
-| Milvus | `recruit_knowledge_v1`（新建独立 collection，不混旧库）：文本 chunk + 稠密向量（1024）+ 稀疏向量 + 元数据 | 元数据：`chunk_id, doc_id, doc_type(jd\|resume\|question\|knowledge), source_id, job_id, candidate_id, question_id, job_family, status, version, chunk_idx, page, section, text`；按 `doc_type` / `job_family` / `status=published` pre-filter |
+| Milvus | `recruit_knowledge_v1`（新建独立 collection，不混旧库）：文本 chunk + 稠密向量（1024）+ 元数据（稀疏权重不入库，由进程内镜像参与 RRF；维度不符仅自动重建本应用集合） | 元数据：`chunk_id, doc_id, doc_type(jd\|resume\|question\|knowledge), source_id, job_id, candidate_id, question_id, job_family, status, version, chunk_idx, page, section, text`；按 `doc_type` / `job_family` / `status=published` pre-filter |
 
 #### 3.2 解析产物与知识库入库
 
-- 解析后 Markdown 按标题 / 页面切块（约 500–800 字）→ BGE-M3 一次编码得到稠密 + 稀疏向量 → 写入 Milvus 双索引；原文件与解析件都在 MinIO；重新索引幂等。
+- 解析后 Markdown 按标题 / 页面切块（约 500–800 字）→ BGE-M3 一次编码得到稠密 + 稀疏权重 → 稠密向量与元数据写入 Milvus，稀疏权重保留在进程内镜像参与 RRF；原文件与解析件都在 MinIO；重新索引幂等。
 - **题库**：每道规范化题目 1 个 chunk（`doc_type=question`）。题库记录字段：
   ```
   question_id, question, reference_answer, scoring_rubric{excellent, pass, fail},
@@ -151,15 +151,15 @@ flowchart LR
 
 #### 3.3 检索链路与边界
 
-- 检索：query → BGE-M3 → `hybrid_search`（pre-filter）→ RRF（k=60）→ BGE-Reranker-Large → **断崖动态 TopK**（`abs_gap≥0.5` 或 `rel_gap≥25%` 触发截断，下限 3、上限 10，无断崖取上限）→ 带 provenance 返回。
+- 检索：query → BGE-M3 dense + sparse → Milvus 稠密检索 + 进程内稀疏候选（pre-filter）→ RRF（k=60）→ BGE-Reranker-Large → **断崖动态 TopK**（`abs_gap≥0.5` 或 `rel_gap≥25%` 触发截断，下限 3、上限 10，无断崖取上限）→ 带 provenance 返回。真实 BGE 路径需完整模型目录（含 `sparse_linear.pt` / `colbert_linear.pt`）；缺失或运行期编码失败时显式降级 64 维哈希 + 公式重排并透出 `degraded` 与原因。
 - **RAG 边界**：解析 / 结构化抽取 / 匹配评分**不经过 RAG**（避免先验污染评分）；RAG 只服务 Mod-05 出题参考、知识库检索、Mod-09 飞轮回查。
 - **面试鸭适配器（A 方案）**：`QuestionReferenceSource` 接口两个实现——
   - `LocalBankSource`：本地种子 + 已入库题（主路径，默认）；
   - `MianshiyaSource`：调用官方搜索 / MCP（`/api/question/mcp/search` 或 `/api/question/search`，超时 2s，最多 5 条），只取标题、标签、难度、链接；VIP 题解一律不取（`40102` 直接跳过）；结果只作 Prompt 中的「参考方向（不得照搬）」，生成题需带 `source_question_id` / `source_question_url`；`MIANSHIYA_ENABLED=false` 默认关闭；限流 + 超时 + 失败降级到本地题库。
   - 合规边界：不下载 / 不存储 / 不搬运面试鸭题库与题解正文，只做在线检索参考与署名链接。
-- **适配器回退**：`VectorStorePort` / `ObjectStorePort`；D1 Milvus + MinIO Spike 不通过 → 切换 Chroma（本地目录）+ 本地文件适配器，不阻塞主线；默认按复用前序 RAG 链路实现。
+- **适配器回退**：`VectorStorePort` / `ObjectStorePort`；Milvus / MinIO 未配置或不可用时显式降级本地种子题库 / 本地文件适配器（哈希 64 维 + 公式重排），`degraded` 与原因写入 health / 报告 / 题单并随持久化结果落库；Chroma 未实现、不再作为回退方案。模型缺失/不完整（缺 `sparse_linear.pt` / `colbert_linear.pt`）→ `RagModelError` 显式降级，禁止随机头冒充 BGE-M3。
 
-- **验收信号（未验收）**：D1 Spike（≥5 条 chunk，过滤 + hybrid + RRF + rerank + 断崖）通过；重复文件 sha256 幂等；pre-filter 只返回 published；重新索引幂等；Milvus 不可用时按配置回退且错误可见。
+- **验收信号**：Milvus 真实 BGE-M3（稠密 1024 + 稀疏 RRF）+ BGE-Reranker-Large + 断崖 TopK 冒烟通过；重复文件 sha256 幂等；pre-filter 只返回 published；重新索引幂等；64→1024 仅重建本集合；模型缺失/运行期失败显式降级且 `degraded` 在 health / 报告 / 题单可观察（已由 task-13/task-16 实现，rag-bge-review-002 复评 P0=0；真实 LLM / 真 GPU / 大语料召回 / 多 worker 未验收）。
 - **里程碑**：M0（Spike）、M1（简历/岗位入库）、M4（题库种子 + 面试鸭适配器）。
 
 ### Mod-04 匹配评分（场景一核心）
@@ -218,7 +218,7 @@ flowchart LR
 - **输入**：`JobSpec`、`ResumeProfile`、`MatchReport`（维度 gap、`insufficient_evidence`、`claims_to_verify` 候选项）、题库/知识库参考（Mod-03，含可选面试鸭 A 参考）、生成配置。
 - **流程**
   1. **覆盖清单（代码）**：每个 `must_have` → 至少 1 题；每个高危 gap / 缺证据项 → 至少 1 题；补充 nice-to-have / 场景题 / 行为面 / 动机题补足 ≥10 题；记录 `coverage_plan`（每个条目的 `must_have_refs` / `gap_refs`）。
-  2. **参考检索**：逐覆盖条目调用 `kb-search`：内部题库（`doc_type=question` & `status=published` & pre-filter）+ 可选面试鸭 A（仅标题/标签/难度/链接）；走 hybrid + rerank + 断崖 TopK；Prompt 中只作为「参考方向」，**禁止照搬**，生成题需标 `source_question_id`（内部）或 `source_question_url`（面试鸭）。
+  2. **参考检索**：逐覆盖条目调用 `kb-search`：内部题库（`doc_type=question` & `status=published` & pre-filter）+ 可选面试鸭 A（仅标题/标签/难度/链接）；走 dense + sparse RRF + rerank + 断崖 TopK；Prompt 中只作为「参考方向」，**禁止照搬**，生成题需标 `source_question_id`（内部）或 `source_question_url`（面试鸭）。
   3. **生成（LLM）**：按覆盖条目 + 简历相关片段 + 参考方向，输出 `QuestionDraft`：
      - `category`（技术深挖 / 项目经历 / 场景设计 / 行为面 / 动机与稳定性）、`question`、`why_this_candidate`（带简历引用）、`assess_points[]`、`difficulty`（基础 / 进阶 / 挑战）、`rubric`（优秀 / 合格 / 不合格锚点，对应 5 / 3 / 1 分）、`follow_ups[]`（2–3 个）、`reference_answer_outline`、`must_have_refs[]`、`resume_refs[]`、`evidence_refs[]`、`source_question_id?`、`source_question_url?`。
   4. **确定性校验（代码，不过就补题）**：
@@ -460,7 +460,7 @@ flowchart LR
 
 | 阶段 | 时间 | 交付模块 / 内容 | 验收信号（未验收为默认） |
 | --- | --- | --- | --- |
-| M0 规划与地基 | 12-19 上午 | Mod-08 骨架；Mod-03 D1 Spike（先起 Docker：Milvus + MinIO）；Mod-02/04/05 金标数据（3 JD × 10–15 简历）；Mod-11 `.env.example` / docker-compose / Makefile / 目录 | 计划与 fixtures 落盘；环境可用；Spike 通过或明确回退 Chroma |
+| M0 规划与地基 | 12-19 上午 | Mod-08 骨架；Mod-03 D1 Spike（先起 Docker：Milvus + MinIO）；Mod-02/04/05 金标数据（3 JD × 10–15 简历）；Mod-11 `.env.example` / docker-compose / Makefile / 目录 | 计划与 fixtures 落盘；环境可用；Spike 通过或明确回退本地种子 + 哈希 64 维检索 |
 | M1 场景一后端闭环 | 12-19 下午–晚 | Mod-01(Web) → Mod-02 → Mod-03 → Mod-04 → Mod-05；API；Mod-08 注册表与统一协议 | 命令/API 对 1 JD × 3 简历跑出结构画像、11 维分 + 证据、≥10 题；pytest 通过 |
 | M2 场景二后端闭环 | 12-20 上午 | Mod-06 + Mod-07；会话/状态/预算/记忆；终评报告；SSE | 脚本/接口完成 ≥6 轮文字面试并产出报告；validator 拒绝非法计划 / 超额追问测试通过 |
 | M3 前端 Demo | 12-20 下午–晚 | Mod-10 工作台（两场景全流程） | 浏览器实测完整走通两场景；截图/录屏素材 |
@@ -483,7 +483,7 @@ flowchart LR
 | 面试鸭 | **已拍板 A 方案**（见 Mod-03/05，默认关闭） | 已确认 |
 | LLM 平台与 API Key | 未提供；Mock 模式可先跑 | 提供可用平台与 Key（DeepSeek / 千问 / Kimi / OpenAI 等 OpenAI 兼容） |
 | 旧飞书项目 / 流程图参考 | 本机与已知资料未定位；飞书接入按官方 Bot 事件设计 | 给链接 / 路径 / 仓库名（可选） |
-| Docker / Milvus Spike 执行 | D1 第一步（≤60 分钟时间盒，不通过即显式回退 Chroma/种子题库）；本机 Docker Desktop 未启动 | 确认可执行 `docker compose up` 跑 Spike |
+| Docker / Milvus Spike 执行 | D1 第一步（≤60 分钟时间盒，不通过即显式回退本地种子题库 + 哈希 64 维检索）；本机 Docker Desktop 未启动 | 确认可执行 `docker compose up` 跑 Spike |
 | 旧项目复用接口对账 | 复用飞书/知识库旧项目代码前先按 [接口对账清单](./reviews/m0-interface-reconciliation-template.md) 固定格式逐项对账（模块/来源路径 · 函数签名与 IO schema · 依赖与 Python 3.12 兼容性 · 同步/异步风格 · 外部资源 · 适配工时 vs 重写工时；适配更贵就重写）；知识库候选已定位（`course-rag` / `rag_project`），飞书源码待提供；权重预下载，演示零下载 | 对账清单填完并验证 Python 3.12 安装 |
 
 **口径说明**：`PROJECT_PLAN.md` 的 §5.1–§5.8、§7、§11、§12 已按本方案同步（11 维 × 100 分、学历 B、证据闸门、面试鸭 A、人设 E、飞书 Bot 正式入口）；仍以 `MODULE_DESIGN.md` 与 `langgraph-architecture.html` v5 / `adr-001-langgraph.md` 为最新细节口径。Q1–Q5 尚未拍板前，按本文件的建议默认值推进。
