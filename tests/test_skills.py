@@ -103,6 +103,32 @@ async def _profile(registry, ctx, text: str, doc_id: str = "resume_a") -> dict[s
     return res.data
 
 
+async def _resume_bundle(registry, ctx, text: str, doc_id: str = "resume_a") -> dict[str, Any]:
+    """证据 v2：先由 resume-extract 产出已核验证据目录。"""
+    res = await registry.invoke(
+        "resume-extract",
+        {"doc_id": doc_id, "parsed_text": text, "injection_hits": []},
+        ctx,
+    )
+    assert res.ok, res.error
+    return res.data
+
+
+def _validate_match(bundle, dims, resume_bundle, profile, text, doc_id="resume_a"):
+    """共享校验：按证据目录/槽位规则回验并回填主引用。"""
+    from app.services.evidence_validation import load_dimension_rules, validate_dimension_evidence
+
+    return validate_dimension_evidence(
+        dims,
+        catalog=resume_bundle["evidence_catalog"],
+        rules=load_dimension_rules(bundle.taxonomy),
+        profile=profile,
+        doc_id=doc_id,
+        parsed_text=text,
+        llm_redacted_text=None,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Registry 统一返回契约
 # --------------------------------------------------------------------------- #
@@ -117,6 +143,7 @@ async def test_registry_lists_scenario1_skills(registry):
         "question-gen",
         "supplement-questions",
         "resume-extract",
+        "evidence-audit",
     ]
     assert registry.get("ingest-parse").deterministic is True
     assert registry.get("ingest-parse") in [registry._skills["ingest-parse"]]  # noqa: SLF001
@@ -288,14 +315,26 @@ async def test_r08_negative_cross_field_quote_rejected(registry, bundle):
 async def test_match_score_returns_11_dims_from_config(registry, bundle):
     ctx = _ctx(bundle)
     data = await _profile(registry, ctx, RESUME_A)
+    rb = await _resume_bundle(registry, ctx, RESUME_A)
     res = await registry.invoke(
         "match-score",
-        {"job": JOB, "parsed_text": RESUME_A, "profile": data["profile"]},
+        {
+            "job": JOB,
+            "parsed_text": RESUME_A,
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
         ctx,
     )
     assert res.ok, res.error
     dims = res.data["dimensions"]
     assert len(dims) == 11
+    # v0.2：LLM 只给 evidence_ids；后端共享校验回填主引用 quote/span
+    checked = _validate_match(bundle, dims, rb, data["profile"], RESUME_A)
+    assert checked["misses"] == []
+    dims = checked["dimensions"]
+    catalog_ids = {c["evidence_id"] for c in rb["evidence_catalog"]}
     cfg = {d["id"]: d for d in bundle.rubric["dimensions"]}
     for d in dims:
         assert d["weight"] == cfg[d["id"]]["weight"]
@@ -303,24 +342,48 @@ async def test_match_score_returns_11_dims_from_config(registry, bundle):
         assert d["status"] in ("scored", "insufficient_evidence", "optional_missing")
         if d["status"] == "optional_missing":
             assert d["score"] == 0.0 and d["quote"] == ""
+            assert d["evidence_ids"] == []
         if d["status"] == "scored":
             assert 0.0 <= d["score"] <= 10.0
-            # mock 给出的 quote 必须逐字能在原文定位
+            assert d["evidence_ids"] and set(d["evidence_ids"]) <= catalog_ids
+            # 主引用由已核验目录回填，必须逐字能在原文定位
             assert verify_evidence(RESUME_A, d["quote"], "resume_a", field=d["id"]) is not None, d["id"]
+            assert d["span"] is not None and d["span"]["evidence_id"] == f"ev:resume_a:dim:{d['id']}:{d['span']['char_start']}:{d['span']['char_end']}"
         elif d["status"] == "insufficient_evidence":
-            assert d["score"] is None and d["quote"] == ""
+            assert d["score"] is None and d["quote"] == "" and d["evidence_ids"] == []
 
 
 async def test_r08_negative_fabricated_quote_not_verified(registry, bundle):
     text = RESUME_A + f"\n{MOCK_NEG_QUOTE_CORE}\n"
     ctx = _ctx(bundle)
     data = await _profile(registry, ctx, text)
-    res = await registry.invoke("match-score", {"job": JOB, "parsed_text": text, "profile": data["profile"]}, ctx)
-    assert res.ok
+    rb = await _resume_bundle(registry, ctx, text)
+    res = await registry.invoke(
+        "match-score",
+        {
+            "job": JOB,
+            "parsed_text": text,
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
+        ctx,
+    )
+    assert res.ok, res.error
     d03 = next(d for d in res.data["dimensions"] if d["id"] == "d03")
-    assert d03["status"] == "scored" and d03["quote"]
-    # R-08：伪造 quote 必须回验未命中，由 engine 走 repair / 降级
-    assert verify_evidence(text, d03["quote"], "resume_a", field="d03") is None
+    # v0.2：Mock 负例返回伪造 evidence_id（不在已核验目录中）
+    assert d03["status"] == "scored"
+    assert d03["evidence_ids"] == ["ev:mock:missing-core"]
+    assert d03["evidence_ids"][0] not in {c["evidence_id"] for c in rb["evidence_catalog"]}
+    # R-08：共享校验必须拒绝伪造证据，生成 miss 交引擎 repair / 降级；不采信伪造引用
+    checked = _validate_match(bundle, res.data["dimensions"], rb, data["profile"], text)
+    assert [m["id"] for m in checked["misses"]] == ["d03"]
+    miss = checked["misses"][0]
+    assert miss["reason"] == "evidence_validation_failed"
+    assert miss["invalid_ids"] == ["ev:mock:missing-core"]
+    assert checked["invalid_evidence_ids"]["ev:mock:missing-core"] == "not_in_catalog"
+    d03_checked = next(d for d in checked["dimensions"] if d["id"] == "d03")
+    assert d03_checked["quote"] == "" and d03_checked["evidence_ids"] == []
 
 
 async def test_r08_negative_empty_quote_not_verified():
@@ -335,33 +398,68 @@ async def test_r08_negative_tampered_match_quote_and_repair_only_requested(regis
         if purpose == "match_scores":
             for d in payload["dimensions"]:
                 if d["id"] == "d04":
-                    d["quote"] = fake
+                    d["evidence_ids"] = [fake]
                 if d["id"] == "d05":
-                    d["quote"] = ""
+                    d["evidence_ids"] = []
         if purpose == "repair_evidence":
             for d in payload["dimensions"]:
-                d["quote"] = fake
+                d["evidence_ids"] = [fake]
         return payload
 
     ctx = _ctx(bundle, TamperProvider(tamper))
     data = await _profile(registry, ctx, RESUME_A)
-    res = await registry.invoke("match-score", {"job": JOB, "parsed_text": RESUME_A, "profile": data["profile"]}, ctx)
-    assert res.ok
+    rb = await _resume_bundle(registry, ctx, RESUME_A)
+    payload = {
+        "job": JOB,
+        "parsed_text": RESUME_A,
+        "profile": data["profile"],
+        "doc_id": "resume_a",
+        "resume_evidence_bundle": rb,
+    }
+    res = await registry.invoke("match-score", payload, ctx)
+    assert res.ok, res.error
     dims = {d["id"]: d for d in res.data["dimensions"]}
-    assert verify_evidence(RESUME_A, dims["d04"]["quote"], "resume_a", field="d04") is None
-    assert verify_evidence(RESUME_A, dims["d05"]["quote"], "resume_a", field="d05") is None
+    assert dims["d04"]["evidence_ids"] == [fake]
+    assert dims["d05"]["evidence_ids"] == []
+    checked = _validate_match(bundle, res.data["dimensions"], rb, data["profile"], RESUME_A)
+    miss_ids = {m["id"] for m in checked["misses"]}
+    assert {"d04", "d05"} <= miss_ids
+    d04_miss = next(m for m in checked["misses"] if m["id"] == "d04")
+    assert "evidence_validation_failed" == d04_miss["reason"]
+    assert d04_miss["invalid_ids"] == [fake]
+    assert checked["invalid_evidence_ids"][fake] == "not_in_catalog"
+    d05_miss = next(m for m in checked["misses"] if m["id"] == "d05")
+    assert d05_miss["reason"] == "scored_without_evidence"
 
-    misses = [{"id": "d04", "score": dims["d04"]["score"], "gap": dims["d04"]["gap"]},
-              {"id": "d05", "score": dims["d05"]["score"], "gap": dims["d05"]["gap"]}]
-    rep = await registry.invoke(
-        "repair-evidence",
-        {"job": JOB, "parsed_text": RESUME_A, "profile": data["profile"], "misses": misses},
-        ctx,
-    )
+    misses = [
+        {
+            "id": "d04",
+            "score": dims["d04"]["score"],
+            "status": "scored",
+            "confidence": dims["d04"]["confidence"],
+            "gap": dims["d04"]["gap"],
+            "reason": "evidence_validation_failed",
+            "candidate_evidence_ids": [],
+        },
+        {
+            "id": "d05",
+            "score": dims["d05"]["score"],
+            "status": "scored",
+            "confidence": dims["d05"]["confidence"],
+            "gap": dims["d05"]["gap"],
+            "reason": "scored_without_evidence",
+            "candidate_evidence_ids": [],
+        },
+    ]
+    rep = await registry.invoke("repair-evidence", {**payload, "misses": misses}, ctx)
     assert rep.ok, rep.error
     assert [d["id"] for d in rep.data["dimensions"]] == ["d04", "d05"]
+    # repair 只重选证据、保留原分/状态；伪造引用再次回验仍被拒
     for d in rep.data["dimensions"]:
-        assert verify_evidence(RESUME_A, d["quote"], "resume_a", field=d["id"]) is None
+        assert d["evidence_ids"] == [fake]
+        assert d["quote"] == "" and d["span"] is None
+    rechecked = _validate_match(bundle, rep.data["dimensions"], rb, data["profile"], RESUME_A)
+    assert {m["id"] for m in rechecked["misses"]} == {"d04", "d05"}
 
 
 async def test_unknown_dim_id_from_llm_is_schema_error(registry, bundle):
@@ -372,7 +470,18 @@ async def test_unknown_dim_id_from_llm_is_schema_error(registry, bundle):
 
     ctx = _ctx(bundle, TamperProvider(tamper))
     data = await _profile(registry, ctx, RESUME_A)
-    res = await registry.invoke("match-score", {"job": JOB, "parsed_text": RESUME_A, "profile": data["profile"]}, ctx)
+    rb = await _resume_bundle(registry, ctx, RESUME_A)
+    res = await registry.invoke(
+        "match-score",
+        {
+            "job": JOB,
+            "parsed_text": RESUME_A,
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
+        ctx,
+    )
     assert res.ok is False and res.error.code == "LLM_BAD_SCHEMA" and res.error.retryable is True
 
 
@@ -392,13 +501,26 @@ async def test_core_optional_status_is_normalized_fail_closed(registry, bundle):
 
     ctx = _ctx(bundle, TamperProvider(tamper))
     data = await _profile(registry, ctx, RESUME_A)
-    res = await registry.invoke("match-score", {"job": JOB, "parsed_text": RESUME_A, "profile": data["profile"]}, ctx)
+    rb = await _resume_bundle(registry, ctx, RESUME_A)
+    res = await registry.invoke(
+        "match-score",
+        {
+            "job": JOB,
+            "parsed_text": RESUME_A,
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
+        ctx,
+    )
     assert res.ok, res.error
     dims = {d["id"]: d for d in res.data["dimensions"]}
     assert dims["d01"]["status"] == DimensionStatus.INSUFFICIENT_EVIDENCE.value
     assert dims["d01"]["score"] is None and dims["d01"]["quote"] == ""
+    assert dims["d01"]["evidence_ids"] == []
     assert dims["d08"]["status"] == DimensionStatus.OPTIONAL_MISSING.value
     assert dims["d08"]["score"] == 0.0 and dims["d08"]["quote"] == ""
+    assert dims["d08"]["evidence_ids"] == []
 
 
 # --------------------------------------------------------------------------- #
@@ -408,7 +530,18 @@ async def test_blue_team_review_scores_and_reflect_hook(registry, bundle):
     text = RESUME_A + f"\n{MOCK_NEG_REFLECT}\n"
     ctx = _ctx(bundle)
     data = await _profile(registry, ctx, text)
-    m = await registry.invoke("match-score", {"job": JOB, "parsed_text": text, "profile": data["profile"]}, ctx)
+    rb = await _resume_bundle(registry, ctx, text)
+    m = await registry.invoke(
+        "match-score",
+        {
+            "job": JOB,
+            "parsed_text": text,
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
+        ctx,
+    )
     initial = {d["id"]: d["score"] for d in m.data["dimensions"]}
     b = await registry.invoke(
         "blue-team-review",
@@ -417,7 +550,19 @@ async def test_blue_team_review_scores_and_reflect_hook(registry, bundle):
     )
     assert b.ok, b.error
     assert set(b.data["scores"]) == {f"d{i:02d}" for i in range(1, 12)}
-    assert b.data["scores"]["d01"] == max(0.0, initial["d01"] - 2.0)
+    # v0.2 初评来自证据目录（d01=7），蓝军 mock 按独立文本基线（d01=9）后再减 2：
+    # 用无 marker 的蓝军基线对照，验证 reflect hook 只对 d01 施加 -2，其余维度不变。
+    base_data = await _profile(registry, ctx, RESUME_A)
+    base_b = await registry.invoke(
+        "blue-team-review",
+        {"job": JOB, "parsed_text": RESUME_A, "profile": base_data["profile"], "initial": initial},
+        ctx,
+    )
+    assert base_b.ok, base_b.error
+    assert b.data["scores"]["d01"] == max(0.0, base_b.data["scores"]["d01"] - 2.0)
+    for dim_id, score in base_b.data["scores"].items():
+        if dim_id != "d01":
+            assert b.data["scores"][dim_id] == score
 
 
 # --------------------------------------------------------------------------- #
@@ -427,12 +572,24 @@ async def test_question_gen_covers_must_have_and_gaps(registry, bundle):
     text = RESUME_A + "\n缺少大规模分布式经验。\n"
     ctx = _ctx(bundle)
     data = await _profile(registry, ctx, text)
-    m = await registry.invoke("match-score", {"job": JOB, "parsed_text": res_text(text), "profile": data["profile"]}, ctx)
+    rb = await _resume_bundle(registry, ctx, text)
+    m = await registry.invoke(
+        "match-score",
+        {
+            "job": JOB,
+            "parsed_text": res_text(text),
+            "profile": data["profile"],
+            "doc_id": "resume_a",
+            "resume_evidence_bundle": rb,
+        },
+        ctx,
+    )
     ev_ids = [s["evidence_id"] for s in data["profile"]["source_spans"]]
-    for d in m.data["dimensions"]:
-        sp = verify_evidence(text, d["quote"], "resume_a", field=d["id"])
-        if sp is not None:
-            ev_ids.append(sp.evidence_id)
+    checked = _validate_match(bundle, m.data["dimensions"], rb, data["profile"], text)
+    assert checked["misses"] == []
+    for d in checked["dimensions"]:
+        if d["span"] is not None:
+            ev_ids.append(d["span"]["evidence_id"])
     ev_ids = list(dict.fromkeys(ev_ids))
     required_gaps = [d["id"] for d in m.data["dimensions"] if d["gap"]]
     res = await registry.invoke(

@@ -537,6 +537,7 @@ _RESUME_TAXONOMY_TOP_KEYS = frozenset(
         "extra_sections",
         "slot_fields",
         "categories",
+        "evidence_dimensions",
     }
 )
 
@@ -753,6 +754,46 @@ def validate_resume_taxonomy(
                 f"{rel} 忽略文档标题 {raw_ignore!r} 与业务章节别名冲突（类别 {alias_registry[key]}）"
             )
         ignore_seen[key] = raw_ignore
+
+    # S3：11 维证据规则（维度 → 槽位/字段白名单 + 内容约束）；必须覆盖 rubric 11 维。
+    evidence_dims = _require_mapping(cfg, "evidence_dimensions", rel)
+    expected_dim_ids = {f"d{i:02d}" for i in range(1, EXPECTED_DIMENSION_COUNT + 1)}
+    if set(evidence_dims) != expected_dim_ids:
+        raise ConfigError(
+            f"{rel} evidence_dimensions 必须恰覆盖 {sorted(expected_dim_ids)}（当前 {sorted(evidence_dims)}）"
+        )
+    allowed_constraints = {"quantified", "major_only", "no_degree_or_school"}
+    for dim_id, rule in evidence_dims.items():
+        if not isinstance(rule, dict):
+            raise ConfigError(f"{rel} evidence_dimensions.{dim_id} 必须为 mapping")
+        rule_slots = _require_mapping(rule, "slots", f"{rel} evidence_dimensions.{dim_id}")
+        if not rule_slots:
+            raise ConfigError(f"{rel} evidence_dimensions.{dim_id}.slots 不能为空")
+        for slot, fields in rule_slots.items():
+            if slot not in expected_slots or slot == "extra_sections":
+                raise ConfigError(
+                    f"{rel} evidence_dimensions.{dim_id}.slots 含未知槽位 {slot!r}"
+                )
+            fields = _check_unique_str_list(
+                fields, f"{rel} evidence_dimensions.{dim_id}.slots.{slot}"
+            )
+            allowed_fields = set(slot_fields[slot]["evidence_fields"])
+            bad = [f for f in fields if f not in allowed_fields]
+            if bad:
+                raise ConfigError(
+                    f"{rel} evidence_dimensions.{dim_id}.slots.{slot} 含槽位未声明字段: {bad}"
+                )
+        constraints = _resume_optional_str_list(
+            rule.get("constraints", []), f"{rel} evidence_dimensions.{dim_id}.constraints"
+        )
+        bad_constraints = [c for c in constraints if c not in allowed_constraints]
+        if bad_constraints:
+            raise ConfigError(
+                f"{rel} evidence_dimensions.{dim_id}.constraints 非法: {bad_constraints}"
+            )
+    dim10 = evidence_dims["d10"]["slots"]
+    if set(dim10) != {"education"} or list(dim10["education"]) != ["major"]:
+        raise ConfigError(f"{rel} evidence_dimensions.d10 必须仅允许 education.major")
 
 
 # --------------------------------------------------------------------------- #

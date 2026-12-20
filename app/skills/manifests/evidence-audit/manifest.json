@@ -1,0 +1,152 @@
+{
+  "manifest_version": 1,
+  "order": 9,
+  "name": "evidence-audit",
+  "version": "1.0.0",
+  "scenario": "scenario1",
+  "description": "独立证据审计评分卡：只输出 supported/confidence/checks/reason，不改变维度分/总分/结论",
+  "handler": "_evidence_audit",
+  "prompt_version": "evidence-audit@v0.1",
+  "deterministic": false,
+  "timeout": 15,
+  "max_tokens": 2048,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 300000,
+    "max_output_chars": 20000
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "job",
+      "parsed_text",
+      "dimensions",
+      "resume_evidence_bundle"
+    ],
+    "properties": {
+      "job": {
+        "type": "object"
+      },
+      "parsed_text": {
+        "type": "string"
+      },
+      "profile": {
+        "type": "object"
+      },
+      "dimensions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "resume_evidence_bundle": {
+        "type": "object"
+      },
+      "llm_redacted_text": {
+        "type": "string"
+      },
+      "doc_id": {
+        "type": "string",
+        "description": "简历文档 ID（可选，用于目录脱敏视图对齐）"
+      }
+    },
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "audit"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "audit": {
+        "type": "object",
+        "required": [
+          "supported",
+          "confidence",
+          "checks",
+          "reason",
+          "rubric_version",
+          "verdict",
+          "threshold_band",
+          "thresholds",
+          "heuristic",
+          "threshold_note"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "supported": {
+            "type": "boolean"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "rubric_version": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "manual",
+              "reject"
+            ]
+          },
+          "threshold_band": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "thresholds": {
+            "type": "object",
+            "required": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "properties": {
+              "low": {
+                "type": "number"
+              },
+              "medium": {
+                "type": "number"
+              },
+              "high": {
+                "type": "number"
+              }
+            }
+          },
+          "heuristic": {
+            "type": "boolean"
+          },
+          "threshold_note": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

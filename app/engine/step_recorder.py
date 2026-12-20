@@ -358,6 +358,27 @@ def _summarize_result(result: Any) -> dict[str, Any]:
             "total_chars": int(ev_meta.get("total_chars") or 0),
             "covered_chars": int(ev_meta.get("covered_chars") or 0),
         }
+    audit = result.get("evidence_audit")
+    if isinstance(audit, dict):
+        checks = audit.get("checks")
+        summary["evidence_audit"] = {
+            "status": str(audit.get("status") or ""),
+            "supported": audit.get("supported") if isinstance(audit.get("supported"), bool) else None,
+            "confidence": audit.get("confidence")
+            if isinstance(audit.get("confidence"), (int, float)) and not isinstance(audit.get("confidence"), bool)
+            else None,
+            "verdict": str(audit.get("verdict") or ""),
+            "rubric_version": str(audit.get("rubric_version") or ""),
+            "threshold_band": str(audit.get("threshold_band") or ""),
+            "heuristic": bool(audit.get("heuristic")),
+            "checks_count": len(checks) if isinstance(checks, list) else 0,
+            "prompt_version": str(audit.get("prompt_version") or ""),
+            "prompt_hash": str(audit.get("prompt_hash") or ""),
+            "model": str(audit.get("model") or ""),
+            "mode": str(audit.get("mode") or ""),
+            "error_code": str(audit.get("error_code") or ""),
+            "error_message": _redact_short(audit.get("error_message") or "", 200),
+        }
     qs = result.get("question_set")
     if isinstance(qs, dict):
         summary["question_set"] = {
@@ -398,12 +419,28 @@ def _summarize_skills(audit: list[dict[str, Any]] | None) -> list[dict[str, Any]
     return out
 
 
-def _derive_primary_meta(audit: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """选主 Skill 元数据：优先带真实 prompt_hash 的 LLM 调用，其次最后一个调用。"""
+def _derive_primary_meta(
+    audit: list[dict[str, Any]] | None, node_name: str = ""
+) -> dict[str, Any]:
+    """选主 Skill 元数据：优先带真实 prompt_hash 的 LLM 调用，其次最后一个调用。
+
+    match_draft 节点内会依次调用 resume-extract / match-score / evidence-audit；
+    节点主 prompt 元数据仍应归属 match-score（报告 prompt_version/hash 口径不变），
+    evidence-audit 作为独立 skill 记录保留在 skills[] 与 result.evidence_audit。
+    """
     entries = list(audit or [])
     if not entries:
         return {}
     with_hash = [e for e in entries if str((e.get("meta") or {}).get("prompt_hash") or "")]
+    # 节点内可能包含复评/审计等附加调用；节点主 prompt 归属该节点的主评测 Skill。
+    primary_skill = {
+        "match_draft": "match-score",
+        "blue_team_reflect": "blue-team-review",
+    }.get(node_name)
+    if primary_skill:
+        for e in with_hash:
+            if str(e.get("skill") or "") == primary_skill:
+                return e
     chosen = with_hash[-1] if with_hash else entries[-1]
     return chosen
 
@@ -465,7 +502,7 @@ def wrap_node_with_recorder(
             _current_audit_sink.reset(token)
             latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
             audit_snapshot = list(sink)
-            primary = _derive_primary_meta(audit_snapshot)
+            primary = _derive_primary_meta(audit_snapshot, node_name)
             meta = primary.get("meta") or {}
             skills = _summarize_skills(audit_snapshot)
             output = {

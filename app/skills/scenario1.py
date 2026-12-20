@@ -35,6 +35,16 @@ from app.domain.models import (
 )
 from app.domain.resume_evidence import ResumeEvidenceValidationError
 from app.services.ingest import parse_file, parse_text_document
+from app.services.evidence_validation import (
+    AUDIT_THRESHOLD_NOTE,
+    DIMENSION_RULE_VERSION,
+    EVIDENCE_AUDIT_DEFAULT_BAND,
+    audit_thresholds,
+    audit_verdict,
+    catalog_view_for_llm,
+    load_dimension_rules,
+    public_dimension_rules,
+)
 from app.services.matching import verify_evidence
 from app.services.pii import build_llm_redacted_text
 from app.services.resume_evidence import (
@@ -605,14 +615,20 @@ async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOu
 # --------------------------------------------------------------------------- #
 # 3) match-score / repair-evidence 共用：把 LLM 原始维度归一为合法 DimensionScore
 # --------------------------------------------------------------------------- #
-def _normalize_dimensions(
+def _normalize_dimensions_v2(
     raw_items: Any,
     rubric_dims: list[dict[str, Any]],
     *,
     allowed_ids: set[str] | None = None,
     strict_full: bool = True,
+    preserve_evidence: bool = False,
 ) -> list[dict[str, Any]]:
-    """按配置权威归一维度；id 集合/分值非法 → LLM_BAD_SCHEMA（可重试）。"""
+    """证据 v2 维度归一：LLM 只提供 id/score/status/gap/confidence/evidence_ids。
+
+    - 不采信 LLM 输出的 quote/span（一律清空，由确定性校验回填）；
+    - ``evidence_ids`` 必须是字符串数组；空数组/非法 id 由共享校验阶段处理；
+    - 分值/状态规则与 v0.1 一致（核心维不给 0 分、可选成果维无证据 0 分）。
+    """
     if not isinstance(raw_items, list):
         raise SkillExecutionError("LLM_BAD_SCHEMA", "LLM 输出的 dimensions 必须是数组", retryable=True)
     by_cfg = {str(d["id"]): d for d in rubric_dims}
@@ -636,13 +652,25 @@ def _normalize_dimensions(
         raw_status = str(item.get("status") or "").strip().lower()
         if raw_status not in ("scored", "insufficient_evidence", "optional_missing", ""):
             raise SkillExecutionError("LLM_BAD_SCHEMA", f"{dim_id} 非法 status={raw_status!r}", retryable=True)
-        quote = _clean_str(item.get("quote"), 500)
         gap = _clean_str(item.get("gap"), 300)
         confidence = _confidence(item.get("confidence"))
         raw_score = item.get("score")
         score = _num_score(raw_score)
         if raw_score is not None and score is None and raw_status == "scored":
             raise SkillExecutionError("LLM_BAD_SCHEMA", f"{dim_id} 分值非法或越界: {raw_score!r}", retryable=True)
+
+        raw_eids = item.get("evidence_ids", [])
+        if raw_eids is None:
+            raw_eids = []
+        if not isinstance(raw_eids, list):
+            raise SkillExecutionError("LLM_BAD_SCHEMA", f"{dim_id} evidence_ids 必须是数组", retryable=True)
+        evidence_ids: list[str] = []
+        for eid in raw_eids:
+            if not isinstance(eid, str):
+                raise SkillExecutionError("LLM_BAD_SCHEMA", f"{dim_id} evidence_ids 元素必须是字符串", retryable=True)
+            eid = eid.strip()
+            if eid and eid not in evidence_ids:
+                evidence_ids.append(eid)
 
         if raw_status == "":
             raw_status = "scored" if score is not None else "insufficient_evidence"
@@ -654,20 +682,20 @@ def _normalize_dimensions(
                 status = DimensionStatus.SCORED
                 filled_score: float | None = score
             else:
-                # 核心维不允许 optional_missing；缺证据一律 insufficient_evidence（不按 0 分计）
                 status = DimensionStatus.INSUFFICIENT_EVIDENCE
                 filled_score = None
-                quote = ""
+                if not preserve_evidence:
+                    evidence_ids = []
                 gap = gap or "核心维缺少可回验证据，不按 0 分计"
         else:
             if raw_status in ("scored",) and score is not None:
                 status = DimensionStatus.SCORED
                 filled_score = score
             else:
-                # 可选成果维无证据：强制 0 分、quote 为空（禁止空引用给分）
                 status = DimensionStatus.OPTIONAL_MISSING
                 filled_score = 0.0
-                quote = ""
+                if not preserve_evidence:
+                    evidence_ids = []
                 gap = gap or "可选成果维无证据（按 0 分计）"
 
         seen[dim_id] = {
@@ -676,45 +704,70 @@ def _normalize_dimensions(
             "weight": float(cfg["weight"]),
             "core": core,
             "score": filled_score,
-            "quote": quote,
+            "quote": "",
             "span": None,
             "status": status.value,
             "gap": gap,
             "confidence": confidence,
+            "evidence_ids": evidence_ids,
         }
     if strict_full and set(seen) != expected:
         missing = sorted(expected - set(seen))
         raise SkillExecutionError("LLM_BAD_SCHEMA", f"缺少维度: {missing}", retryable=True)
-    # 按 rubric 顺序返回
     order = [str(d["id"]) for d in rubric_dims]
     return sorted(seen.values(), key=lambda x: order.index(x["id"]))
+
+
+def _resume_bundle_inputs(
+    payload: dict[str, Any], parsed_text: str, ctx: SkillContext
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """返回 (llm 证据目录视图, 规则视图, 规则原文)，缺失/非法一律 fail-closed。"""
+    bundle = payload.get("resume_evidence_bundle")
+    if not isinstance(bundle, dict):
+        raise SkillExecutionError("INVALID_INPUT", "证据 v2 需要 resume_evidence_bundle(dict)")
+    catalog = bundle.get("evidence_catalog")
+    if not isinstance(catalog, list):
+        raise SkillExecutionError("INVALID_INPUT", "resume_evidence_bundle 缺少 evidence_catalog 数组")
+    redacted_text = _llm_redacted_view(payload, parsed_text)
+    doc_id = str(payload.get("doc_id") or "")
+    if not doc_id:
+        for entry in catalog:
+            if isinstance(entry, dict) and entry.get("doc_id"):
+                doc_id = str(entry["doc_id"])
+                break
+    catalog_view = catalog_view_for_llm(catalog, redacted_text, doc_id=doc_id)
+    rubric_dims = rubric_public_dims(ctx.bundle)
+    try:
+        rules = load_dimension_rules(ctx.bundle.taxonomy)
+    except ValueError as exc:
+        raise SkillExecutionError("EVIDENCE_RULES_INVALID", str(exc), retryable=False) from exc
+    rules_view = public_dimension_rules(rules, rubric_dims)
+    return catalog_view, rules_view, rules
 
 
 async def _match_score(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
     job = payload.get("job")
     parsed_text = payload.get("parsed_text")
-    profile = payload.get("profile")
-    if not isinstance(job, dict) or not isinstance(parsed_text, str) or not isinstance(profile, dict):
-        raise SkillExecutionError("INVALID_INPUT", "match-score 需要 job(dict)/parsed_text(str)/profile(dict)")
+    if not isinstance(job, dict) or not isinstance(parsed_text, str):
+        raise SkillExecutionError("INVALID_INPUT", "match-score 需要 job(dict)/parsed_text(str)")
     rubric_dims = rubric_public_dims(ctx.bundle)
-    redacted_text = _llm_redacted_view(payload, parsed_text)
+    catalog_view, rules_view, _rules = _resume_bundle_inputs(payload, parsed_text, ctx)
     job_view = _job_view(job)
-    profile_view = profile_summary(profile)
     rendered = _render_prompt(
         "match-score",
         {
             "job": job_view,
             "rubric_dims": rubric_dims,
-            "profile_summary": profile_view,
-            "llm_redacted_text": redacted_text,
+            "dimension_rules": rules_view,
+            "evidence_catalog": catalog_view,
         },
         ctx,
     )
     input_data = {
         "job": job_view,
-        "llm_redacted_text": redacted_text,
-        "profile": profile_view,
         "rubric_dims": rubric_dims,
+        "dimension_rules": rules_view,
+        "evidence_catalog": catalog_view,
     }
     raw, tokens, model = await call_llm_json(
         ctx,
@@ -723,7 +776,7 @@ async def _match_score(payload: dict[str, Any], ctx: SkillContext) -> SkillOutco
         user_prompt=rendered.user,
         input_data=input_data,
     )
-    dims = _normalize_dimensions(raw.get("dimensions"), rubric_dims)
+    dims = _normalize_dimensions_v2(raw.get("dimensions"), rubric_dims)
     return SkillOutcome(
         data={"dimensions": dims},
         evidence_refs=[],
@@ -737,46 +790,53 @@ async def _match_score(payload: dict[str, Any], ctx: SkillContext) -> SkillOutco
 async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
     job = payload.get("job")
     parsed_text = payload.get("parsed_text")
-    profile = payload.get("profile")
     misses = payload.get("misses")
-    if not isinstance(job, dict) or not isinstance(parsed_text, str) or not isinstance(profile, dict):
-        raise SkillExecutionError("INVALID_INPUT", "repair-evidence 需要 job/parsed_text/profile")
+    if not isinstance(job, dict) or not isinstance(parsed_text, str):
+        raise SkillExecutionError("INVALID_INPUT", "repair-evidence 需要 job(dict)/parsed_text(str)")
     if not isinstance(misses, list) or not misses:
         raise SkillExecutionError("INVALID_INPUT", "repair-evidence 需要非空 misses 列表")
-    miss_ids = {str(m.get("id")) for m in misses if isinstance(m, dict) and m.get("id")}
+    miss_rows = [m for m in misses if isinstance(m, dict) and m.get("id")]
+    miss_ids = {str(m.get("id")) for m in miss_rows}
     if not miss_ids:
         raise SkillExecutionError("INVALID_INPUT", "misses 缺少 id")
     rubric_dims = rubric_public_dims(ctx.bundle)
+    catalog_view, rules_view, _rules = _resume_bundle_inputs(payload, parsed_text, ctx)
     miss_view = [
         {
             "id": str(m.get("id")),
+            "name": str(m.get("name") or ""),
+            "core": bool(m.get("core", True)),
+            "status": str(m.get("status") or "scored"),
             "score": m.get("score"),
-            "gap": m.get("gap", ""),
-            "reason": m.get("reason", ""),
+            "confidence": m.get("confidence"),
+            "gap": str(m.get("gap") or ""),
+            "reason": str(m.get("reason") or ""),
+            "detail": str(m.get("detail") or ""),
+            "allowed_slots": [str(x) for x in (m.get("allowed_slots") or [])],
+            "allowed_fields": [str(x) for x in (m.get("allowed_fields") or [])],
+            "candidate_evidence_ids": [str(x) for x in (m.get("candidate_evidence_ids") or [])],
+            "invalid_ids": [str(x) for x in (m.get("invalid_ids") or [])],
         }
-        for m in misses
-        if isinstance(m, dict) and m.get("id")
+        for m in miss_rows
     ]
-    redacted_text = _llm_redacted_view(payload, parsed_text)
     job_view = _job_view(job)
-    profile_view = profile_summary(profile)
     rendered = _render_prompt(
         "match-evidence-repair",
         {
             "job": job_view,
             "rubric_dims": rubric_dims,
-            "profile_summary": profile_view,
+            "dimension_rules": rules_view,
             "misses": miss_view,
-            "llm_redacted_text": redacted_text,
+            "evidence_catalog": catalog_view,
         },
         ctx,
     )
     input_data = {
         "job": job_view,
-        "llm_redacted_text": redacted_text,
-        "profile": profile_view,
         "rubric_dims": rubric_dims,
+        "dimension_rules": rules_view,
         "misses": miss_view,
+        "evidence_catalog": catalog_view,
     }
     raw, tokens, model = await call_llm_json(
         ctx,
@@ -785,11 +845,116 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
         user_prompt=rendered.user,
         input_data=input_data,
     )
-    dims = _normalize_dimensions(
-        raw.get("dimensions"), rubric_dims, allowed_ids=miss_ids, strict_full=False
+    dims = _normalize_dimensions_v2(
+        raw.get("dimensions"),
+        rubric_dims,
+        allowed_ids=miss_ids,
+        strict_full=False,
+        preserve_evidence=True,
     )
+    # 修复只允许重选 evidence_ids；原评分/状态/置信度/短板说明由代码保留，防止顺手改分
+    by_miss = {str(m.get("id")): m for m in miss_rows}
+    for d in dims:
+        m = by_miss.get(str(d["id"])) or {}
+        d["score"] = m.get("score")
+        d["status"] = "scored"
+        d["confidence"] = m.get("confidence")
+        d["gap"] = str(m.get("gap") or "")
     return SkillOutcome(
         data={"dimensions": dims, "requested_ids": sorted(miss_ids)},
+        evidence_refs=[],
+        tokens=tokens,
+        model=model,
+        prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
+    )
+
+
+_AUDIT_KEYS = {"supported", "confidence", "checks", "reason", "rubric_version"}
+
+
+async def _evidence_audit(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
+    """独立证据审计：只输出固定 JSON 评分卡，不参与分数计算、不能推翻确定性校验。"""
+    job = payload.get("job")
+    parsed_text = payload.get("parsed_text")
+    dimensions = payload.get("dimensions")
+    if not isinstance(job, dict) or not isinstance(parsed_text, str):
+        raise SkillExecutionError("INVALID_INPUT", "evidence-audit 需要 job(dict)/parsed_text(str)")
+    if not isinstance(dimensions, list):
+        raise SkillExecutionError("INVALID_INPUT", "evidence-audit 需要 dimensions 数组")
+    rubric_dims = rubric_public_dims(ctx.bundle)
+    catalog_view, rules_view, _rules = _resume_bundle_inputs(payload, parsed_text, ctx)
+    dims_view = [
+        {
+            "id": str(d.get("id") or ""),
+            "status": str(d.get("status") or ""),
+            "score": d.get("score"),
+            "confidence": d.get("confidence"),
+            "gap": str(d.get("gap") or ""),
+            "evidence_ids": [str(x) for x in (d.get("evidence_ids") or [])],
+        }
+        for d in dimensions
+        if isinstance(d, dict)
+    ]
+    job_view = _job_view(job)
+    context = {
+        "job": job_view,
+        "rubric_dims": rubric_dims,
+        "dimension_rules": rules_view,
+        "dimensions": dims_view,
+        "evidence_catalog": catalog_view,
+    }
+    rendered = _render_prompt("evidence-audit", context, ctx)
+    raw, tokens, model = await call_llm_json(
+        ctx,
+        purpose="evidence_audit",
+        system_prompt=rendered.system,
+        user_prompt=rendered.user,
+        input_data=context,
+    )
+    if not isinstance(raw, dict) or set(raw.keys()) != _AUDIT_KEYS:
+        raise SkillExecutionError(
+            "LLM_BAD_SCHEMA", "evidence-audit 必须只输出 supported/confidence/checks/reason/rubric_version", retryable=True
+        )
+    supported = raw.get("supported")
+    if type(supported) is not bool:
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "evidence-audit supported 必须是布尔值", retryable=True)
+    confidence = raw.get("confidence")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "evidence-audit confidence 必须是 0..1 数值", retryable=True)
+    confidence = float(confidence)
+    if not (0.0 <= confidence <= 1.0):
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "evidence-audit confidence 越界", retryable=True)
+    checks = raw.get("checks")
+    if (
+        not isinstance(checks, list)
+        or not checks
+        or any(not isinstance(x, str) or not x.strip() for x in checks)
+    ):
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "evidence-audit checks 必须是非空字符串数组", retryable=True)
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "evidence-audit reason 必须是非空字符串", retryable=True)
+    rubric_version = raw.get("rubric_version")
+    if rubric_version != DIMENSION_RULE_VERSION:
+        raise SkillExecutionError(
+            "LLM_BAD_SCHEMA", f"evidence-audit rubric_version 不一致: {rubric_version!r}", retryable=True
+        )
+    verdict = audit_verdict(supported, confidence, band=EVIDENCE_AUDIT_DEFAULT_BAND)
+    audit = {
+        "supported": supported,
+        "confidence": confidence,
+        "checks": [str(x)[:200] for x in checks[:20]],
+        "reason": reason[:500],
+        "rubric_version": rubric_version,
+        "verdict": verdict,
+        "threshold_band": EVIDENCE_AUDIT_DEFAULT_BAND,
+        "thresholds": audit_thresholds(),
+        "heuristic": True,
+        "threshold_note": AUDIT_THRESHOLD_NOTE,
+    }
+    return SkillOutcome(
+        data={"audit": audit},
         evidence_refs=[],
         tokens=tokens,
         model=model,

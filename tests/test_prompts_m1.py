@@ -22,6 +22,7 @@ TEMPLATE_NAMES = [
     "question-gen",
     "question-supplement",
     "resume-extract",
+    "evidence-audit",
     "interview_answer_analyze",
     "interview_turn_plan",
     "interview_compose_reply",
@@ -37,8 +38,41 @@ def _ctx_for(name: str) -> dict:
         return {
             "job": {"title": "后端工程师", "must_have": ["Python"]},
             "rubric_dims": [{"id": "d01", "name": "核心技能匹配", "anchors": {"5": "强", "3": "中", "1": "弱"}}],
-            "profile_summary": {"name": "候选人", "skills": {"hard": ["Python"]}},
-            "llm_redacted_text": "姓名：***\n技能：Python\n",
+            "dimension_rules": [{"id": "d01", "allowed_slots": {"skills": ["name"]}, "constraints": []}],
+            "evidence_catalog": [
+                {
+                    "evidence_id": "ev:doc-m1:skills.name:0:10",
+                    "slot": "skills",
+                    "field": "name",
+                    "section_label": "技能",
+                    "quote": "姓名：***\n技能：Python\n",
+                }
+            ],
+        }
+    if name == "evidence-audit":
+        return {
+            "job": {"title": "后端工程师", "must_have": ["Python"]},
+            "rubric_dims": [{"id": "d01", "name": "核心技能匹配"}],
+            "dimension_rules": [{"id": "d01", "allowed_slots": {"skills": ["name"]}, "constraints": []}],
+            "dimensions": [
+                {
+                    "id": "d01",
+                    "status": "scored",
+                    "score": 7,
+                    "confidence": 0.8,
+                    "gap": "",
+                    "evidence_ids": ["ev:doc-m1:skills.name:0:10"],
+                }
+            ],
+            "evidence_catalog": [
+                {
+                    "evidence_id": "ev:doc-m1:skills.name:0:10",
+                    "slot": "skills",
+                    "field": "name",
+                    "section_label": "技能",
+                    "quote": "姓名：***\n技能：Python\n",
+                }
+            ],
         }
     if name == "blue-team-review":
         return {
@@ -137,9 +171,26 @@ def _ctx_for(name: str) -> dict:
         return {
             "job": {"title": "后端工程师", "must_have": ["Python"]},
             "rubric_dims": [{"id": "d01", "name": "核心技能匹配"}],
-            "profile_summary": {"skills": {"hard": ["Python"]}},
-            "misses": [{"id": "d01", "score": 7, "gap": "需补证据", "reason": "quote 无法定位"}],
-            "llm_redacted_text": "姓名：***\\n技能：Python\\n",
+            "dimension_rules": [{"id": "d01", "allowed_slots": {"skills": ["name"]}, "constraints": []}],
+            "misses": [
+                {
+                    "id": "d01",
+                    "score": 7,
+                    "status": "scored",
+                    "gap": "需补证据",
+                    "reason": "证据无法回验",
+                    "candidate_evidence_ids": ["ev:doc-m1:skills.name:0:10"],
+                }
+            ],
+            "evidence_catalog": [
+                {
+                    "evidence_id": "ev:doc-m1:skills.name:0:10",
+                    "slot": "skills",
+                    "field": "name",
+                    "section_label": "技能",
+                    "quote": "姓名：***\n技能：Python\n",
+                }
+            ],
         }
     return {
         "job": {"title": "后端工程师", "must_have": ["Python"]},
@@ -167,8 +218,12 @@ def test_default_prompts_dir_lists_all_templates() -> None:
 def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) -> None:
     loader = PromptLoader()
     tpl = loader.load(name)
-    # F-07：question-supplement 升 v0.2（整份重出 + previous_questions），其余模板仍 v0.1
-    expected_version = "v0.2" if name == "question-supplement" else "v0.1"
+    # F-07：question-supplement 升 v0.2（整份重出 + previous_questions）；
+    # S3：match-score / match-evidence-repair 升 v0.2（仅输出 evidence_ids，后端回填主引用），其余模板 v0.1
+    if name in {"question-supplement", "match-score", "match-evidence-repair"}:
+        expected_version = "v0.2"
+    else:
+        expected_version = "v0.1"
     assert tpl.version == expected_version
     assert tpl.prompt_version == f"{name}@{expected_version}"
     assert tpl.model
@@ -206,12 +261,13 @@ def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) ->
 def test_template_versions_and_changelog_are_exposed() -> None:
     loader = PromptLoader()
     assert loader.prompt_version("extract-profile") == "extract-profile@v0.1"
-    assert loader.prompt_version("match-score") == "match-score@v0.1"
+    assert loader.prompt_version("match-score") == "match-score@v0.2"
     assert loader.prompt_version("blue-team-review") == "blue-team-review@v0.1"
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
-    assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.1"
+    assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.2"
     assert loader.prompt_version("question-supplement") == "question-supplement@v0.2"
     assert loader.prompt_version("resume-extract") == "resume-extract@v0.1"
+    assert loader.prompt_version("evidence-audit") == "evidence-audit@v0.1"
     for interview_name in (
         "interview_answer_analyze",
         "interview_turn_plan",

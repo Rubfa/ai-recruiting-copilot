@@ -108,6 +108,7 @@ async def test_happy_path_zero_writes_before_resume_then_pass_locks_question_set
             "extract_profile": 1,
             "resume_extract": 1,
             "match_scores": 1,
+            "evidence_audit": 1,
             "blue_team_review": 1,
         }
         # 两个库都在且分离
@@ -259,6 +260,7 @@ async def test_reject_rerun_from_match_draft(tmp_path: Path) -> None:
             "extract_profile": 1,
             "resume_extract": 2,
             "match_scores": 2,
+            "evidence_audit": 2,
             "blue_team_review": 2,
         }
         # 旧版本只读终态
@@ -316,6 +318,7 @@ async def test_reject_rerun_from_extract_profile(tmp_path: Path) -> None:
             "extract_profile": 2,
             "resume_extract": 2,
             "match_scores": 2,
+            "evidence_audit": 2,
             "blue_team_review": 2,
         }
         r3 = await eng.resume("app-rerun-ep", PASS, run_version=2)

@@ -44,6 +44,7 @@ EXPECTED_NAMES = [
     "question-gen",
     "supplement-questions",
     "resume-extract",
+    "evidence-audit",
 ]
 
 JOB = {
@@ -96,7 +97,7 @@ def test_registry_loads_exactly_manifest_defined_skills(registry):
     manifests = load_manifests_dir(default_manifest_dir())
     assert [m.name for m in manifests] == EXPECTED_NAMES
     assert [s["name"] for s in registry.list()] == EXPECTED_NAMES
-    assert len(manifests) == len(registry.list()) == 8
+    assert len(manifests) == len(registry.list()) == 9
 
     for m in manifests:
         spec = registry.get(m.name)
@@ -455,7 +456,7 @@ def test_missing_required_manifest_field_fails_with_skill_and_field(tmp_path, fi
 
 def test_all_real_manifests_have_required_resource_fields():
     manifests = load_manifests_dir(default_manifest_dir())
-    assert len(manifests) == 8
+    assert len(manifests) == 9
     for m in manifests:
         assert isinstance(m.timeout, float) and 0 < m.timeout <= 600
         assert isinstance(m.max_tokens, int) and not isinstance(m.max_tokens, bool) and m.max_tokens > 0
@@ -617,9 +618,9 @@ async def test_registry_manifest_input_gate_on_real_skill(registry, bundle):
 
 
 # --------------------------------------------------------------------------- #
-# 5) 8 个 Skill 全链路真实出参通过 output_schema（registry 内部已强校验）
+# 5) 9 个 Skill 全链路真实出参通过 output_schema（registry 内部已强校验）
 # --------------------------------------------------------------------------- #
-async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
+async def test_all_skills_flow_outputs_match_manifest(registry, bundle):
     ctx = _ctx(bundle)
     seen: list[str] = []
 
@@ -636,16 +637,46 @@ async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
         {"doc_id": "resume_flow", "parsed_text": ing["parsed_text"], "injection_hits": ing["injection_hits"]},
     )
     profile = prof["profile"]
-    match = await call(
-        "match-score",
-        {"job": JOB, "parsed_text": ing["parsed_text"], "profile": profile},
+    # 证据 v2：resume-extract 产出已核验证据目录，评分/修复/审计均只消费该目录
+    resume = await call(
+        "resume-extract",
+        {
+            "doc_id": "resume_flow",
+            "parsed_text": ing["parsed_text"],
+            "llm_redacted_text": ing.get("llm_redacted_text") or ing["parsed_text"],
+            "injection_hits": ing.get("injection_hits") or [],
+        },
     )
+    match_payload = {
+        "job": JOB,
+        "parsed_text": ing["parsed_text"],
+        "profile": profile,
+        "doc_id": "resume_flow",
+        "resume_evidence_bundle": resume,
+    }
+    match = await call("match-score", match_payload)
     dims = match["dimensions"]
-    miss = {"id": dims[0]["id"], "score": dims[0]["score"], "gap": dims[0]["gap"], "reason": "manifest 测试"}
     await call(
-        "repair-evidence",
-        {"job": JOB, "parsed_text": ing["parsed_text"], "profile": profile, "misses": [miss]},
+        "evidence-audit",
+        {
+            "job": JOB,
+            "parsed_text": ing["parsed_text"],
+            "doc_id": "resume_flow",
+            "profile": profile,
+            "dimensions": dims,
+            "resume_evidence_bundle": resume,
+        },
     )
+    miss = {
+        "id": dims[0]["id"],
+        "score": dims[0]["score"],
+        "status": dims[0]["status"],
+        "confidence": dims[0]["confidence"],
+        "gap": dims[0]["gap"],
+        "reason": "manifest 测试",
+        "candidate_evidence_ids": [],
+    }
+    await call("repair-evidence", {**match_payload, "misses": [miss]})
     await call(
         "blue-team-review",
         {
@@ -674,17 +705,11 @@ async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
         "supplement-questions",
         {**qpayload, "question_round": 1, "set_version": 2, "previous_errors": ["高危 gap 未覆盖"]},
     )
-    await call(
-        "resume-extract",
-        {
-            "doc_id": "resume_flow",
-            "parsed_text": ing["parsed_text"],
-            "llm_redacted_text": ing.get("llm_redacted_text") or ing["parsed_text"],
-            "injection_hits": ing.get("injection_hits") or [],
-        },
-    )
-
-    assert seen == EXPECTED_NAMES
+    # 调用顺序按依赖（resume-extract → match-score/evidence-audit/repair），
+    # 覆盖集合与注册清单（按 order 排序）逐一对应，且无重复调用。
+    assert set(seen) == set(EXPECTED_NAMES)
+    assert len(seen) == len(EXPECTED_NAMES)
+    assert len(seen) == len(set(seen))
 
 
 # --------------------------------------------------------------------------- #

@@ -68,7 +68,7 @@ DIM_KEYWORD_REGEX: dict[str, re.Pattern[str]] = {
     "d11": re.compile(r"晋升|成长|转型|跨界|自学|负责人|提升|突破|进阶|从.+到|骨干|晋升为"),
 }
 
-QUANT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|ms|qps|tps|人|次|小时|天)", re.IGNORECASE)
+QUANT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|ms|qps|tps|人|次|小时|天|项|版|套|条|个)", re.IGNORECASE)
 YEARS_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*年(?:以上)?(?:的)?(?:工作|开发|研发|从业|相关)?经验|(\d+)\+?\s*years?(?:\s+of)?(?:\s+experience)?",
     re.IGNORECASE,
@@ -435,6 +435,259 @@ def _score_dimensions(inp: dict[str, Any]) -> list[dict[str, Any]]:
     return [results[i] for i in order if i in results]
 
 
+# --------------------------------------------------------------------------- #
+# 2b) 证据 v2：只选已核验 catalog evidence_id 的确定性初评/修复/审计
+# --------------------------------------------------------------------------- #
+_V2_SCORES: dict[str, float] = {
+    "d01": 7.0,
+    "d02": 7.0,
+    "d03": 7.0,
+    # Mock 默认只有一条量化工作行：d04=5 保持“量化影响为高危缺口”的补题/降级负例路径。
+    "d04": 5.0,
+    "d05": 7.0,
+    "d06": 7.0,
+    "d07": 7.0,
+    "d08": 7.0,
+    "d09": 7.0,
+    "d10": 8.0,
+    "d11": 7.0,
+}
+_V2_ASSIGN_PRIORITY: dict[str, int] = {
+    "d04": 0,
+    "d10": 1,
+    "d05": 2,
+    "d01": 3,
+    "d02": 4,
+    "d03": 5,
+    "d06": 6,
+    "d07": 7,
+    "d11": 8,
+    "d08": 9,
+    "d09": 10,
+}
+_V2_DEGREE_WORDS: tuple[str, ...] = (
+    "博士", "硕士", "研究生", "本科", "学士", "大专", "专科", "高中",
+    "Bachelor", "Master", "PhD", "Doctor", "Associate", "大学", "学院", "学校",
+    "University", "College",
+)
+
+
+def _v2_catalog_text(inp: dict[str, Any]) -> str:
+    catalog = inp.get("evidence_catalog") or []
+    return "\n".join(
+        str(e.get("quote") or "") for e in catalog if isinstance(e, dict)
+    )
+
+
+def _v2_rule_allows(rule: dict[str, Any], entry: dict[str, Any]) -> bool:
+    slots = rule.get("allowed_slots") or {}
+    slot = str(entry.get("slot") or "")
+    field = str(entry.get("field") or "")
+    fields = slots.get(slot)
+    return isinstance(fields, list) and field in fields
+
+
+def _v2_content_ok(rule: dict[str, Any], entry: dict[str, Any]) -> bool:
+    constraints = {str(c) for c in (rule.get("constraints") or [])}
+    quote = str(entry.get("quote") or "")
+    if "quantified" in constraints and not QUANT_RE.search(quote):
+        # 与共享校验一致：兼容“提升 20%”这类无单位的量化写法
+        if not re.search(r"(?:提升|降低|下降|减少|增加|缩短|节省|优化)\s*了?\s*\d+(?:\.\d+)?", quote):
+            return False
+    if "major_only" in constraints and (
+        entry.get("slot") != "education" or entry.get("field") != "major"
+    ):
+        return False
+    if "no_degree_or_school" in constraints:
+        lowered = quote.casefold()
+        if any(w.casefold() in lowered for w in _V2_DEGREE_WORDS):
+            return False
+    return True
+
+
+def _score_dimensions_v2(inp: dict[str, Any]) -> list[dict[str, Any]]:
+    """证据 v2 Mock 初评：只输出 evidence_ids，按规则从 catalog 确定性选唯一可核验证据。"""
+    rubric_dims = list(inp.get("rubric_dims") or [])
+    catalog = [
+        e for e in (inp.get("evidence_catalog") or [])
+        if isinstance(e, dict) and e.get("evidence_id")
+    ]
+    rules = {
+        str(r.get("id")): r
+        for r in (inp.get("dimension_rules") or [])
+        if isinstance(r, dict) and r.get("id")
+    }
+    marker_text = _v2_catalog_text(inp)
+    order_ids = [str(d.get("id")) for d in rubric_dims if d.get("id")]
+    if not order_ids:
+        order_ids = sorted({str(e.get("slot") or "") for e in catalog})
+    assigned: dict[str, dict[str, Any]] = {}
+    claimed_ids: set[str] = set()
+    claimed_quotes: set[str] = set()
+    for dim_id in sorted(order_ids, key=lambda x: (_V2_ASSIGN_PRIORITY.get(x, 50), order_ids.index(x))):
+        rule = rules.get(dim_id) or {}
+        for entry in catalog:
+            eid = str(entry.get("evidence_id"))
+            if eid in claimed_ids:
+                continue
+            quote_key = " ".join(str(entry.get("quote") or "").split())
+            if not quote_key or quote_key in claimed_quotes:
+                continue
+            if not _v2_rule_allows(rule, entry):
+                continue
+            if not _v2_content_ok(rule, entry):
+                continue
+            assigned[dim_id] = entry
+            claimed_ids.add(eid)
+            claimed_quotes.add(quote_key)
+            break
+
+    results: dict[str, dict[str, Any]] = {}
+    for dim_id in order_ids:
+        entry = assigned.get(dim_id)
+        if entry is not None:
+            score = _V2_SCORES.get(dim_id, 7.0)
+            if dim_id == "d05":
+                # d05 年限匹配：从目录引文识别候选年数，按岗位年限要求分档（与旧 Mock 同口径）。
+                try:
+                    req = (inp.get("job") or {}).get("years_required")
+                    years_vals = [
+                        float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*年", marker_text)
+                    ]
+                    if req is None:
+                        score = 8.0
+                    elif not years_vals:
+                        score = 4.0
+                    else:
+                        y = max(years_vals)
+                        required_years = float(req)
+                        score = 8.0 if y >= required_years else (6.0 if y >= required_years - 1 else 4.0)
+                except (TypeError, ValueError):
+                    score = 4.0
+            results[dim_id] = {
+                "id": dim_id,
+                "score": score,
+                "status": "scored",
+                "gap": "",
+                "confidence": 0.82,
+                "evidence_ids": [str(entry["evidence_id"])],
+            }
+        else:
+            # 无合法证据：核心维按证据不足（不给分），可选成果维按 optional_missing（0 分）。
+            core = dim_id not in ("d08", "d09")
+            if core:
+                results[dim_id] = {
+                    "id": dim_id,
+                    "score": None,
+                    "status": "insufficient_evidence",
+                    "gap": "缺少可核验证据",
+                    "confidence": 0.3,
+                    "evidence_ids": [],
+                }
+            else:
+                results[dim_id] = {
+                    "id": dim_id,
+                    "score": 0.0,
+                    "status": "optional_missing",
+                    "gap": "",
+                    "confidence": 0.9,
+                    "evidence_ids": [],
+                }
+    # 负例：伪造 evidence_id（核心/可选），由共享校验 + repair 真实拦截。
+    if "MOCK_NEG_QUOTE_CORE" in marker_text and "d03" in results:
+        results["d03"].update(
+            {"score": 7.0, "status": "scored", "gap": "", "evidence_ids": ["ev:mock:missing-core"]}
+        )
+    if "MOCK_NEG_QUOTE_OPTIONAL" in marker_text and "d08" in results:
+        results["d08"].update(
+            {"score": 7.5, "status": "scored", "gap": "", "evidence_ids": ["ev:mock:missing-opt"]}
+        )
+    return [results[i] for i in order_ids if i in results]
+
+
+def _repair_evidence_v2(inp: dict[str, Any]) -> dict[str, Any]:
+    """证据 v2 Mock 修复：保留原分/状态，只从候选 evidence_ids 重选。"""
+    misses = [m for m in (inp.get("misses") or []) if isinstance(m, dict)]
+    marker_text = _v2_catalog_text(inp)
+    out: list[dict[str, Any]] = []
+    for m in misses:
+        mid = str(m.get("id") or "")
+        candidates = [
+            str(x) for x in (m.get("candidate_evidence_ids") or []) if isinstance(x, str) and x
+        ]
+        evidence_ids: list[str] = []
+        if "MOCK_NEG_QUOTE_CORE" in marker_text and mid == "d03":
+            evidence_ids = ["ev:mock:missing-core"]
+        elif "MOCK_NEG_QUOTE_OPTIONAL" in marker_text and mid == "d08":
+            evidence_ids = ["ev:mock:missing-opt"]
+        elif candidates:
+            evidence_ids = [candidates[0]]
+        out.append(
+            {
+                "id": mid,
+                "score": m.get("score"),
+                "status": "scored",
+                "gap": str(m.get("gap") or ""),
+                "confidence": m.get("confidence"),
+                "evidence_ids": evidence_ids,
+            }
+        )
+    return {"dimensions": out}
+
+
+def _evidence_audit_mock(inp: dict[str, Any]) -> dict[str, Any]:
+    """独立证据审计 Mock：确定性核对 evidence_ids 是否在 catalog、是否跨维/同句复用。"""
+    catalog = [e for e in (inp.get("evidence_catalog") or []) if isinstance(e, dict)]
+    dims = [d for d in (inp.get("dimensions") or []) if isinstance(d, dict)]
+    text = "\n".join(str(e.get("quote") or "") for e in catalog)
+    if "MOCK_NEG_AUDIT_BAD_SCHEMA" in text:
+        # 非法评分卡结构（缺 rubric_version/checks，confidence 类型错误）→ handler 必须显式失败
+        return {"supported": True, "confidence": "high"}
+    by_id = {str(e.get("evidence_id")): e for e in catalog}
+    seen_ids: dict[str, str] = {}
+    seen_quotes: dict[str, str] = {}
+    violations: list[str] = []
+    for d in dims:
+        if d.get("status") != "scored":
+            continue
+        dim_id = str(d.get("id") or "")
+        eids = [str(x) for x in (d.get("evidence_ids") or []) if isinstance(x, str)]
+        if not eids:
+            violations.append("empty_evidence_ids")
+            continue
+        for eid in eids:
+            entry = by_id.get(eid)
+            if entry is None:
+                violations.append("evidence_id_not_in_catalog")
+                continue
+            if eid in seen_ids and seen_ids[eid] != dim_id:
+                violations.append("cross_dimension_duplicate")
+            seen_ids[eid] = dim_id
+            qk = " ".join(str(entry.get("quote") or "").split())
+            if qk and qk in seen_quotes and seen_quotes[qk] != dim_id:
+                violations.append("same_sentence_duplicate")
+            if qk:
+                seen_quotes[qk] = dim_id
+    if "MOCK_NEG_AUDIT_UNSUPPORTED" in text:
+        violations.append("mock_unsupported")
+    supported = not violations
+    confidence = 0.82 if supported else 0.95
+    if "MOCK_NEG_AUDIT_LOW" in text:
+        supported = True
+        confidence = 0.3
+    return {
+        "supported": supported,
+        "confidence": confidence,
+        "checks": [
+            "evidence_ids_in_catalog" if supported else f"violations:{','.join(dict.fromkeys(violations))}",
+            "no_cross_dimension_duplicate",
+            "no_same_sentence_duplicate",
+        ],
+        "reason": "mock 独立审计：证据引用与已核验目录一致" if supported else "mock 独立审计：发现证据引用问题",
+        "rubric_version": "evidence-dimensions-v1",
+    }
+
+
 def degree_fallback(lines: list[str]) -> str:
     for ln in lines:
         if any(kw in ln for kw in ("本科", "硕士", "博士", "学士", "大专", "专科", "研究生")):
@@ -453,6 +706,16 @@ def _blue_team_review(inp: dict[str, Any]) -> dict[str, Any]:
         d["id"]: (float(d["score"]) if d["status"] == "scored" and d["score"] is not None else None)
         for d in dims
     }
+    initial = inp.get("initial")
+    if isinstance(initial, dict) and any(str(k).startswith("d") for k in initial):
+        # 证据 v2 初评由目录驱动；Mock 蓝军保留旧文本基线补齐缺失维度，
+        # 并以 initial 覆盖已有维度，使完整初评可比、正常简历不触发复评。
+        for key, value in initial.items():
+            scores[str(key)] = (
+                None
+                if value is None
+                else (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None)
+            )
     if "MOCK_NEG_REFLECT" in markers and scores.get("d01") is not None:
         scores["d01"] = max(0.0, float(scores["d01"]) - 2.0)
     return {"scores": scores, "note": "蓝军独立复评（mock 确定性）"}
@@ -1138,7 +1401,8 @@ def _extract_education(section: dict[str, Any]) -> dict[str, Any]:
             )
             if m_major and not major:
                 major = m_major.group(1).strip()
-                _add_field_ev(evidence, "major", line, sid)
+                # 证据 v2：d10 只允许 education.major，且引文不得含院校/学历词，故只引专业文本本身。
+                _add_field_ev(evidence, "major", major, sid)
             m_range = _RANGE_RE.search(value)
             if m_range and not start:
                 start, end = _parse_range(value)
@@ -1268,6 +1532,12 @@ def _extract_experience(section: dict[str, Any], *, project: bool) -> dict[str, 
                     fields_map.setdefault("responsibilities", []).append(clean)
                     quote_map.setdefault("responsibilities", []).append(line)
                     last_key = "responsibilities"
+            # 证据 v2：含可量化结果的无键/续行同时归入 achievements，供 d04/成果类维度选用。
+            if QUANT_RE.search(clean):
+                if clean not in (fields_map.get("achievements") or []):
+                    fields_map.setdefault("achievements", []).append(clean)
+                if line not in (quote_map.get("achievements") or []):
+                    quote_map.setdefault("achievements", []).append(line)
 
         evidence: list[dict[str, Any]] = []
         time_text = " ".join(fields_map.get("time") or [])
@@ -1277,6 +1547,18 @@ def _extract_experience(section: dict[str, Any], *, project: bool) -> dict[str, 
                 _add_field_ev(evidence, "start", q, sid)
                 if end:
                     _add_field_ev(evidence, "end", q, sid)
+        elif not time_text:
+            # 证据 v2：plain 行里的“2021.03-2023.06”等时间范围也提供 start/end 证据。
+            for range_line in block:
+                if not _RANGE_RE.search(range_line):
+                    continue
+                parsed_start, parsed_end = _parse_range(range_line)
+                if parsed_start or parsed_end:
+                    start, end = parsed_start, parsed_end
+                    _add_field_ev(evidence, "start", range_line, sid)
+                    if end:
+                        _add_field_ev(evidence, "end", range_line, sid)
+                    break
 
         def _first(key: str) -> str:
             vals = fields_map.get(key) or []
@@ -1339,6 +1621,47 @@ def _extract_experience(section: dict[str, Any], *, project: bool) -> dict[str, 
                 for token in _split_items(" ".join(fields_map.get("tech_stack") or [])):
                     if token and token not in item["tech_stack"]:
                         item["tech_stack"].append(token)
+        # 证据 v2：把长句拆成逐字子句，补充技术栈/职责/量化成果的独立证据；
+        # 并尽量从文本中抽取岗位关键词作为 role（不伪造，必须能在原文逐字定位）。
+        if not item.get("role"):
+            for raw_line in block:
+                for kw in (
+                    "后端开发",
+                    "前端开发",
+                    "全栈开发",
+                    "算法工程师",
+                    "软件工程师",
+                    "开发工程师",
+                    "测试工程师",
+                    "数据工程师",
+                    "运维工程师",
+                    "架构师",
+                    "产品经理",
+                    "项目经理",
+                    "数据分析师",
+                ):
+                    if kw in raw_line:
+                        item["role"] = kw
+                        _add_field_ev(evidence, "role", kw, sid)
+                        break
+                if item.get("role"):
+                    break
+        for raw_line in block:
+            if _split_kv(raw_line) is not None:
+                continue
+            for part in re.split(r"[，,；;。]", raw_line):
+                clause = part.strip()
+                if len(clause) < 2:
+                    continue
+                if QUANT_RE.search(clause):
+                    _add_field_ev(evidence, "achievements", clause, sid)
+                elif re.search(
+                    r"(使用|采用|基于|技术|Python|Java|Go|SQL|Redis|Kafka|Docker|FastAPI|PostgreSQL|MySQL|React|Vue)",
+                    clause,
+                ):
+                    _add_field_ev(evidence, "tech_stack", clause, sid)
+                else:
+                    _add_field_ev(evidence, "responsibilities", clause, sid)
         if not any(
             [
                 item.get("company") or item.get("name"),
@@ -1693,11 +2016,19 @@ def respond(purpose: str, inp: dict[str, Any]) -> dict[str, Any]:
     if purpose == "extract_profile":
         return _extract_profile(inp)
     if purpose == "match_scores":
+        if isinstance(inp.get("evidence_catalog"), list) and isinstance(
+            inp.get("dimension_rules"), list
+        ):
+            return {"dimensions": _score_dimensions_v2(inp)}
         return {"dimensions": _score_dimensions(inp)}
     if purpose == "repair_evidence":
+        if isinstance(inp.get("evidence_catalog"), list):
+            return _repair_evidence_v2(inp)
         wanted = {str(m.get("id")) for m in (inp.get("misses") or []) if isinstance(m, dict)}
         dims = _score_dimensions(inp)
         return {"dimensions": [d for d in dims if d["id"] in wanted]}
+    if purpose == "evidence_audit":
+        return _evidence_audit_mock(inp)
     if purpose == "blue_team_review":
         return _blue_team_review(inp)
     if purpose in ("draft_questions", "supplement_questions"):

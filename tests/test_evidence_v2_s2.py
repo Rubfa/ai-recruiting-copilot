@@ -240,6 +240,7 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
         "question-gen",
         "supplement-questions",
         "resume-extract",
+        "evidence-audit",
     }
 
     asset = load_resume_template()
@@ -1261,7 +1262,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
         assert rep["resume_schema_version"] == SCHEMA_VERSION
         assert rep["resume_template_version"] == TEMPLATE_VERSION
         assert rep["resume_extractor_version"] == "resume-extract@1.0.0"
-        assert rep["resume_taxonomy_version"] == "0.1.0"
+        assert rep["resume_taxonomy_version"] == "0.2.0"
         assert len(rep["resume_taxonomy_hash"]) == 64
         assert rep["resume_template_hash"] == resume_template_sha256()
         cov = rep["section_coverage"]
@@ -1402,10 +1403,10 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     md_rows = [r for r in step_rows if r["node"] == "match_draft"]
     assert len(md_rows) == 1
     md_row = md_rows[0]
-    assert md_row["prompt_version"] == "match-score@v0.1"
+    assert md_row["prompt_version"] == "match-score@v0.2"
     md_out = json.loads(md_row["output_json"])
     skills = {s["skill"]: s for s in md_out["skills"]}
-    assert set(skills) == {"resume-extract", "match-score"}
+    assert set(skills) == {"resume-extract", "match-score", "evidence-audit"}
     re_meta = skills["resume-extract"]
     assert re_meta["ok"] is True
     assert re_meta["prompt_version"] == "resume-extract@v0.1"
@@ -1415,14 +1416,29 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert re_meta["tokens"] > 0
     assert re_meta["latency_ms"] >= 0
     assert skills["match-score"]["ok"] is True
-    assert skills["match-score"]["prompt_version"] == "match-score@v0.1"
+    assert skills["match-score"]["prompt_version"] == "match-score@v0.2"
     assert skills["match-score"]["asset_sha256"] == ""
+    # S3 独立证据审计：版本/hash 入白名单，仅结论/置信度，无 quote/原文/PII
+    assert skills["evidence-audit"]["ok"] is True
+    assert skills["evidence-audit"]["prompt_version"] == "evidence-audit@v0.1"
+    assert len(skills["evidence-audit"]["prompt_hash"]) == 64
+    assert skills["evidence-audit"]["mode"] == "mock"
+    audit_meta = md_out["result"]["evidence_audit"]
+    assert audit_meta["status"] == "verified"
+    assert audit_meta["supported"] is True
+    assert audit_meta["verdict"] == "pass"
+    assert audit_meta["rubric_version"] == "evidence-dimensions-v1"
+    assert audit_meta["threshold_band"] == "medium"
+    assert audit_meta["heuristic"] is True
+    assert audit_meta["checks_count"] >= 1
+    assert audit_meta["prompt_version"] == "evidence-audit@v0.1"
+    assert len(audit_meta["prompt_hash"]) == 64
 
     res_meta = md_out["result"]["resume_evidence"]
     assert res_meta["schema_version"] == SCHEMA_VERSION
     assert res_meta["template_version"] == TEMPLATE_VERSION
     assert res_meta["extractor_version"] == "resume-extract@1.0.0"
-    assert res_meta["taxonomy_version"] == "0.1.0"
+    assert res_meta["taxonomy_version"] == "0.2.0"
     assert res_meta["template_sha256"] == resume_template_sha256()
     assert res_meta["section_count"] == cov["section_count"]
     assert res_meta["extra_section_count"] == 1
@@ -1440,7 +1456,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert agg_report["resume_schema_version"] == SCHEMA_VERSION
     assert agg_report["resume_template_version"] == TEMPLATE_VERSION
     assert agg_report["resume_extractor_version"] == "resume-extract@1.0.0"
-    assert agg_report["resume_taxonomy_version"] == "0.1.0"
+    assert agg_report["resume_taxonomy_version"] == "0.2.0"
     assert agg_report["resume_template_hash"] == resume_template_sha256()
     assert agg_report["section_count"] == cov["section_count"]
     assert agg_report["extra_section_count"] == 1

@@ -75,6 +75,13 @@ from app.engine.state import ScreeningState
 from app.engine.step_recorder import current_audit_sink, wrap_node_with_recorder
 from app.providers.llm import LLMProvider
 from app.services.knowledge import record_rag_status, reference_search_for_question
+from app.services.evidence_validation import (
+    apply_evidence_downgrades,
+    audit_thresholds,
+    audit_verdict,
+    load_dimension_rules,
+    validate_dimension_evidence,
+)
 from app.services.matching import (
     build_match_report,
     education_bonus,
@@ -264,42 +271,33 @@ def _verify_and_downgrade(
     doc_id: str,
     flags: list[str],
     redacted_text: str | None = None,
+    *,
+    catalog: list[dict[str, Any]] | None = None,
+    rules: dict[str, dict[str, Any]] | None = None,
+    profile: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """把未命中/空 quote 的维度按 core 属性降级（核心维不给分，可选维强制 0 分空引用）。
+    """蓝军复评后的共享证据校验与降级（与 evidence_verify 共用同一函数）。
 
-    ``redacted_text`` 为等长脱敏视图：LLM 引用的带掩码片段先在该视图定位、再切回原文。
+    校验失败的维度不再进入 repair（复评只做一次），直接按 core/可选维降级：
+    核心维 ``insufficient_evidence``（不给 0 分），可选维 ``optional_missing``（0 分空引用）。
     """
-    for d in dims:
-        status = d.get("status")
-        quote = str(d.get("quote") or "")
-        if status == "scored":
-            span = (
-                verify_evidence(
-                    parsed_text, quote, doc_id, field=f"dim:{d['id']}", redacted_text=redacted_text
-                )
-                if quote.strip()
-                else None
-            )
-            if span is not None:
-                d["span"] = span.model_dump(mode="json")
-                d["quote"] = span.quote
-            else:
-                if bool(d.get("core", True)):
-                    d["status"] = "insufficient_evidence"
-                    d["score"] = None
-                    d["quote"] = ""
-                    d["gap"] = d.get("gap") or "证据回验未通过：原文无法逐字定位，核心维不按 0 分计"
-                else:
-                    d["status"] = "optional_missing"
-                    d["score"] = 0.0
-                    d["quote"] = ""
-                    d["gap"] = ""
-                d["span"] = None
-                flags.append(f"evidence_downgraded:{d['id']}")
-        else:
-            d["span"] = None
-            d["quote"] = ""
-    return dims
+    result = validate_dimension_evidence(
+        dims,
+        catalog=list(catalog or []),
+        rules=dict(rules or {}),
+        profile=dict(profile or {}),
+        doc_id=doc_id,
+        parsed_text=parsed_text,
+        llm_redacted_text=redacted_text or None,
+    )
+    cleaned = result["dimensions"]
+    if result["misses"]:
+        for flag in apply_evidence_downgrades(cleaned, result["misses"]):
+            if flag not in flags:
+                flags.append(flag)
+    if result["all_unverified"] and "resume_evidence_all_unverified" not in flags:
+        flags.append("resume_evidence_all_unverified")
+    return cleaned
 
 
 def _catalog_match_for_span(span: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -346,7 +344,12 @@ def _resume_report_metadata(
         }
 
     dimension_evidence_ids: dict[str, list[str]] = {}
+    dimension_catalog_evidence_ids: dict[str, list[str]] = {}
     catalog_dimension_map: list[dict[str, Any]] = []
+    catalog_by_id = {
+        str(c.get("evidence_id") or ""): c for c in catalog if str(c.get("evidence_id") or "")
+    }
+    mapped_pairs: set[tuple[str, str]] = set()
     dim_spans: list[tuple[str, dict[str, Any]]] = []
     coverage_sections = [
         s for s in (coverage.get("sections") or []) if isinstance(s, dict)
@@ -393,6 +396,9 @@ def _resume_report_metadata(
             continue
         dimension_evidence_ids[dim_id] = [eid]
         dim_spans.append((dim_id, span))
+        valid_cat_ids = [str(x) for x in (d.get("evidence_ids") or []) if str(x)]
+        if valid_cat_ids:
+            dimension_catalog_evidence_ids[dim_id] = list(dict.fromkeys(valid_cat_ids))
         c = _catalog_match_for_span(span, catalog)
         if c is not None:
             annotation = {
@@ -402,18 +408,43 @@ def _resume_report_metadata(
                 "field": str(c.get("field_in_item") or c.get("field") or ""),
             }
             evidence_map.setdefault(eid, annotation)
+            cid = str(c.get("evidence_id") or "")
             catalog_dimension_map.append(
                 {
                     "dimension_id": dim_id,
                     "dimension_evidence_id": eid,
-                    "catalog_evidence_id": str(c.get("evidence_id") or ""),
+                    "catalog_evidence_id": cid,
                     **annotation,
                 }
             )
+            if cid:
+                mapped_pairs.add((dim_id, cid))
         else:
             # 未匹配到槽位证据条目的最终引用（例如引用章节标题）也写入 evidence_map，
             # 保证 report.evidence_refs 中每个最终 evidence_id 都有来源定位（slot/field 可为空）。
             evidence_map.setdefault(eid, _fallback_annotation(span))
+        # S3：全部有效 catalog evidence_id（含非主引用）都记录到 catalog↔dimension 映射
+        for cid in valid_cat_ids:
+            if (dim_id, cid) in mapped_pairs:
+                continue
+            entry = catalog_by_id.get(cid)
+            if entry is None:
+                continue
+            annotation = {
+                "section_id": str(entry.get("section_id") or ""),
+                "section_label": str(entry.get("section_label") or ""),
+                "slot": str(entry.get("slot") or ""),
+                "field": str(entry.get("field_in_item") or entry.get("field") or ""),
+            }
+            catalog_dimension_map.append(
+                {
+                    "dimension_id": dim_id,
+                    "dimension_evidence_id": eid,
+                    "catalog_evidence_id": cid,
+                    **annotation,
+                }
+            )
+            mapped_pairs.add((dim_id, cid))
 
     # 画像/学历门槛最终引用 span 若落在某个 catalog 条目内，也补上来源标注（仅报告元数据）
     for span in [*(profile_spans or []), *([gate_span] if gate_span else [])]:
@@ -444,6 +475,7 @@ def _resume_report_metadata(
         "evidence_verified_count": int(meta.get("evidence_verified_count") or 0),
         "evidence_unverified_count": int(meta.get("evidence_unverified_count") or 0),
         "dimension_evidence_ids": dimension_evidence_ids,
+        "dimension_catalog_evidence_ids": dimension_catalog_evidence_ids,
         "evidence_map": evidence_map,
         "catalog_dimension_map": catalog_dimension_map,
     }
@@ -749,6 +781,74 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "next_action": "persist_and_notify",
         }
 
+    def _shared_validate_dimensions(
+        dims: list[dict[str, Any]],
+        state: ScreeningState,
+        *,
+        redacted_text: str | None = None,
+    ) -> dict[str, Any]:
+        """证据 v2 共享校验入口（match_draft/evidence_verify/repair/蓝军复评同一函数）。"""
+        ev = state.get("resume_evidence_bundle") or {}
+        catalog = [c for c in (ev.get("evidence_catalog") or []) if isinstance(c, dict)]
+        try:
+            rules = load_dimension_rules(bundle.taxonomy)
+        except ValueError:
+            rules = {}
+        doc_id = str(state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}")
+        return validate_dimension_evidence(
+            dims,
+            catalog=catalog,
+            rules=rules,
+            profile=dict(state.get("profile") or {}),
+            doc_id=doc_id,
+            parsed_text=state.get("parsed_text") or "",
+            llm_redacted_text=redacted_text or None,
+        )
+
+    def _audit_state_from_result(audit_res: Any) -> dict[str, Any]:
+        """把 evidence-audit 结果转为 state/step_runs 安全摘要（失败显式未核验）。"""
+        meta = getattr(audit_res, "meta", None)
+        mode = str(getattr(meta, "mode", "") or deps.provider.mode.value)
+        model = str(getattr(meta, "model", "") or "")
+        pv = str(getattr(meta, "prompt_version", "") or "")
+        ph = str(getattr(meta, "prompt_hash", "") or "")
+        data = getattr(audit_res, "data", None)
+        if audit_res.ok and isinstance(data, dict) and isinstance(data.get("audit"), dict):
+            audit = dict(data["audit"])
+            audit.update(
+                {
+                    "status": "verified",
+                    "mode": mode,
+                    "model": model,
+                    "prompt_version": pv,
+                    "prompt_hash": ph,
+                    "error_code": "",
+                    "error_message": "",
+                }
+            )
+            return audit
+        err = _skill_error_text(audit_res, "evidence_audit_failed")
+        err_obj = getattr(audit_res, "error", None)
+        return {
+            "status": "unverified",
+            "supported": None,
+            "confidence": None,
+            "checks": [],
+            "reason": "",
+            "verdict": "unverified",
+            "rubric_version": "evidence-dimensions-v1",
+            "threshold_band": "medium",
+            "thresholds": audit_thresholds(),
+            "heuristic": True,
+            "threshold_note": "审计调用失败/超时/非法，按未核验显式记录（不改变任何分数与硬校验）",
+            "mode": mode,
+            "model": model,
+            "prompt_version": pv,
+            "prompt_hash": ph,
+            "error_code": str(getattr(err_obj, "code", "") or ""),
+            "error_message": err[:300],
+        }
+
     # ---------------- match_draft 草拟 11 维匹配评分节点（LLM 初评） ----------------
     async def match_draft(state: ScreeningState) -> dict[str, Any]:
         # S2：先在 match_draft 开头确定性章节切分 + resume-extract（不新增图节点）
@@ -806,11 +906,13 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         # 组装初评输入：JD + 简历原文 + 脱敏文本 + 画像
         payload = {
             "job": state.get("job") or {},  # 职位描述（含 min_degree、must-have 等）
-            "parsed_text": state.get("parsed_text") or "",  # 简历原文（回验用）
-            "llm_redacted_text": state.get("llm_redacted_text") or "",  # 脱敏文本（送 LLM）
+            "parsed_text": state.get("parsed_text") or "",  # 简历原文（回验用，不送 LLM）
+            "llm_redacted_text": state.get("llm_redacted_text") or "",  # 脱敏视图（等长）
             "profile": state.get("profile") or {},  # 上一节点产出的结构化画像
+            "doc_id": doc_id,
+            "resume_evidence_bundle": extract_data,  # 已核验证据目录（match-score@v0.2 输入）
         }
-        # 调 match-score 技能：LLM 按 11 个维度打分，每维必须附证据 quote
+        # 调 match-score@v0.2 技能：LLM 只给维度分与 evidence_ids，quote/span 由代码回填
         res = await registry.invoke("match-score", payload, _ctx(deps, state, "match_draft"))
         if not res.ok:
             # 初评失败：dimensions 置 None，后续条件边看到 error/None 直接送终点
@@ -821,11 +923,25 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "error": err,
                 "dimensions": None,  # 无评分结果
                 "terminal_payload": {"error": err},
+                "evidence_audit": None,
                 "phase": "match",
                 "next_action": "match_draft",
             }
-        # 取出 11 维评分列表（每维含 id/score/quote/core/status 等）
+        # 取出 11 维评分列表（每维含 id/score/status/evidence_ids；quote/span 为空待回填）
         dims = list((res.data or {}).get("dimensions") or [])
+        # 独立 evidence-audit：在 match-score 之后单独调用，只产出固定评分卡，不改分/不推翻硬校验
+        audit_payload = {
+            "job": state.get("job") or {},
+            "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
+            "doc_id": doc_id,
+            "dimensions": dims,
+            "resume_evidence_bundle": extract_data,
+        }
+        audit_res = await registry.invoke(
+            "evidence-audit", audit_payload, _ctx(deps, state, "match_draft")
+        )
+        audit_state = _audit_state_from_result(audit_res)
         # 正常路径：写回评分，并初始化“证据修复”计数器与待修清单
         return {
             **extract_state,
@@ -835,6 +951,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "match_prompt_version": res.meta.prompt_version,  # 记录初评用的 prompt 版本（审计）
             "match_prompt_hash": res.meta.prompt_hash,  # 记录初评用的 prompt 模板哈希（真实 sha256）
             "match_model": res.meta.model,  # 记录初评用的模型（审计）
+            "evidence_audit": audit_state,
             "error": None,
             "phase": "match",
             "next_action": "evidence_verify",  # 下一步：证据回验
@@ -842,99 +959,40 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
 
     # ---------------- evidence_verify（确定性回验 + 有界降级，全程不调 LLM） ----------------
     async def evidence_verify(state: ScreeningState) -> dict[str, Any]:
-        # 回验依据：简历原文（唯一 canonical 文本）
-        parsed_text = state.get("parsed_text") or ""
-        # 脱敏文本：仅作辅助定位用（原文查不到时可尝试在脱敏版中定位）
+        # 共享校验：章节内双视图回验 + 槽位/字段白名单 + 跨维/同句去重 + 内容约束
         redacted_text = state.get("llm_redacted_text") or ""
-        # 文档 id，缺省按申请编号拼（证据归属用）
-        doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
-        # 复制一份维度评分列表，避免直接改到工单原对象
         dims = [dict(d) for d in (state.get("dimensions") or [])]
-        # 过程标记（修复开始/降级等都会记在这里，供报告与审计查看）
         flags = list(state.get("evidence_flags") or [])
-        # 问题清单：证据未通过回验的维度都会记进来
-        misses: list[dict[str, Any]] = []
-        for d in dims:
-            # 该维度的状态（scored=给了分；其余为证据不足/可选缺失等）
-            status = d.get("status")
-            # 该维度附带的证据原文
-            quote = str(d.get("quote") or "")
-            if status == "scored":
-                # 只有给了分的维度才需要查证据；quote 为空直接视为未通过（span=None）
-                span = (
-                    verify_evidence(
-                        parsed_text,
-                        quote,
-                        doc_id,
-                        field=f"dim:{d['id']}",
-                        redacted_text=redacted_text or None,
-                    )
-                    if quote.strip()
-                    else None
-                )
-                if span is not None:
-                    # 回验通过：记录证据位置（起止 offset 等），并保留规范化后的 quote
-                    d["span"] = span.model_dump(mode="json")
-                    d["quote"] = span.quote
-                else:
-                    # 回验未通过：清空证据位置，记入问题清单（含原因）
-                    d["span"] = None
-                    misses.append(
-                        {
-                            "id": d["id"],  # 问题维度 id
-                            "score": d.get("score"),  # 当时的得分（修复/降级参考）
-                            "gap": d.get("gap", ""),  # 短板说明
-                            "reason": "quote 无法在 parsed_text 原文中逐字定位"
-                            if quote.strip()
-                            else "scored 但 quote 为空",
-                        }
-                    )
-            else:
-                # insufficient_evidence / optional_missing 不附证据引用（空引用不得给分）
-                d["span"] = None
-                d["quote"] = ""
+        validation = _shared_validate_dimensions(dims, state, redacted_text=redacted_text or None)
+        dims = validation["dimensions"]
+        misses = validation["misses"]
+        if validation["all_unverified"] and "resume_evidence_all_unverified" not in flags:
+            flags.append("resume_evidence_all_unverified")
         if misses:
-            # 有问题维度：先看修复次数是否用尽
             attempts = int(state.get("repair_attempts", 0))
             limit = _repair_limit(bundle)  # 修复上限（默认 1 次，由配置决定）
             if attempts < limit:
-                # 路线B：第一次发现假证据 → 打回去修，修复计数 +1
+                # 第一次发现假证据/越权引用 → 交 repair-evidence@v0.2 只重选 evidence_ids
                 flags.append(f"evidence_repair_started:{','.join(str(m['id']) for m in misses)}")
                 return {
                     "dimensions": dims,
-                    "repair_misses": misses,  # 问题清单交给修复节点
-                    "repair_attempts": attempts + 1,  # 修复次数 +1
+                    "repair_misses": misses,
+                    "repair_attempts": attempts + 1,
                     "evidence_flags": flags,
                     "phase": "verify",
-                    "next_action": "repair_evidence",  # 下一步：修复证据
+                    "next_action": "repair_evidence",
                 }
-            # 路线C：修复上限用尽（或配置为 0）→ 按 core 属性降级：核心维不给分；可选维强制 0 分
-            miss_ids = {str(m["id"]) for m in misses}
-            for d in dims:
-                if str(d["id"]) not in miss_ids:
-                    continue  # 只处理问题维度，其它维度原样保留
-                if bool(d.get("core", True)):
-                    # 核心维：标记证据不足，score=None（不是 0 分，含义是“无法评价”）
-                    d["status"] = "insufficient_evidence"
-                    d["score"] = None
-                    d["quote"] = ""
-                    d["gap"] = d.get("gap") or "证据回验未通过：原文无法逐字定位，核心维不按 0 分计"
-                else:
-                    # 可选维：标记可选缺失，直接记 0 分
-                    d["status"] = "optional_missing"
-                    d["score"] = 0.0
-                    d["quote"] = ""
-                    d["gap"] = ""
-                d["span"] = None
-                flags.append(f"evidence_downgraded:{d['id']}")  # 记录降级标记
+            # 修复上限用尽：共享降级（核心维 insufficient_evidence；可选维 optional_missing/0 分）
+            for flag in apply_evidence_downgrades(dims, misses):
+                if flag not in flags:
+                    flags.append(flag)
             return {
                 "dimensions": dims,
-                "repair_misses": [],  # 不再修复，清空待修清单
+                "repair_misses": [],
                 "evidence_flags": flags,
                 "phase": "verify",
-                "next_action": "aggregate_score",  # 降级后直接去汇总
+                "next_action": "aggregate_score",
             }
-        # 路线A：全部证据回验通过 → 直接去汇总
         return {
             "dimensions": dims,
             "repair_misses": [],
@@ -953,7 +1011,9 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "parsed_text": state.get("parsed_text") or "",
             "llm_redacted_text": state.get("llm_redacted_text") or "",
             "profile": state.get("profile") or {},
-            "misses": misses,  # 只让 LLM 针对这些问题维度重新找证据
+            "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",
+            "resume_evidence_bundle": state.get("resume_evidence_bundle") or {},
+            "misses": misses,  # 只让 LLM 针对这些问题维度从已核验目录重选 evidence_ids
         }
         # 调 repair-evidence 技能：LLM 对问题维度重新生成评分与证据
         res = await registry.invoke("repair-evidence", payload, _ctx(deps, state, "repair_evidence"))
@@ -1078,19 +1138,29 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     "parsed_text": state.get("parsed_text") or "",
                     "llm_redacted_text": state.get("llm_redacted_text") or "",
                     "profile": state.get("profile") or {},
+                    "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",
+                    # 蓝军复评复用 state 内已核验 bundle，绝不重抽 resume-extract
+                    "resume_evidence_bundle": state.get("resume_evidence_bundle") or {},
                 },
                 _ctx(deps, state, "blue_team_reflect"),
             )
             if res2.ok:
-                # 复评成功：取新评分，并再做一次确定性回验降级（与初评同一套规矩）
+                # 复评成功：取新评分，并再做一次共享确定性校验/降级（不进入 repair）
                 new_dims = [dict(x) for x in (res2.data or {}).get("dimensions") or []]
                 doc_id = state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}"
+                try:
+                    _rules = load_dimension_rules(bundle.taxonomy)
+                except ValueError:
+                    _rules = {}
                 new_dims = _verify_and_downgrade(
                     new_dims,
                     state.get("parsed_text") or "",
                     doc_id,
                     flags,
                     redacted_text=state.get("llm_redacted_text") or None,
+                    catalog=list((state.get("resume_evidence_bundle") or {}).get("evidence_catalog") or []),
+                    rules=_rules,
+                    profile=dict(state.get("profile") or {}),
                 )
                 rec = ReflectionResult(
                     initial=initial,

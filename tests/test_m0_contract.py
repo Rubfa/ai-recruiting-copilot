@@ -516,10 +516,14 @@ async def test_same_input_twice_gives_identical_mock_output(bundle) -> None:
     assert r1.meta.model == r2.meta.model == "mock-deterministic-v1"
     assert r1.meta.model.startswith("mock")
     # 同输入同配置的 11 维评分也逐字段一致（忽略 latency/tokens 等运行时字段）
+    resume = await registry.invoke("resume-extract", payload, ctx)
+    assert resume.ok, resume.error
     match_payload = {
         "job": JobSpec(job_id="jd-det", title="后端", must_have=["Python"]).model_dump(mode="json"),
         "parsed_text": TEXT_A,
         "profile": r1.data["profile"],
+        "doc_id": "doc-det-1",
+        "resume_evidence_bundle": resume.data,
     }
     m1 = await registry.invoke("match-score", match_payload, ctx)
     m2 = await registry.invoke("match-score", match_payload, ctx)

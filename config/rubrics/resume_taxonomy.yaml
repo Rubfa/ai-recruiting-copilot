@@ -1,7 +1,7 @@
 # 简历固定 Schema 证据抽取：章节 taxonomy（配置第 5 项 rubric:resume_taxonomy）
 # 单一真源：标题别名、章节层级规则、fallback/extra 规则、模板槽位与字段枚举均以本文件为准；
 # 模块 app/services/resume_sections.py 只做确定性解析，不硬编码第二份别名表，也不包含候选人数据。
-version: "0.1.0"
+version: "0.2.0"
 schema_version: "resume-taxonomy-v1"
 
 section_rules:
@@ -214,3 +214,64 @@ categories:
       - "Additional Information"
       - "Others"
       - "Miscellaneous"
+
+# S3 证据 v2：11 维评分维度的证据槽位/字段白名单与内容约束（单一真源）。
+# match-score@v0.2 / repair-evidence@v0.2 / 共享校验 / evidence-audit 均读取本段；
+# 代码不得再硬编码第二份维度→槽位映射。
+evidence_dimensions:
+  d01:
+    slots:
+      work_experience: ["achievements", "responsibilities", "tech_stack"]
+      project_experience: ["achievements", "responsibilities", "tech_stack"]
+    constraints: []
+  d02:
+    slots:
+      work_experience: ["responsibilities", "achievements", "tech_stack"]
+      project_experience: ["responsibilities", "achievements", "tech_stack"]
+    constraints: []
+  d03:
+    slots:
+      project_experience: ["background", "responsibilities", "achievements", "tech_stack"]
+      work_experience: ["company", "role", "responsibilities", "achievements", "tech_stack"]
+    constraints: []
+  d04:
+    slots:
+      project_experience: ["achievements"]
+      work_experience: ["achievements"]
+    constraints: ["quantified"]
+  d05:
+    slots:
+      work_experience: ["start", "end", "role"]
+      education: ["start", "end"]
+    constraints: []
+  d06:
+    slots:
+      work_experience: ["responsibilities", "achievements", "role"]
+      project_experience: ["responsibilities", "role"]
+    constraints: []
+  d07:
+    slots:
+      work_experience: ["company", "role", "responsibilities", "achievements", "tech_stack"]
+      project_experience: ["name", "role", "background", "responsibilities", "achievements", "tech_stack"]
+    constraints: []
+  d08:
+    slots:
+      publications: ["title", "venue", "authors", "year"]
+      patents: ["title", "venue", "authors", "year"]
+      open_source: ["name", "url", "description"]
+      awards: ["name", "issuer", "year"]
+    constraints: []
+  d09:
+    slots:
+      certifications: ["name", "issuer", "year"]
+      awards: ["name", "issuer", "year"]
+    constraints: []
+  d10:
+    slots:
+      education: ["major"]
+    constraints: ["major_only", "no_degree_or_school"]
+  d11:
+    slots:
+      work_experience: ["start", "end", "role", "responsibilities", "tech_stack"]
+      project_experience: ["start", "end", "role", "responsibilities", "tech_stack"]
+    constraints: []

@@ -34,6 +34,12 @@ NODE_TEMPLATE = {
     "question_gen": "question-gen",
 }
 
+# S3 显式版本口径：match-score / repair-evidence 升级为 v0.2，其余 LLM 模板仍 v0.1。
+TEMPLATE_VERSION = {
+    "match-score": "v0.2",
+    "match-evidence-repair": "v0.2",
+}
+
 JOB = {
     "job_id": "job-audit-01",
     "title": "后端开发工程师",
@@ -121,7 +127,8 @@ def _assert_llm_rows_have_real_prompt_meta(rows: list[dict], hashes: dict[str, s
         node = row["node"]
         if node in NODE_TEMPLATE and row["prompt_version"]:
             template = NODE_TEMPLATE[node]
-            assert row["prompt_version"] == f"{template}@v0.1", (node, row["prompt_version"])
+            expected_version = TEMPLATE_VERSION.get(template, "v0.1")
+            assert row["prompt_version"] == f"{template}@{expected_version}", (node, row["prompt_version"])
             assert row["prompt_hash"] == hashes[template], (node, row["prompt_hash"], hashes[template])
             assert len(row["prompt_hash"]) == 64
             by_node[node] = row
@@ -229,7 +236,7 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
             report_resp = client.get(f"/api/screenings/{app_id}/report")
             assert report_resp.status_code == 200, report_resp.text
             report = report_resp.json()["data"]["report"]
-            assert report["prompt_version"] == "match-score@v0.1"
+            assert report["prompt_version"] == "match-score@v0.2"
             assert report["prompt_hash"] == hashes["match-score"]
             assert report["model"] == "mock-deterministic-v1"
             assert report["mode"] == "mock"
@@ -244,7 +251,7 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
                 conn.close()
             assert raw is not None
             stored = json.loads(raw[0])
-            assert stored["prompt_version"] == "match-score@v0.1"
+            assert stored["prompt_version"] == "match-score@v0.2"
             assert stored["prompt_hash"] == hashes["match-score"]
             assert stored["model"] == "mock-deterministic-v1"
             assert stored["mode"] == "mock"
@@ -390,7 +397,7 @@ async def test_repair_evidence_node_records_real_match_evidence_repair_hash(tmp_
         repair_rows = [r for r in rows if r["node"] == "repair_evidence"]
         assert len(repair_rows) == 1
         row = repair_rows[0]
-        assert row["prompt_version"] == "match-evidence-repair@v0.1"
+        assert row["prompt_version"] == "match-evidence-repair@v0.2"
         assert row["prompt_hash"] == hashes["match-evidence-repair"]
         assert row["mode"] == "mock"
         assert row["trace_id"] == "trace-repair-start"

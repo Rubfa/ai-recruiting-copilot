@@ -166,7 +166,7 @@ def test_scenario2_manifests_and_skill_docs_complete():
 def test_default_scenario1_registry_unchanged_and_interview_registry_has_four():
     from app.skills import build_registry
 
-    assert len(build_registry().list()) == 8
+    assert len(build_registry().list()) == 9
     registry = build_interview_registry()
     assert [s["name"] for s in registry.list()] == [
         "analyze-answer",

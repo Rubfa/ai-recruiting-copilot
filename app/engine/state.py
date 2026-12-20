@@ -50,6 +50,7 @@ class ScreeningState(TypedDict, total=False):
     resume_section_meta: list[dict[str, Any]] | None
     resume_evidence_meta: dict[str, Any] | None
     resume_extract_error: str | None
+    evidence_audit: dict[str, Any] | None
 
     # ---- blue team / reflection 蓝军复核与反思触发 ----
     blue_review: dict[str, float | None] | None

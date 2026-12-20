@@ -4,9 +4,9 @@
   "name": "repair-evidence",
   "version": "1.0.0",
   "scenario": "scenario1",
-  "description": "对回验失败的维度定向重新取证（只接受 misses id）",
+  "description": "对证据校验未命中的维度定向重选已核验 evidence_ids（只接受 misses id，不改分）",
   "handler": "_repair_evidence",
-  "prompt_version": "match-evidence-repair@v0.1",
+  "prompt_version": "match-evidence-repair@v0.2",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 1024,
@@ -22,6 +22,7 @@
       "job",
       "parsed_text",
       "profile",
+      "resume_evidence_bundle",
       "misses"
     ],
     "properties": {
@@ -56,6 +57,48 @@
             },
             "reason": {
               "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "core": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "allowed_slots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowed_fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "candidate_evidence_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "invalid_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           }
         }
@@ -63,8 +106,16 @@
       "llm_redacted_text": {
         "type": "string",
         "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端从 parsed_text 生成）"
+      },
+      "resume_evidence_bundle": {
+        "type": "object"
+      },
+      "doc_id": {
+        "type": "string",
+        "description": "简历文档 ID（可选，用于目录脱敏视图对齐）"
       }
-    }
+    },
+    "additionalProperties": false
   },
   "output_schema": {
     "type": "object",
@@ -88,7 +139,8 @@
             "span",
             "status",
             "gap",
-            "confidence"
+            "confidence",
+            "evidence_ids"
           ],
           "properties": {
             "id": {
@@ -134,6 +186,12 @@
                 "number",
                 "null"
               ]
+            },
+            "evidence_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           }
         }

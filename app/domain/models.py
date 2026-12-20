@@ -223,6 +223,8 @@ class DimensionScore(BaseModel):
     gap: str = ""
     confidence: float | None = Field(default=None, ge=0, le=1)
     core: bool = True
+    # 证据 v2（S3）加法元数据：该维全部有效 catalog evidence_id（主引用的 section/slot/field 见报告映射）
+    evidence_ids: list[str] = Field(default_factory=list)
 
 
 class ReflectionResult(BaseModel):
@@ -267,6 +269,7 @@ class MatchReport(BaseModel):
     evidence_verified_count: int = 0
     evidence_unverified_count: int = 0
     dimension_evidence_ids: dict[str, list[str]] = Field(default_factory=dict)
+    dimension_catalog_evidence_ids: dict[str, list[str]] = Field(default_factory=dict)
     evidence_map: dict[str, dict[str, Any]] = Field(default_factory=dict)
     catalog_dimension_map: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)

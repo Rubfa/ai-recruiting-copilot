@@ -4,9 +4,9 @@
   "name": "match-score",
   "version": "1.0.0",
   "scenario": "scenario1",
-  "description": "11 维匹配判断：LLM 出维度分与 quote，代码按 rubric 覆盖权重/core 并归一",
+  "description": "11 维匹配判断（证据 v2）：LLM 只出维度分与已核验 evidence_ids，quote/span 由代码回填",
   "handler": "_match_score",
-  "prompt_version": "match-score@v0.1",
+  "prompt_version": "match-score@v0.2",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 2048,
@@ -21,7 +21,8 @@
     "required": [
       "job",
       "parsed_text",
-      "profile"
+      "profile",
+      "resume_evidence_bundle"
     ],
     "properties": {
       "job": {
@@ -36,8 +37,17 @@
       "llm_redacted_text": {
         "type": "string",
         "description": "LLM 脱敏视图（与原文等长，仅用于模型输入；缺省时由服务端从 parsed_text 生成）"
+      },
+      "resume_evidence_bundle": {
+        "type": "object",
+        "description": "resume-extract 已核验产物（evidence_catalog 等）"
+      },
+      "doc_id": {
+        "type": "string",
+        "description": "简历文档 ID（可选，用于目录脱敏视图对齐）"
       }
-    }
+    },
+    "additionalProperties": false
   },
   "output_schema": {
     "type": "object",
@@ -60,7 +70,8 @@
             "span",
             "status",
             "gap",
-            "confidence"
+            "confidence",
+            "evidence_ids"
           ],
           "properties": {
             "id": {
@@ -106,6 +117,12 @@
                 "number",
                 "null"
               ]
+            },
+            "evidence_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           }
         }

@@ -60,6 +60,7 @@ SKILL_TEMPLATE = {
     "question-gen": "question-gen",
     "supplement-questions": "question-supplement",
     "resume-extract": "resume-extract",
+    "evidence-audit": "evidence-audit",
 }
 
 RAW_PII_VALUES = ("王小明", "13800138000", "wangxm@example.com", "1996-03", "年龄：29")
@@ -76,7 +77,7 @@ def _ctx(bundle, provider: MockProvider | None = None) -> SkillContext:
 
 
 async def _invoke_all_llm_skills(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any], list[Any], str]]]:
-    """依次调用七个 LLM Skill（含证据 v2 resume-extract），返回 (各 skill 结果 data, 每次调用记录)。"""
+    """依次调用八个 LLM Skill（含证据 v2 resume-extract 与 evidence-audit），返回 (各 skill 结果 data, 每次调用记录)。"""
     registry = build_registry()
     provider = MockProvider()
     ctx = _ctx(bundle, provider)
@@ -98,17 +99,55 @@ async def _invoke_all_llm_skills(bundle) -> tuple[dict[str, Any], list[tuple[str
 
     payload_base = {"job": JOB, "parsed_text": LABELED_RESUME, "profile": profile}
 
+    # 证据 v2：resume-extract 先产已核验证据目录，match-score/repair/evidence-audit 只消费该目录
     before = len(provider.requests)
-    r_match = await registry.invoke("match-score", payload_base, ctx)
+    r_resume = await registry.invoke(
+        "resume-extract",
+        {"doc_id": "doc-m1-1", "parsed_text": LABELED_RESUME, "injection_hits": []},
+        ctx,
+    )
+    _snapshot("resume-extract", before)
+    assert r_resume.ok, r_resume.error
+    resume_bundle = r_resume.data
+
+    match_payload = {**payload_base, "doc_id": "doc-m1-1", "resume_evidence_bundle": resume_bundle}
+    before = len(provider.requests)
+    r_match = await registry.invoke("match-score", match_payload, ctx)
     _snapshot("match-score", before)
     assert r_match.ok, r_match.error
+
+    before = len(provider.requests)
+    r_audit = await registry.invoke(
+        "evidence-audit",
+        {
+            "job": JOB,
+            "parsed_text": LABELED_RESUME,
+            "doc_id": "doc-m1-1",
+            "profile": profile,
+            "dimensions": r_match.data["dimensions"],
+            "resume_evidence_bundle": resume_bundle,
+        },
+        ctx,
+    )
+    _snapshot("evidence-audit", before)
+    assert r_audit.ok, r_audit.error
 
     before = len(provider.requests)
     r_repair = await registry.invoke(
         "repair-evidence",
         {
-            **payload_base,
-            "misses": [{"id": "d04", "score": 5, "gap": "成果缺少量化影响", "reason": "证据不足"}],
+            **match_payload,
+            "misses": [
+                {
+                    "id": "d04",
+                    "score": 5,
+                    "status": "scored",
+                    "confidence": 0.6,
+                    "gap": "成果缺少量化影响",
+                    "reason": "证据不足",
+                    "candidate_evidence_ids": [],
+                }
+            ],
         },
         ctx,
     )
@@ -154,15 +193,6 @@ async def _invoke_all_llm_skills(bundle) -> tuple[dict[str, Any], list[tuple[str
     _snapshot("supplement-questions", before)
     assert r_supp.ok, r_supp.error
 
-    before = len(provider.requests)
-    r_resume = await registry.invoke(
-        "resume-extract",
-        {"doc_id": "doc-m1-1", "parsed_text": LABELED_RESUME, "injection_hits": []},
-        ctx,
-    )
-    _snapshot("resume-extract", before)
-    assert r_resume.ok, r_resume.error
-
     results = {
         "extract-profile": r_extract,
         "match-score": r_match,
@@ -171,6 +201,7 @@ async def _invoke_all_llm_skills(bundle) -> tuple[dict[str, Any], list[tuple[str
         "question-gen": r_qgen,
         "supplement-questions": r_supp,
         "resume-extract": r_resume,
+        "evidence-audit": r_audit,
     }
     return results, calls
 
@@ -196,16 +227,19 @@ async def test_mock_provider_keeps_calls_counter_and_request_history(bundle):
 
 
 async def test_six_llm_skills_report_prompt_loader_versions(bundle):
-    """七个 LLM Skill 的 prompt_version 均来自 PromptLoader 渲染的模板版本。"""
+    """八个 LLM Skill 的 prompt_version 均来自 PromptLoader 渲染的模板版本。"""
     results, calls = await _invoke_all_llm_skills(bundle)
     loader = PromptLoader()
-    assert len(calls) == 7
+    assert len(calls) == 8
     for skill, template in SKILL_TEMPLATE.items():
         res = results[skill]
         assert res.ok, res.error
         assert res.meta.mode == "mock"
         assert res.meta.prompt_version == loader.prompt_version(template), skill
-        expected_version = "v0.2" if template == "question-supplement" else "v0.1"
+        if template in {"question-supplement", "match-score", "match-evidence-repair"}:
+            expected_version = "v0.2"
+        else:
+            expected_version = "v0.1"
         assert res.meta.prompt_version == f"{template}@{expected_version}", skill
 
 
@@ -237,6 +271,15 @@ async def test_llm_only_receives_redacted_view_with_untrusted_boundary(bundle):
             ), skill
             # 切片覆盖守恒：各 section 脱敏文本拼回整篇脱敏视图（不丢字、不重复）
             assert "".join(str(s.get("text_redacted", "")) for s in sections) == redacted, skill
+        elif skill in {"match-score", "repair-evidence", "evidence-audit"}:
+            # 证据 v2 评分/修复/审计：不传整篇原文与 llm_redacted_text，只传已核验目录的脱敏引用
+            assert "llm_redacted_text" not in input_data, skill
+            catalog = input_data.get("evidence_catalog") or []
+            assert catalog, skill
+            assert all(str(c.get("quote", "")) for c in catalog), skill
+            assert all(
+                raw not in str(c.get("quote", "")) for c in catalog for raw in RAW_PII_VALUES
+            ), skill
         else:
             assert input_data.get("llm_redacted_text") == redacted, skill
         assert redacted != parsed.markdown
