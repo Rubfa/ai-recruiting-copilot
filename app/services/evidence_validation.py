@@ -125,8 +125,13 @@ def catalog_view_for_llm(
     return out
 
 
-def _norm_quote(quote: str) -> str:
+def normalize_quote_key(quote: str) -> str:
+    """公共同句归一化口径：空白折叠（共享校验与 repair 装配共用，避免三套口径漂移）。"""
     return " ".join(str(quote or "").split())
+
+
+def _norm_quote(quote: str) -> str:
+    return normalize_quote_key(quote)
 
 
 def _rule_allows(rule: dict[str, Any], entry: dict[str, Any]) -> bool:
@@ -239,8 +244,18 @@ def validate_dimension_evidence(
     had_scored = False
     any_valid = False
 
-    cleaned: list[dict[str, Any]] = []
-    for raw in dims:
+    cleaned_by_index: dict[int, dict[str, Any]] = {}
+    # 传入 repair 候补白名单时，先校验未受白名单约束的维度（通常是已通过校验的维度），
+    # 再校验被 repair 重选的维度：这样 repair 维度不能抢先占用其他维度已经合法的
+    # evidence_id / 同句引文，避免后处理维度被 same_sentence_duplicate 误降级。
+    ordered_indices = list(range(len(dims)))
+    if allowed_evidence_ids_by_dim:
+        restricted_dims = {str(k) for k in allowed_evidence_ids_by_dim}
+        ordered_indices.sort(
+            key=lambda i: 1 if str(dims[i].get("id") or "") in restricted_dims else 0
+        )
+    for dim_idx in ordered_indices:
+        raw = dims[dim_idx]
         d = dict(raw)
         dim_id = str(d.get("id") or "")
         rule = rules.get(dim_id) or {}
@@ -251,7 +266,7 @@ def validate_dimension_evidence(
             d["span"] = None
             d["quote"] = ""
             d["evidence_ids"] = []
-            cleaned.append(d)
+            cleaned_by_index[dim_idx] = d
             continue
         had_scored = True
         seen: set[str] = set()
@@ -332,6 +347,7 @@ def validate_dimension_evidence(
             detail = ",".join(dict.fromkeys(invalid_reasons)) if invalid_reasons else reason
             misses.append(
                 {
+                    "_dim_index": dim_idx,
                     "id": dim_id,
                     "name": d.get("name", ""),
                     "core": bool(d.get("core", True)),
@@ -347,7 +363,7 @@ def validate_dimension_evidence(
                     "candidate_evidence_ids": candidates,
                 }
             )
-            cleaned.append(d)
+            cleaned_by_index[dim_idx] = d
             continue
 
         primary_entry = valid_entries[0]
@@ -369,6 +385,7 @@ def validate_dimension_evidence(
             allowed_slots, allowed_fields = _rule_fields(rule)
             misses.append(
                 {
+                    "_dim_index": dim_idx,
                     "id": dim_id,
                     "name": d.get("name", ""),
                     "core": bool(d.get("core", True)),
@@ -386,7 +403,7 @@ def validate_dimension_evidence(
                     ],
                 }
             )
-            cleaned.append(d)
+            cleaned_by_index[dim_idx] = d
             continue
 
         valid_ids = [str(e["evidence_id"]) for e in valid_entries]
@@ -408,13 +425,27 @@ def validate_dimension_evidence(
             "field": str(primary_entry.get("field_in_item") or primary_entry.get("field") or ""),
             "primary_evidence_id": primary_eid,
         }
-        cleaned.append(d)
+        cleaned_by_index[dim_idx] = d
 
-    # 候选取证在最终 claimed 集合确定后再过滤一次（避免 miss 候选已被后续维度占用）
+    # 按原维度顺序还原输出（后置校验不改变报告维度/问题清单顺序）
+    cleaned = [cleaned_by_index[i] for i in range(len(dims))]
+    misses.sort(key=lambda m: int(m.get("_dim_index", 0)))
+    # 候选取证在最终 claimed 集合确定后再过滤一次：同 ID 与同句异 ID 都不得进入候选；
+    # 空 quote 不参与同句比较（与跨维去重口径一致）。
     for miss in misses:
-        miss["candidate_evidence_ids"] = [
-            eid for eid in miss.get("candidate_evidence_ids", []) if eid not in claimed_ids
-        ]
+        miss.pop("_dim_index", None)
+        kept: list[str] = []
+        for eid in miss.get("candidate_evidence_ids", []):
+            if not isinstance(eid, str) or eid in claimed_ids:
+                continue
+            entry2 = by_id.get(eid)
+            if entry2 is None:
+                continue
+            qk = normalize_quote_key(str(entry2.get("quote") or ""))
+            if qk and qk in claimed_quotes:
+                continue
+            kept.append(eid)
+        miss["candidate_evidence_ids"] = kept
 
     return {
         "dimensions": cleaned,

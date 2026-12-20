@@ -25,9 +25,12 @@ from app.engine import ScreeningEngine
 from app.providers.llm import LLMRequest, LLMResponse, MockProvider
 from app.services.evidence_validation import (
     load_dimension_rules,
+    normalize_quote_key,
     validate_dimension_evidence,
 )
-from app.skills import build_registry
+from app.services.pii import build_llm_redacted_text
+from app.skills import SkillContext, build_registry
+from app.skills.manifest import default_manifest_dir, load_manifests_dir, validate_payload
 from app.skills.scenario1 import rubric_public_dims
 
 pytestmark = pytest.mark.integration
@@ -95,8 +98,15 @@ async def _run_engine(
     provider: MockProvider,
     doc_id: str | None = None,
     pass_hr: bool = False,
+    resume_text: str | None = None,
+    registry: Any | None = None,
 ) -> tuple[Any, MockProvider]:
-    eng = ScreeningEngine(_settings(tmp_path), provider=provider, registry=build_registry())
+    text = PII_RESUME if resume_text is None else resume_text
+    eng = ScreeningEngine(
+        _settings(tmp_path),
+        provider=provider,
+        registry=registry if registry is not None else build_registry(),
+    )
     async with eng:
         target_doc = doc_id or f"resume:{app_id}"
         if doc_id:
@@ -106,13 +116,13 @@ async def _run_engine(
                     "kind": "resume",
                     "source_channel": "upload",
                     "filename": "resume-whitelist.md",
-                    "sha256": hashlib.sha256(PII_RESUME.encode("utf-8")).hexdigest(),
+                    "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                     "parser": "markdown",
                     "parse_status": "parsed",
                     "injection_hits": [],
                 }
             )
-        res = await eng.start(app_id, JOB, resume_text=PII_RESUME, resume_doc_id=target_doc)
+        res = await eng.start(app_id, JOB, resume_text=text, resume_doc_id=target_doc)
         final = res
         if pass_hr:
             final = await eng.resume(app_id, PASS)
@@ -129,13 +139,20 @@ class RepairStealProvider(MockProvider):
         initial_overrides: dict[str, dict[str, Any]] | None = None,
         repair_mode: str = "victim",
         tamper_repair: bool = False,
+        custom_ids: list[str] | None = None,
+        repair_ids_by_dim: dict[str, list[str]] | None = None,
     ) -> None:
         super().__init__()
         self.victim_id = victim_id
         self.initial_overrides = initial_overrides or {}
         self.repair_mode = repair_mode
         self.tamper_repair = tamper_repair
+        self.custom_ids = list(custom_ids) if custom_ids is not None else []
+        self.repair_ids_by_dim = {
+            str(k): list(v) for k, v in (repair_ids_by_dim or {}).items()
+        }
         self.repair_misses: list[list[dict[str, Any]]] = []
+        self.repair_requests: list[LLMRequest] = []
         self.delivered_ids: dict[str, list[str]] = {}
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -151,12 +168,18 @@ class RepairStealProvider(MockProvider):
         elif request.purpose == "repair_evidence":
             misses = request.input_data.get("misses") or []
             self.repair_misses.append(misses)
+            self.repair_requests.append(request)
             miss_map = {m["id"]: m for m in misses}
             for dim in data.get("dimensions", []):
                 miss = miss_map.get(dim["id"], {})
                 candidates = list(miss.get("candidate_evidence_ids") or [])
                 mode = self.repair_mode
-                if mode == "legal":
+                if dim["id"] in self.repair_ids_by_dim:
+                    # 按维度直接注入指定 evidence_id（用于同句异 ID 等负例）
+                    ids = list(self.repair_ids_by_dim[dim["id"]])
+                elif mode == "custom":
+                    ids = list(self.custom_ids)
+                elif mode == "legal":
                     ids = [candidates[0]] if candidates else []
                 elif mode == "legal_project":
                     # 选不与其他维度撞句的项目经历候选（验证合法修复不误伤他维）
@@ -662,3 +685,544 @@ async def test_evidence_spans_persist_only_valid_state_whitelist_after_repair(
     assert d01_rows[0]["quote"] != base_dims["d02"]["quote"]
     d02_rows = [r for r in rows if r["field"] == "dim:d02"]
     assert len(d02_rows) == 1 and d02_rows[0]["quote"] == base_dims["d02"]["quote"]
+
+
+# --------------------------------------------------------------------------- #
+# H. 候选-3 P1-1 残留：同句异 ID（claimed_quotes）三层拦截
+# --------------------------------------------------------------------------- #
+SAME_SENTENCE_QUOTE = "主导服务拆分，接口 P99 延迟下降 60%，团队 5 人协作交付。"
+AWARDS_RESUME = PII_RESUME + "\n## 荣誉奖项\n2023 年度优秀员工\n"
+
+
+def _same_sentence_ids(doc_id: str) -> tuple[str, str]:
+    start = PII_RESUME.index(SAME_SENTENCE_QUOTE)
+    end = start + len(SAME_SENTENCE_QUOTE)
+    return (
+        f"ev:{doc_id}:work_experience.responsibilities:{start}:{end}",
+        f"ev:{doc_id}:work_experience.achievements:{start}:{end}",
+    )
+
+
+async def test_core_repair_same_sentence_alt_id_cannot_steal_legit_quote(
+    tmp_path: Path,
+) -> None:
+    """核心维 d01 的 repair 输出与 d04 同句异 ID：handler/装配/共享校验拦截，d04 不受损。"""
+    app_id = "app-same-core"
+    doc_id = f"resume:{app_id}"
+    base_res, _ = await _run_engine(
+        tmp_path / "base", app_id, provider=MockProvider()
+    )
+    base_rep = base_res.state["match_report"]
+    base_dims = _dims(base_rep)
+    assert base_rep["total"] == 59.6
+    d04_id = base_dims["d04"]["evidence_ids"][0]
+    assert d04_id == f"ev:{doc_id}:work_experience.achievements:190:224"
+    alt_id, ach_id = _same_sentence_ids(doc_id)
+    assert ach_id == d04_id
+    assert base_dims["d04"]["quote"] == SAME_SENTENCE_QUOTE
+
+    prov = RepairStealProvider(
+        victim_id=base_dims["d02"]["evidence_ids"][0],
+        initial_overrides={"d01": {"evidence_ids": ["ev:forged:d01"]}},
+        repair_ids_by_dim={"d01": [alt_id]},
+    )
+    res, _ = await _run_engine(tmp_path / "adv", app_id, provider=prov)
+    rep = res.state["match_report"]
+    dims = _dims(rep)
+
+    assert prov.calls_by_purpose.get("repair_evidence") == 1
+    miss = prov.repair_misses[0][0]
+    # 第三层（共享校验）最终候选已剔除同句异 ID
+    assert alt_id not in miss["candidate_evidence_ids"]
+    assert ach_id not in miss["candidate_evidence_ids"]
+    # 第一层：handler 收到的 repair 输入绝不包含 claimed_*（仅代码过滤）
+    req = prov.repair_requests[0]
+    assert "claimed_evidence_ids" not in req.input_data
+    assert "claimed_quotes" not in req.input_data
+    assert all("claimed_" not in k for m in req.input_data["misses"] for k in m)
+    assert "claimed_evidence_ids" not in json.dumps(req.messages, ensure_ascii=False)
+    # 核心维 d01 抢同句异 ID 失败 → 降级；d04 保持基线
+    assert dims["d01"]["status"] == "insufficient_evidence"
+    assert dims["d01"]["score"] is None
+    assert dims["d01"]["evidence_ids"] == []
+    assert dims["d01"]["quote"] == "" and dims["d01"]["span"] is None
+    assert dims["d04"]["status"] == "scored"
+    assert dims["d04"]["score"] == base_dims["d04"]["score"] == 5.0
+    assert dims["d04"]["evidence_ids"] == [d04_id]
+    assert dims["d04"]["quote"] == SAME_SENTENCE_QUOTE
+    assert dims["d04"]["span"] is not None
+    assert rep["total"] is None and rep["score_status"] == "insufficient_evidence"
+    downgraded = _flag_ids(rep, "evidence_downgraded:")
+    assert "d01" in downgraded and "d04" not in downgraded
+    assert "d04" not in _flag_ids(rep, "insufficient_core:")
+    assert not (res.state.get("repair_candidate_whitelist") or {})
+    # 最终维度与 evidence_ids 不携带被拒的同句异 ID
+    for d in rep["dimensions"]:
+        assert alt_id not in (d.get("evidence_ids") or [])
+
+
+def test_shared_validation_processes_non_repair_dimension_first_for_same_sentence(
+) -> None:
+    """第三层直测：即使白名单放行同句异 ID，非 repair 维度先校验，合法证据不被抢占。"""
+    bundle = load_config()
+    rules = load_dimension_rules(bundle.taxonomy)
+    ach_id, resp_id = _same_sentence_ids("doc-same")
+    catalog = [
+        {
+            **_entry(
+                ach_id,
+                "work_experience",
+                "achievements",
+                SAME_SENTENCE_QUOTE,
+                PII_RESUME,
+                doc_id="doc-same",
+                section_id="sec-2",
+                section_label="工作经历",
+            )
+        },
+        {
+            **_entry(
+                resp_id,
+                "work_experience",
+                "responsibilities",
+                SAME_SENTENCE_QUOTE,
+                PII_RESUME,
+                doc_id="doc-same",
+                section_id="sec-2",
+                section_label="工作经历",
+            )
+        },
+    ]
+
+    # 情形 1：d01 初始伪造，d04 合法；白名单只放行 d01 的同句异 ID。
+    dims = [
+        _dim("d01", ["ev:forged:d01"]),
+        _dim("d04", [ach_id], score=5.0),
+    ]
+    res = validate_dimension_evidence(
+        json.loads(json.dumps(dims)),
+        catalog=catalog,
+        rules=rules,
+        profile=PROFILE_A,
+        doc_id="doc-same",
+        parsed_text=PII_RESUME,
+        allowed_evidence_ids_by_dim={"d01": {resp_id}},
+    )
+    out = {d["id"]: d for d in res["dimensions"]}
+    assert out["d04"]["status"] == "scored"
+    assert out["d04"]["score"] == 5.0
+    assert out["d04"]["evidence_ids"] == [ach_id]
+    assert out["d04"]["quote"] == SAME_SENTENCE_QUOTE
+    assert out["d04"]["span"] is not None
+    assert out["d01"]["evidence_ids"] == []
+    d01_miss = next(m for m in res["misses"] if m["id"] == "d01")
+    assert resp_id not in d01_miss["candidate_evidence_ids"]
+    assert "d04" not in res["invalid_evidence_ids"]
+
+    # 情形 2：绕过 handler/装配，直接把 d01 的同句异 ID 塞进白名单维度。
+    malicious = [
+        _dim("d01", [resp_id]),
+        _dim("d04", [ach_id], score=5.0),
+    ]
+    res2 = validate_dimension_evidence(
+        json.loads(json.dumps(malicious)),
+        catalog=catalog,
+        rules=rules,
+        profile=PROFILE_A,
+        doc_id="doc-same",
+        parsed_text=PII_RESUME,
+        allowed_evidence_ids_by_dim={"d01": {resp_id}},
+    )
+    out2 = {d["id"]: d for d in res2["dimensions"]}
+    assert out2["d04"]["status"] == "scored"
+    assert out2["d04"]["evidence_ids"] == [ach_id]
+    assert out2["d04"]["span"] is not None
+    assert out2["d01"]["evidence_ids"] == []
+    assert out2["d01"]["span"] is None
+    assert res2["invalid_evidence_ids"].get(resp_id) == "same_sentence_duplicate"
+    reasons2 = {m["id"]: m["reason"] for m in res2["misses"]}
+    assert reasons2 == {"d01": "evidence_validation_failed"}
+    # 输出列表仍按原维度顺序返回
+    assert [d["id"] for d in res2["dimensions"]] == ["d01", "d04"]
+
+
+class _BypassRepairRegistry:
+    """绕过 handler 层过滤，直接篡改 repair Skill 返回的 evidence_ids，用于验证 graph 装配层。"""
+
+    def __init__(self, inner: Any, inject: Any) -> None:
+        self._inner = inner
+        self._inject = inject
+        self.inject_calls = 0
+
+    async def invoke(self, name: str, payload: dict[str, Any], ctx: SkillContext) -> Any:
+        res = await self._inner.invoke(name, payload, ctx)
+        if name == "repair-evidence" and res.ok:
+            self.inject_calls += 1
+            self._inject(res.data)
+        return res
+
+
+async def test_graph_assembly_filters_same_sentence_alt_even_if_handler_bypassed(
+    tmp_path: Path,
+) -> None:
+    """第二层：handler 被绕过注入 [合法候选, 同句异 ID]，装配层只保留合法候选。"""
+    app_id = "app-bypass-core"
+    doc_id = f"resume:{app_id}"
+    base_res, _ = await _run_engine(
+        tmp_path / "base", app_id, provider=MockProvider()
+    )
+    base_dims = _dims(base_res.state["match_report"])
+    alt_id, ach_id = _same_sentence_ids(doc_id)
+    assert base_dims["d04"]["evidence_ids"] == [ach_id]
+    assert base_dims["d01"]["evidence_ids"], "基线 d01 应有合法证据"
+    legal_id = base_dims["d01"]["evidence_ids"][0]
+    assert legal_id != alt_id
+
+    prov = RepairStealProvider(
+        victim_id=base_dims["d02"]["evidence_ids"][0],
+        initial_overrides={"d01": {"evidence_ids": ["ev:forged:d01"]}},
+        repair_mode="legal",
+    )
+
+    def inject(data: dict[str, Any]) -> None:
+        for d in data.get("dimensions", []):
+            if d.get("id") == "d01":
+                d["evidence_ids"] = [legal_id, alt_id]
+
+    wrapper = _BypassRepairRegistry(build_registry(), inject)
+    res, _ = await _run_engine(
+        tmp_path / "adv", app_id, provider=prov, registry=wrapper
+    )
+    rep = res.state["match_report"]
+    dims = _dims(rep)
+
+    assert wrapper.inject_calls == 1
+    assert prov.calls_by_purpose.get("repair_evidence") == 1
+    assert dims["d01"]["status"] == "scored"
+    assert dims["d01"]["score"] == 7.0
+    assert dims["d01"]["evidence_ids"] == [legal_id]
+    assert alt_id not in dims["d01"]["evidence_ids"]
+    assert dims["d04"]["status"] == "scored"
+    assert dims["d04"]["score"] == 5.0
+    assert dims["d04"]["evidence_ids"] == [ach_id]
+    assert dims["d04"]["quote"] == SAME_SENTENCE_QUOTE
+    assert dims["d04"]["span"] is not None
+    assert rep["total"] == 59.6 and rep["score_status"] == "scored"
+    assert "d04" not in _flag_ids(rep, "evidence_downgraded:")
+    assert "d01" not in _flag_ids(rep, "evidence_downgraded:")
+    assert not (res.state.get("repair_candidate_whitelist") or {})
+    for d in rep["dimensions"]:
+        assert alt_id not in (d.get("evidence_ids") or [])
+
+
+async def test_two_repaired_dims_competing_for_same_sentence_never_double_occupy(
+    tmp_path: Path,
+) -> None:
+    """两个待修维度抢同一同句 quote：先处理者获准，后者被剔除不得双占。"""
+    app_id = "app-compete"
+    doc_id = f"resume:{app_id}"
+    resp_q, ach_q = _same_sentence_ids(doc_id)
+    prov = RepairStealProvider(
+        victim_id="ev:forged:other",
+        initial_overrides={
+            "d01": {"evidence_ids": ["ev:forged:d01"]},
+            "d04": {"evidence_ids": ["ev:forged:d04"]},
+        },
+        repair_ids_by_dim={"d01": [resp_q], "d04": [ach_q]},
+    )
+    res, _ = await _run_engine(tmp_path / "adv", app_id, provider=prov)
+    rep = res.state["match_report"]
+    dims = _dims(rep)
+
+    assert prov.calls_by_purpose.get("repair_evidence") == 1
+    assert [m["id"] for m in prov.repair_misses[0]] == ["d01", "d04"]
+    # d01 先到先得 Q；d04 同句异 ID 被装配层剔除 → 仍为原 miss，回验后降级
+    assert dims["d01"]["status"] == "scored"
+    assert dims["d01"]["score"] == 7.0
+    assert dims["d01"]["evidence_ids"] == [resp_q]
+    assert dims["d01"]["quote"] == SAME_SENTENCE_QUOTE
+    assert dims["d01"]["span"] is not None
+    assert dims["d04"]["status"] == "insufficient_evidence"
+    assert dims["d04"]["score"] is None
+    assert dims["d04"]["evidence_ids"] == []
+    assert dims["d04"]["quote"] == "" and dims["d04"]["span"] is None
+    assert rep["total"] is None and rep["score_status"] == "insufficient_evidence"
+    downgraded = _flag_ids(rep, "evidence_downgraded:")
+    assert "d04" in downgraded and "d01" not in downgraded
+    # 全报告同一句只允许一个维度占用，且 ach_q 不得进入任何维度或最终 evidence_ids
+    quote_owners = [
+        d["id"] for d in rep["dimensions"] if d.get("quote") == SAME_SENTENCE_QUOTE
+    ]
+    assert quote_owners == ["d01"]
+    for d in rep["dimensions"]:
+        assert ach_q not in (d.get("evidence_ids") or [])
+    assert not any(str(x) == ach_q for x in res.state["evidence_ids"])
+    assert not (res.state.get("repair_candidate_whitelist") or {})
+
+
+async def test_optional_repair_same_sentence_alt_does_not_downgrade_other_optional_dim(
+    tmp_path: Path,
+) -> None:
+    """可选维 d08 抢可选维 d09 同句异 ID：d08 走 optional_missing，d09 与 total 不变。"""
+    app_id = "app-opt-awards"
+    base_res, _ = await _run_engine(
+        tmp_path / "base", app_id, provider=MockProvider(), resume_text=AWARDS_RESUME
+    )
+    base_rep = base_res.state["match_report"]
+    base_dims = _dims(base_rep)
+    assert base_rep["score_status"] == "scored" and base_rep["total"] is not None
+    assert base_dims["d08"]["status"] == "optional_missing"
+    assert base_dims["d09"]["status"] == "scored"
+    assert base_dims["d09"]["score"] == 7.0
+    d09_id = base_dims["d09"]["evidence_ids"][0]
+    assert base_dims["d09"]["quote"] == "2023 年度优秀员工"
+    catalog = base_res.state["resume_evidence_bundle"]["evidence_catalog"]
+    awards_ids = [
+        e["evidence_id"]
+        for e in catalog
+        if "certifications." in str(e.get("field") or "")
+        and e.get("quote") == "2023 年度优秀员工"
+    ]
+    assert len(awards_ids) == 2 and d09_id in awards_ids
+    alt_id = next(eid for eid in awards_ids if eid != d09_id)
+
+    prov = RepairStealProvider(
+        victim_id=base_dims["d02"]["evidence_ids"][0],
+        initial_overrides={
+            "d08": {
+                "status": "scored",
+                "score": 7.5,
+                "confidence": 0.9,
+                "gap": "",
+                "evidence_ids": ["ev:forged:d08"],
+            }
+        },
+        repair_ids_by_dim={"d08": [alt_id]},
+    )
+    res, _ = await _run_engine(
+        tmp_path / "adv",
+        app_id,
+        provider=prov,
+        resume_text=AWARDS_RESUME,
+    )
+    rep = res.state["match_report"]
+    dims = _dims(rep)
+
+    assert prov.calls_by_purpose.get("repair_evidence") == 1
+    assert prov.delivered_ids["d08"] == [alt_id]
+    miss = prov.repair_misses[0][0]
+    assert miss["id"] == "d08"
+    assert alt_id not in miss["candidate_evidence_ids"]
+    assert d09_id not in miss["candidate_evidence_ids"]
+    # d08 失败仅降级自身；d09 与基线完全一致
+    assert dims["d08"]["status"] == "optional_missing"
+    assert dims["d08"]["score"] == 0.0
+    assert dims["d08"]["evidence_ids"] == []
+    assert dims["d08"]["quote"] == "" and dims["d08"]["span"] is None
+    assert "d08" in _flag_ids(rep, "evidence_downgraded:")
+    assert "d08" in _flag_ids(rep, "optional_dim_zeroed:")
+    assert dims["d09"]["status"] == "scored"
+    assert dims["d09"]["score"] == 7.0
+    assert dims["d09"]["evidence_ids"] == [d09_id]
+    assert dims["d09"]["quote"] == "2023 年度优秀员工"
+    assert dims["d09"]["span"] is not None
+    assert "d09" not in _flag_ids(rep, "evidence_downgraded:")
+    assert "d09" not in _flag_ids(rep, "optional_dim_zeroed:")
+    assert rep["total"] == base_rep["total"]
+    assert rep["score_status"] == "scored"
+    for d in rep["dimensions"]:
+        assert alt_id not in (d.get("evidence_ids") or [])
+    assert not any(str(x) == alt_id for x in res.state["evidence_ids"])
+    assert not (res.state.get("repair_candidate_whitelist") or {})
+
+
+async def test_repair_handler_filters_claimed_ids_and_normalized_quotes() -> None:
+    """第一层直测：handler 按 claimed IDs / 归一化引文过滤并去重，且不把 claimed_* 暴露给 LLM。"""
+    bundle = load_config()
+    reg = build_registry()
+    prov = RepairStealProvider(
+        victim_id="ev:forged:random",
+        repair_mode="custom",
+        custom_ids=[],
+        tamper_repair=True,
+    )
+    ctx = SkillContext(provider=prov, bundle=bundle, trace_id="trace-c3-handler")
+    redacted, _ = build_llm_redacted_text(PII_RESUME)
+    doc_id = "doc-handler-c3"
+    ex_res = await reg.invoke(
+        "resume-extract",
+        {
+            "doc_id": doc_id,
+            "parsed_text": PII_RESUME,
+            "llm_redacted_text": redacted,
+            "injection_hits": [],
+        },
+        ctx,
+    )
+    assert ex_res.ok, ex_res.error
+    catalog = ex_res.data["evidence_catalog"]
+    legal_id = next(
+        e["evidence_id"]
+        for e in catalog
+        if e["slot"] == "work_experience"
+        and e["field_in_item"] == "responsibilities"
+        and str(e["quote"]).startswith("负责订单系统与推荐系统后端开发")
+    )
+    alt_id = next(
+        e["evidence_id"]
+        for e in catalog
+        if e["slot"] == "work_experience"
+        and e["field_in_item"] == "responsibilities"
+        and e["quote"] == SAME_SENTENCE_QUOTE
+    )
+    claimed_id = next(
+        e["evidence_id"]
+        for e in catalog
+        if e["slot"] == "work_experience"
+        and e["field_in_item"] == "achievements"
+        and e["quote"] == SAME_SENTENCE_QUOTE
+    )
+    miss = {
+        "id": "d01",
+        "name": "工作/项目职责与成果",
+        "core": True,
+        "status": "scored",
+        "score": 6.5,
+        "confidence": 0.77,
+        "gap": "原缺口",
+        "reason": "evidence_validation_failed",
+        "detail": "测试直调",
+        "allowed_slots": ["work_experience"],
+        "allowed_fields": ["responsibilities", "achievements", "tech_stack"],
+        "candidate_evidence_ids": [legal_id, alt_id, claimed_id],
+        "invalid_ids": ["ev:forged:d01"],
+    }
+    base_payload = {
+        "job": JOB,
+        "parsed_text": PII_RESUME,
+        "llm_redacted_text": redacted,
+        "profile": PROFILE_A,
+        "doc_id": doc_id,
+        "resume_evidence_bundle": ex_res.data,
+        "misses": [miss],
+        # judged 引文带额外空白/换行，必须按 normalize_quote_key 归一化后拦截同句异 ID
+        "claimed_evidence_ids": [claimed_id],
+        "claimed_quotes": [
+            "  主导服务拆分，接口 P99 延迟下降\n60%，团队  5 人协作交付。 "
+        ],
+    }
+    assert normalize_quote_key(base_payload["claimed_quotes"][0]) == normalize_quote_key(
+        SAME_SENTENCE_QUOTE
+    )
+    assert normalize_quote_key(miss["candidate_evidence_ids"][0]) != normalize_quote_key(
+        SAME_SENTENCE_QUOTE
+    )
+
+    prov.custom_ids = [legal_id, alt_id, claimed_id, "ev:forged:random", legal_id]
+    res = await reg.invoke("repair-evidence", base_payload, ctx)
+    assert res.ok, res.error
+    dims = res.data["dimensions"]
+    assert len(dims) == 1
+    d01 = dims[0]
+    assert d01["id"] == "d01"
+    assert d01["evidence_ids"] == [legal_id]
+    # 篡改字段全部还原为 miss 原值
+    assert d01["score"] == 6.5
+    assert d01["status"] == "scored"
+    assert d01["confidence"] == 0.77
+    assert d01["gap"] == "原缺口"
+
+    # 第一层：claimed_* 不进入 LLM 输入（input_data / misses / messages）
+    req = prov.repair_requests[-1]
+    assert set(req.input_data) == {
+        "job",
+        "rubric_dims",
+        "dimension_rules",
+        "misses",
+        "evidence_catalog",
+    }
+    assert "claimed_evidence_ids" not in req.input_data
+    assert "claimed_quotes" not in req.input_data
+    assert all("claimed_" not in k for m in req.input_data["misses"] for k in m)
+    dumped_messages = json.dumps(req.messages, ensure_ascii=False)
+    assert "claimed_evidence_ids" not in dumped_messages
+    assert "claimed_quotes" not in dumped_messages
+    # handler 只对输出做候选/占用过滤；输入侧 misses 由共享校验提供最终候选集
+    assert set(req.input_data["misses"][0]) == {
+        "id",
+        "name",
+        "core",
+        "status",
+        "score",
+        "confidence",
+        "gap",
+        "reason",
+        "detail",
+        "allowed_slots",
+        "allowed_fields",
+        "candidate_evidence_ids",
+        "invalid_ids",
+    }
+
+    # 全部非法/被占用/同句异 ID → 空数组，且原评分字段仍被保留
+    prov.custom_ids = [alt_id, claimed_id, "ev:forged:random"]
+    res2 = await reg.invoke("repair-evidence", base_payload, ctx)
+    assert res2.ok, res2.error
+    d01_2 = res2.data["dimensions"][0]
+    assert d01_2["evidence_ids"] == []
+    assert d01_2["score"] == 6.5
+    assert d01_2["status"] == "scored"
+    assert d01_2["confidence"] == 0.77
+    assert d01_2["gap"] == "原缺口"
+
+    # claimed_* 类型非法必须 fail-closed
+    bad_payload = dict(base_payload)
+    bad_payload["claimed_quotes"] = [123]  # type: ignore[list-item]
+    bad = await reg.invoke("repair-evidence", bad_payload, ctx)
+    assert not bad.ok
+    assert bad.error is not None and bad.error.code == "INVALID_INPUT"
+
+
+def test_repair_manifest_claimed_filter_fields_optional_and_strict() -> None:
+    """manifest 契约：claimed_* 为可选字段，不改变 required，additionalProperties=false 保持。"""
+    manifests = {
+        m.name: m for m in load_manifests_dir(default_manifest_dir())
+    }
+    m = manifests["repair-evidence"]
+    assert m.prompt_version == "match-evidence-repair@v0.2"
+    schema = m.input_schema
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == [
+        "job",
+        "parsed_text",
+        "profile",
+        "resume_evidence_bundle",
+        "misses",
+    ]
+    props = schema["properties"]
+    for key in ("claimed_evidence_ids", "claimed_quotes"):
+        assert key in props
+        assert props[key]["type"] == "array"
+        assert props[key]["items"]["type"] == "string"
+    base_payload = {
+        "job": JOB,
+        "parsed_text": PII_RESUME,
+        "profile": PROFILE_A,
+        "resume_evidence_bundle": {"evidence_catalog": []},
+        "misses": [{"id": "d01"}],
+    }
+    assert validate_payload(schema, base_payload) == []
+    assert validate_payload(
+        schema,
+        {
+            **base_payload,
+            "claimed_evidence_ids": ["ev:x"],
+            "claimed_quotes": ["覆盖订单系统"],
+        },
+    ) == []
+    bad_type = validate_payload(schema, {**base_payload, "claimed_quotes": "not-list"})
+    assert bad_type
+    bad_extra = validate_payload(
+        schema, {**base_payload, "unexpected_claim_field": []}
+    )
+    assert bad_extra

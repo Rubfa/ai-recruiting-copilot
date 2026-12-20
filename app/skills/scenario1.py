@@ -43,6 +43,7 @@ from app.services.evidence_validation import (
     audit_verdict,
     catalog_view_for_llm,
     load_dimension_rules,
+    normalize_quote_key,
     public_dimension_rules,
 )
 from app.services.matching import verify_evidence
@@ -799,6 +800,28 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
     miss_ids = {str(m.get("id")) for m in miss_rows}
     if not miss_ids:
         raise SkillExecutionError("INVALID_INPUT", "misses 缺少 id")
+    # P1-1 第一层防御（候选外/他维已占用拦截）：claimed_* 仅用于代码过滤，
+    # 不进入 render context / input_data / misses，不暴露给 LLM。
+    claimed_evidence_ids: set[str] = set()
+    claimed_quotes: set[str] = set()
+    for field_name, target, is_quote in (
+        ("claimed_evidence_ids", claimed_evidence_ids, False),
+        ("claimed_quotes", claimed_quotes, True),
+    ):
+        raw = payload.get(field_name)
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+            raise SkillExecutionError("INVALID_INPUT", f"{field_name} 必须是字符串数组")
+        for item in raw:
+            if is_quote:
+                key = normalize_quote_key(item)
+                if key:
+                    target.add(key)
+            else:
+                key = item.strip()
+                if key:
+                    target.add(key)
     rubric_dims = rubric_public_dims(ctx.bundle)
     catalog_view, rules_view, _rules = _resume_bundle_inputs(payload, parsed_text, ctx)
     miss_view = [
@@ -854,7 +877,21 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
     )
     # 修复只允许重选 evidence_ids；原评分/状态/置信度/短板说明由代码保留，防止顺手改分
     by_miss = {str(m.get("id")): m for m in miss_rows}
-    # P1-1 第一层防御：repair 输出只能引用该 miss 的候选集合，候选外 id 一律丢弃（保序去重）
+    # 取已核验目录中每条证据的原文引文，用于同句异 ID 拦截；与共享校验同口径
+    bundle_payload = payload.get("resume_evidence_bundle") or {}
+    raw_catalog = (
+        bundle_payload.get("evidence_catalog") if isinstance(bundle_payload, dict) else None
+    )
+    catalog_quote_by_id: dict[str, str] = {}
+    if isinstance(raw_catalog, list):
+        for entry in raw_catalog:
+            if not isinstance(entry, dict) or not entry.get("evidence_id"):
+                continue
+            quote_key = normalize_quote_key(str(entry.get("quote") or ""))
+            if quote_key:
+                catalog_quote_by_id[str(entry["evidence_id"])] = quote_key
+    # P1-1 第一层防御：repair 输出只能引用该 miss 的候选集合，并剔除他维已占用的
+    # evidence_id 与同句引文（同句异 ID 也不可用），候选外/占用 id 一律丢弃（保序去重）
     candidates_by_miss = {
         str(m.get("id")): {str(x) for x in (m.get("candidate_evidence_ids") or []) if isinstance(x, str)}
         for m in miss_rows
@@ -865,8 +902,17 @@ async def _repair_evidence(payload: dict[str, Any], ctx: SkillContext) -> SkillO
         allowed = candidates_by_miss.get(dim_key, set())
         filtered: list[str] = []
         for eid in d.get("evidence_ids") or []:
-            if isinstance(eid, str) and eid in allowed and eid not in filtered:
-                filtered.append(eid)
+            if not isinstance(eid, str):
+                continue
+            eid = eid.strip()
+            if not eid or eid not in allowed or eid in filtered:
+                continue
+            if eid in claimed_evidence_ids:
+                continue
+            quote_key = catalog_quote_by_id.get(eid, "")
+            if quote_key and quote_key in claimed_quotes:
+                continue
+            filtered.append(eid)
         d["evidence_ids"] = filtered
         d["score"] = m.get("score")
         d["status"] = "scored"

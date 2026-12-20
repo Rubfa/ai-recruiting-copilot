@@ -80,6 +80,7 @@ from app.services.evidence_validation import (
     audit_thresholds,
     audit_verdict,
     load_dimension_rules,
+    normalize_quote_key,
     validate_dimension_evidence,
 )
 from app.services.matching import (
@@ -1023,6 +1024,38 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
     async def repair_evidence(state: ScreeningState) -> dict[str, Any]:
         # 取出回验节点留下的问题清单（哪些维度证据未通过）
         misses = list(state.get("repair_misses") or [])
+        dims = [dict(d) for d in (state.get("dimensions") or [])]  # 复制原维度列表
+        flags = list(state.get("evidence_flags") or [])
+        miss_ids = {str(m.get("id")) for m in misses}  # 允许被替换的维度 id 集合
+        # P1-1 第二层防御：调用 repair 前先从当前维度计算他维已占用的 evidence_id
+        # 与同句引文（按已核验目录 quote 归一化），通过 payload 传给 handler 做第一层过滤。
+        bundle_state = state.get("resume_evidence_bundle") or {}
+        catalog_entries = (
+            bundle_state.get("evidence_catalog") if isinstance(bundle_state, dict) else None
+        )
+        quote_by_id: dict[str, str] = {}
+        if isinstance(catalog_entries, list):
+            for entry in catalog_entries:
+                if not isinstance(entry, dict) or not entry.get("evidence_id"):
+                    continue
+                qk = normalize_quote_key(str(entry.get("quote") or ""))
+                if qk:
+                    quote_by_id[str(entry["evidence_id"])] = qk
+        claimed_ids_global: set[str] = set()
+        claimed_quotes_global: set[str] = set()
+        for d in dims:
+            did = str(d.get("id") or "")
+            if did in miss_ids:
+                continue
+            primary_qk = normalize_quote_key(str(d.get("quote") or ""))
+            for eid in d.get("evidence_ids") or []:
+                if not isinstance(eid, str) or not eid.strip():
+                    continue
+                eid = eid.strip()
+                claimed_ids_global.add(eid)
+                qk = quote_by_id.get(eid) or primary_qk
+                if qk:
+                    claimed_quotes_global.add(qk)
         # 组装修复输入：JD + 原文 + 脱敏文本 + 画像 + 问题清单
         payload = {
             "job": state.get("job") or {},
@@ -1032,11 +1065,12 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "doc_id": state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}",
             "resume_evidence_bundle": state.get("resume_evidence_bundle") or {},
             "misses": misses,  # 只让 LLM 针对这些问题维度从已核验目录重选 evidence_ids
+            # 仅用于 handler 代码过滤（不进入 input_data / prompt），防止他维同句异 ID 被抢占
+            "claimed_evidence_ids": sorted(claimed_ids_global),
+            "claimed_quotes": sorted(claimed_quotes_global),
         }
         # 调 repair-evidence 技能：LLM 对问题维度重新生成评分与证据
         res = await registry.invoke("repair-evidence", payload, _ctx(deps, state, "repair_evidence"))
-        dims = [dict(d) for d in (state.get("dimensions") or [])]  # 复制原维度列表
-        flags = list(state.get("evidence_flags") or [])
         if not res.ok:
             # 修复调用失败：记 flag，清空待修清单，仍送回回验（按现有证据走降级流程）
             flags.append(_skill_error_text(res, "repair_failed"))
@@ -1049,9 +1083,17 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "next_action": "evidence_verify",
             }
         by_id = {str(d["id"]): d for d in dims}  # 原维度按 id 摆好，便于替换
-        miss_ids = {str(m.get("id")) for m in misses}  # 允许被替换的维度 id 集合
-        # P1-1 第二层防御：装配前再次按该 miss 的 candidate_evidence_ids 过滤，
-        # 即使 handler 被绕过/篡改，候选外 id 也不能进入 state / 后续共享校验。
+
+        # P1-1 第二层防御：装配前再次按该 miss 的候选白名单 + 他维已占用 ids/quotes 过滤，
+        # 即使 handler 被绕过/篡改，候选外/同句异 ID 也不能进入 state / 后续共享校验。
+        def _usable(eid: str, used_ids: set[str], used_quotes: set[str]) -> bool:
+            if not eid or eid in used_ids:
+                return False
+            qk = quote_by_id.get(eid, "")
+            if qk and qk in used_quotes:
+                return False
+            return True
+
         whitelist: dict[str, list[str]] = {}
         allowed_by_id: dict[str, set[str]] = {}
         for m in misses:
@@ -1059,10 +1101,20 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             if not mid:
                 continue
             candidates = [
-                str(x) for x in (m.get("candidate_evidence_ids") or []) if isinstance(x, str)
+                str(x).strip()
+                for x in (m.get("candidate_evidence_ids") or [])
+                if isinstance(x, str) and str(x).strip()
             ]
-            whitelist[mid] = candidates
-            allowed_by_id[mid] = set(candidates)
+            # 有效候选白名单：本身候选集去掉他维已占用 ids/quotes 后的集合
+            effective = [
+                eid
+                for eid in dict.fromkeys(candidates)
+                if _usable(eid, claimed_ids_global, claimed_quotes_global)
+            ]
+            whitelist[mid] = effective
+            allowed_by_id[mid] = set(effective)
+        used_ids_now = set(claimed_ids_global)
+        used_quotes_now = set(claimed_quotes_global)
         for nd in (res.data or {}).get("dimensions") or []:
             if not isinstance(nd, dict):
                 continue
@@ -1076,12 +1128,23 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                         if not isinstance(eid, str):
                             continue
                         eid = eid.strip()
-                        if eid and eid in allowed and eid not in filtered:
+                        if (
+                            eid
+                            and eid in allowed
+                            and eid not in filtered
+                            and _usable(eid, used_ids_now, used_quotes_now)
+                        ):
                             filtered.append(eid)
                 if not filtered:
                     # 无合法候选：保留原 miss 维度（不装配空证据 scored 结果），
                     # 交回共享校验按既有语义降级；绝不借机影响其他维度。
                     continue
+                # 多个待修维度按处理顺序累计占用，防止相互抢同一 ID / 同句引文
+                for eid in filtered:
+                    used_ids_now.add(eid)
+                    qk = quote_by_id.get(eid, "")
+                    if qk:
+                        used_quotes_now.add(qk)
                 patched = dict(nd)
                 patched["evidence_ids"] = filtered
                 # 只替换“被打回修复”的维度，其它维度不许动（防止顺手改坏已验过的证据）

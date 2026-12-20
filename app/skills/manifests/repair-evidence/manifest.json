@@ -110,6 +110,20 @@
       "resume_evidence_bundle": {
         "type": "object"
       },
+      "claimed_evidence_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "其他维度已占用的 evidence_id（仅用于代码过滤，不暴露给 LLM）"
+      },
+      "claimed_quotes": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "其他维度已占用的归一化引文（仅用于代码过滤，不暴露给 LLM）"
+      },
       "doc_id": {
         "type": "string",
         "description": "简历文档 ID（可选，用于目录脱敏视图对齐）"
