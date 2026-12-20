@@ -73,3 +73,10 @@
 | 真实 BGE-M3 + BGE-Reranker-Large + Milvus 检索与 64→1024 重建 | 通过（Lead-2 本轮独立复跑） |
 | 显式降级边界（未配置 / 路径不存在 / CUDA 不可用） | 通过（均为 hash 64 维显式 degraded） |
 | 最终验收 | **未验收**——待 evaluator-2 对 `rag-bge-candidate-1`（`4b0cf61`）全面独立复评后由 Lead 主持签收 |
+
+## 6. 更正（2026-12-20 10:50，以 evaluator-2 复评 `rag-bge-review-001.md` 为准）
+
+- 本报告第 2 节的真实冒烟使用了 **HF 缓存快照目录**。evaluator-2 复核证实该目录**缺少 `sparse_linear.pt` 与 `colbert_linear.pt`**，FlagEmbedding 加载时会对缺失的稀疏头随机初始化，导致稀疏通道跨进程不一致或全零（本报告第 2 节的 9/9 未覆盖稀疏分非零/确定性断言）；第 3 节应用配置路径同样使用的是该不完整目录。
+- 因此本报告第 2、3 节**不能**作为“真实 BGE-M3 稀疏能力通过”的证据，仅能证明稠密向量 + 重排 + Milvus 64→1024 重建与显式降级链路可运行。**真实完整模型目录为 `D:/ai_models/modelscope_cache/models/BAAI--bge-m3/snapshots/master`**（含 `sparse_linear.pt` 3516B、`colbert_linear.pt` 2,100,674B）。
+- 复评结论：`rag-bge-candidate-1`（`4b0cf61`）**未通过**（P0-RAG-01/02/03，P1-RAG-01/02）；详见 `docs/reviews/rag-bge-review-001.md` 与裁决 `docs/reviews/rag-bge-decisions-001.md`。
+- **Lead-2 自我批判**：门禁未校验稀疏头文件与稀疏分非零/确定性，误把不完整 HF 目录写入用户 `.env` 指引；已在用户说明与裁决中更正。用户 `.env` 的 `BGE_M3_MODEL_PATH` 请改用上述 ModelScope 完整目录。
