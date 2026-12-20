@@ -1,4 +1,4 @@
-"""task-13 真实 RAG 冒烟：本机 BGE-M3 + BGE-Reranker-Large + 真实 Milvus 1024 维取证脚本。
+"""task-16 真实 RAG 冒烟：本机 BGE-M3（稠密 1024 + 稀疏）+ BGE-Reranker-Large + 真实 Milvus 取证脚本。
 
 用法（PowerShell/CMD 均可，模型目录不写死，通过参数或环境变量传入）::
 
@@ -12,17 +12,23 @@
 口径：
 - 只从本机目录加载真实模型（不联网下载、不读取 .env、不打印任何密钥）；
 - 真实 Milvus 集合若维度不是 1024 会被本应用重建（只 drop 本集合，不动其他集合）；
-- 输出 JSON 记录：模型目录/权重文件名与字节数、加载耗时、查询编码/检索/重排耗时、
-  1024 维事实、种子入库数、hits 的 chunk_id/score/rerank_score、backend 标记、
-  集合重建前后维度，以及显式降级负例（未配置 BGE / 模型路径不存在 / CUDA 不可用）；
+- 输出 JSON 记录：模型目录/权重文件名与字节数（含 sparse_linear.pt / colbert_linear.pt 存在性与字节数）、
+  加载耗时、查询编码/检索/重排耗时、查询稠密向量真实维度=1024、稀疏 token 数/权重和/摘要、
+  种子入库数、hits 的 chunk_id/score/rerank_score/sparse_score、backend 标记、
+  集合重建前后维度、显式降级负例（未配置 BGE / 模型路径不存在 / CUDA 不可用 /
+  缺 sparse_linear.pt / 缺 colbert_linear.pt / 运行期文档编码失败 / 运行期查询编码失败），
+  以及两次独立子进程稀疏探测的跨进程一致性（`--probe-sparse-only` 子进程模式）；
 - 任一检查项失败时进程返回非 0，不空口宣称通过。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -47,8 +53,10 @@ from app.services.knowledge import (  # noqa: E402
 )
 from app.services.rag_models import (  # noqa: E402
     BGE_M3_BACKEND,
+    BGE_M3_DIM,
     BGE_RERANKER_BACKEND,
     HASH_BACKEND,
+    BGE_M3Embedder,
     clear_bge_provider_cache,
     describe_model_files,
     load_bge_providers,
@@ -59,11 +67,76 @@ NO_BGE_REASON_KEY = "未配置 BGE_M3_MODEL_PATH"
 MISSING_REASON_KEY = "BGE 模型加载失败"
 
 
+def _sparse_fact(sparse: Any) -> dict[str, Any]:
+    """把稀疏权重字典压缩成可跨进程比对的事实：token 数、权重和（6 位小数）、规范摘要。"""
+    items: list[tuple[str, float]] = []
+    if isinstance(sparse, dict):
+        for key, value in sparse.items():
+            try:
+                weight = round(float(value), 6)
+            except (TypeError, ValueError):
+                continue
+            if weight > 0.0:
+                items.append((str(key), weight))
+    items.sort(key=lambda item: item[0])
+    canonical = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return {
+        "sparse_tokens": len(items),
+        "sparse_weight_sum": round(sum(weight for _, weight in items), 6),
+        "sparse_digest": digest,
+    }
+
+
+def _fake_dense_1024(text: str) -> list[float]:
+    """测试替身用的确定性 1024 维归一化向量（仅供运行期降级负例，不冒充真实 BGE）。"""
+    import math
+
+    raw = [float((hashlib.sha256(f"{text}:{i}".encode("utf-8")).digest()[0]) + 1) for i in range(1024)]
+    norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+    return [v / norm for v in raw]
+
+
+class _DocFailEmbedder:
+    """运行期文档编码失败替身：构造可用，embed_documents 必抛异常。"""
+
+    backend = BGE_M3_BACKEND
+    dim = BGE_M3_DIM
+
+    def embed_documents(self, texts):
+        raise RuntimeError("task16 smoke doc encode exploded")
+
+    def embed_query(self, text):
+        raise RuntimeError("task16 smoke query encode exploded")
+
+
+class _QueryFailEmbedder:
+    """运行期查询编码失败替身：文档编码成功（确定性伪向量），embed_query 必抛异常。"""
+
+    backend = BGE_M3_BACKEND
+    dim = BGE_M3_DIM
+
+    def embed_documents(self, texts):
+        return ([_fake_dense_1024(str(t)) for t in texts], [{"1": 1.0} for _ in texts])
+
+    def embed_query(self, text):
+        raise RuntimeError("task16 smoke query encode exploded")
+
+
+class _StubReranker:
+    """运行期负例替身：重排调用即失败（用于验证文档/查询编码失败时不会误报重排降级）。"""
+
+    backend = BGE_RERANKER_BACKEND
+
+    def score(self, query, texts):
+        raise RuntimeError("task16 smoke reranker should not be called")
+
+
 # --------------------------------------------------------------------------- #
-# 计时包装：真实调用透传到 BGE 实现，只统计耗时与调用次数（不改变生产代码行为）
+# 计时包装：真实调用透传到 BGE 实现，只统计耗时、调用次数与稀疏事实（不改变生产代码行为）
 # --------------------------------------------------------------------------- #
 class _TimedEmbedder:
-    """包装真实 BGE_M3Embedder，统计文档/查询编码耗时与调用。"""
+    """包装真实 BGE_M3Embedder，统计文档/查询编码耗时、调用与稀疏 token/权重事实。"""
 
     def __init__(self, inner: Any) -> None:
         self.inner = inner
@@ -74,13 +147,25 @@ class _TimedEmbedder:
         self.doc_ms = 0.0
         self.query_calls = 0
         self.query_ms = 0.0
+        self.doc_facts: dict[str, dict[str, Any]] = {}
+        self.doc_dense_dims: dict[str, int] = {}
+        self.last_query_dense_dim = 0
+        self.last_query_sparse_fact: dict[str, Any] = {}
+        self.query_dense_dims: list[int] = []
 
     def embed_documents(self, texts):
+        items = list(texts)
         start = time.perf_counter()
-        out = self.inner.embed_documents(texts)
+        out = self.inner.embed_documents(items)
         self.doc_ms += (time.perf_counter() - start) * 1000.0
         self.doc_calls += 1
-        self.doc_texts += len(list(texts))
+        self.doc_texts += len(items)
+        if isinstance(out, tuple) and len(out) == 2:
+            dense_vecs, sparse_weights = out
+            for text, dense, sparse in zip(items, dense_vecs, sparse_weights):
+                key = str(text)
+                self.doc_dense_dims[key] = len(dense)
+                self.doc_facts[key] = _sparse_fact(sparse)
         return out
 
     def embed_query(self, text):
@@ -88,6 +173,11 @@ class _TimedEmbedder:
         out = self.inner.embed_query(text)
         self.query_ms += (time.perf_counter() - start) * 1000.0
         self.query_calls += 1
+        if isinstance(out, tuple) and len(out) == 2:
+            dense, sparse = out
+            self.last_query_dense_dim = len(dense)
+            self.query_dense_dims.append(len(dense))
+            self.last_query_sparse_fact = _sparse_fact(sparse)
         return out
 
 
@@ -226,8 +316,113 @@ def _describe_collection(uri: str, collection: str) -> dict[str, Any]:
         return {"exists": None, "dim": None, "row_count": None, "error": f"{type(exc).__name__}: {redact_text(str(exc))[:160]}"}
 
 
+def _make_incomplete_m3_dir(base_dir: Path, name: str, missing: tuple[str, ...] = ()) -> Path:
+    """在仓库内临时目录构造缺头模型目录（小文件占位，不复制 2GB 权重；只用于缺头校验负例）。"""
+    directory = base_dir / name
+    directory.mkdir(parents=True, exist_ok=True)
+    required = (
+        "pytorch_model.bin",
+        "config.json",
+        "tokenizer.json",
+        "sentencepiece.bpe.model",
+        "sparse_linear.pt",
+        "colbert_linear.pt",
+    )
+    for filename in required:
+        if filename in missing:
+            continue
+        (directory / filename).write_bytes(b"task16-smoke-placeholder")
+    return directory
+
+
+SPARSE_PROBE_PREFIX = "SPARSE_PROBE_JSON="
+
+
+def _run_sparse_probe(args: argparse.Namespace) -> int:
+    """独立进程稀疏探测：仅加载真实 BGE-M3，输出前 3 条种子文档与查询的稠密维度/稀疏事实。"""
+    # 与主进程保持完全一致的编码批次（整份种子题库一次 embed_documents），
+    # 避免因批大小不同造成浮点累加顺序差异而被误判为跨进程不一致；对比时只取前 3 条。
+    all_chunks = seed_records_to_chunks(load_seed_questions(args.seed_path))
+    embedder = BGE_M3Embedder(args.m3_path, device=args.device)
+    dense_vecs, sparse_weights = embedder.embed_documents([c.text for c in all_chunks])
+    seed_chunks = all_chunks[:3]
+    query_dense, query_sparse = embedder.embed_query(SMOKE_QUERY)
+    payload = {
+        "query": {"dense_dim": len(query_dense), **_sparse_fact(query_sparse)},
+        "docs": [
+            {"chunk_id": chunk.chunk_id, "dense_dim": len(dense), **_sparse_fact(sparse)}
+            for chunk, dense, sparse in zip(seed_chunks, dense_vecs, sparse_weights)
+        ],
+    }
+    print(SPARSE_PROBE_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+    return 0
+
+
+def _run_sparse_probes(m3_path: str, device: str, seed_path: str | None) -> dict[str, Any]:
+    """启动两次独立子进程执行稀疏探测并返回解析/比对事实（跨进程确定性取证）。"""
+    script = str(Path(__file__).resolve())
+    runs: list[dict[str, Any]] = []
+    for index in range(2):
+        cmd = [
+            sys.executable,
+            script,
+            "--probe-sparse-only",
+            "--m3-path",
+            m3_path,
+            "--device",
+            device,
+        ]
+        if seed_path:
+            cmd.extend(["--seed-path", seed_path])
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        started = time.perf_counter()
+        try:
+            completed = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=900,
+            )
+            facts = None
+            for line in reversed((completed.stdout or "").splitlines()):
+                if line.startswith(SPARSE_PROBE_PREFIX):
+                    facts = json.loads(line[len(SPARSE_PROBE_PREFIX) :])
+                    break
+            runs.append(
+                {
+                    "run": index + 1,
+                    "returncode": completed.returncode,
+                    "elapsed_ms": _ms(started),
+                    "facts": facts,
+                    "stderr_tail": (completed.stderr or "")[-400:],
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 子进程失败要可见、不静默
+            runs.append(
+                {
+                    "run": index + 1,
+                    "returncode": None,
+                    "elapsed_ms": _ms(started),
+                    "facts": None,
+                    "error": f"{type(exc).__name__}: {redact_text(str(exc))[:200]}",
+                }
+            )
+    first = runs[0]["facts"] if runs and runs[0].get("returncode") == 0 else None
+    second = runs[1]["facts"] if len(runs) > 1 and runs[1].get("returncode") == 0 else None
+    return {
+        "runs": runs,
+        "both_ok": bool(first is not None and second is not None),
+        "consistent": bool(first is not None and second is not None and first == second),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="task-13 真实 RAG（BGE-M3 + BGE-Reranker-Large + Milvus）冒烟取证")
+    parser = argparse.ArgumentParser(description="task-16 真实 RAG（BGE-M3 稠密+稀疏 + BGE-Reranker-Large + Milvus）冒烟取证")
     parser.add_argument("--m3-path", default=os.environ.get("BGE_M3_MODEL_PATH") or None, help="BGE-M3 本机模型目录")
     parser.add_argument(
         "--reranker-path", default=os.environ.get("BGE_RERANKER_PATH") or None, help="BGE-Reranker-Large 本机模型目录"
@@ -237,6 +432,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--collection", default=os.environ.get("MILVUS_COLLECTION") or "recruit_knowledge_v1")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--seed-path", default=None, help="可选：种子题库路径（默认与生产一致）")
+    parser.add_argument(
+        "--probe-sparse-only",
+        action="store_true",
+        help="子进程稀疏探测模式：只加载 BGE-M3，输出前 3 条种子与查询的稀疏事实 JSON（不碰 Milvus）",
+    )
     parser.add_argument("--json-out", default=str(ROOT / "docs" / "assets" / "m3" / "task13-rag-real-smoke.json"))
     parser.add_argument(
         "--seed-legacy-hash-first",
@@ -244,6 +444,11 @@ def main(argv: list[str] | None = None) -> int:
         help="先用旧哈希 64 维路径重建旧基线集合（只动 --collection 指定集合），用于取证真实 BGE 路径自动 64→1024 重建",
     )
     args = parser.parse_args(argv)
+
+    if args.probe_sparse_only:
+        if not args.m3_path:
+            parser.error("--probe-sparse-only 必须通过 --m3-path 指定 BGE-M3 目录")
+        return _run_sparse_probe(args)
 
     if not args.m3_path or not args.reranker_path:
         parser.error(
@@ -286,6 +491,82 @@ def main(argv: list[str] | None = None) -> int:
         )
         negative_cases.append(cuda_missing)
 
+    # 缺 sparse_linear.pt / colbert_linear.pt 负例：仓库内临时小文件目录（不复制 2GB 权重），用完即删
+    temp_root = ROOT / "data" / "_task16_smoke_tmp"
+    shutil.rmtree(temp_root, ignore_errors=True)
+    try:
+        sparse_dir = _make_incomplete_m3_dir(temp_root, "m3_missing_sparse", missing=("sparse_linear.pt",))
+        missing_sparse = _negative_case(
+            "missing_sparse_linear_pt",
+            milvus_uri=None,
+            collection=args.collection,
+            m3_path=str(sparse_dir),
+            rr_path=args.reranker_path,
+            device="cpu",
+        )
+        colbert_dir = _make_incomplete_m3_dir(temp_root, "m3_missing_colbert", missing=("colbert_linear.pt",))
+        missing_colbert = _negative_case(
+            "missing_colbert_linear_pt",
+            milvus_uri=None,
+            collection=args.collection,
+            m3_path=str(colbert_dir),
+            rr_path=args.reranker_path,
+            device="cpu",
+        )
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+    negative_cases.extend([missing_sparse, missing_colbert])
+
+    # 运行期编码失败负例：monkeypatch 工厂内 load_bge_providers 返回会抛错的替身（不碰真实 Milvus）
+    orig_loader = load_bge_providers
+    runtime_doc: dict[str, Any]
+    runtime_query: dict[str, Any]
+    try:
+        knowledge.load_bge_providers = lambda m3, rr, *, device="cpu": (_DocFailEmbedder(), _StubReranker())  # type: ignore[assignment]
+        doc_start = time.perf_counter()
+        doc_retriever, doc_info = build_knowledge_retriever(
+            _settings(
+                milvus_uri=None,
+                collection=args.collection,
+                m3_path=args.m3_path,
+                reranker_path=args.reranker_path,
+                device="cpu",
+            ),
+            seed_path=args.seed_path,
+        )
+        doc_result = doc_retriever.search(SMOKE_QUERY, top_k=3)
+        runtime_doc = {
+            "case": "runtime_doc_encode_failure",
+            "elapsed_ms": _ms(doc_start),
+            "info": doc_info.to_dict(),
+            "local_dim": int(getattr(doc_retriever.local, "dim", 0)),
+            "result": _result_facts(doc_result, store_dim=int(getattr(doc_retriever.local, "dim", 0))),
+        }
+
+        knowledge.load_bge_providers = lambda m3, rr, *, device="cpu": (_QueryFailEmbedder(), _StubReranker())  # type: ignore[assignment]
+        query_start = time.perf_counter()
+        query_retriever, query_info = build_knowledge_retriever(
+            _settings(
+                milvus_uri=None,
+                collection=args.collection,
+                m3_path=args.m3_path,
+                reranker_path=args.reranker_path,
+                device="cpu",
+            ),
+            seed_path=args.seed_path,
+        )
+        query_result = query_retriever.search(SMOKE_QUERY, top_k=3)
+        runtime_query = {
+            "case": "runtime_query_encode_failure",
+            "elapsed_ms": _ms(query_start),
+            "info": query_info.to_dict(),
+            "local_dim": int(getattr(query_retriever.local, "dim", 0)),
+            "result": _result_facts(query_result, store_dim=int(getattr(query_retriever.local, "dim", 0))),
+        }
+    finally:
+        knowledge.load_bge_providers = orig_loader  # type: ignore[assignment]
+    negative_cases.extend([runtime_doc, runtime_query])
+
     no_bge_ok = (
         no_bge["info"]["embedding_backend"] == HASH_BACKEND
         and no_bge["info"]["reranker_backend"] == HASH_BACKEND
@@ -304,21 +585,61 @@ def main(argv: list[str] | None = None) -> int:
         and MISSING_REASON_KEY in missing["result"]["degraded_reason"]
         and "模型路径不存在" in missing["result"]["degraded_reason"]
     )
-    negative_ok = no_bge_ok and missing_ok
+    no_bge["check_passed"] = no_bge_ok
+    missing["check_passed"] = missing_ok
     for case in negative_cases:
         if case["case"] == "cuda_unavailable":
-            ok = (
+            case["check_passed"] = (
                 case["info"]["embedding_backend"] == HASH_BACKEND
                 and case["info"]["degraded"] is True
                 and case["local_dim"] == 64
                 and "CUDA" in case["result"]["degraded_reason"]
             )
-            case["check_passed"] = ok
-            negative_ok = negative_ok and ok
-        else:
-            case["check_passed"] = True
-    no_bge["check_passed"] = no_bge_ok
-    missing["check_passed"] = missing_ok
+
+    def _missing_head_ok(case: dict[str, Any], missing_name: str) -> bool:
+        """缺头负例判定：原因含缺失文件名、双 backend=hash、本地 64 维且 hits 非空。"""
+        info = case["info"]
+        result = case["result"]
+        reason = str(result.get("degraded_reason") or "")
+        info_reason = str(info.get("fallback_reason") or "")
+        return (
+            info.get("embedding_backend") == HASH_BACKEND
+            and info.get("reranker_backend") == HASH_BACKEND
+            and info.get("degraded") is True
+            and info.get("fallback") is True
+            and case["local_dim"] == 64
+            and result.get("degraded") is True
+            and result.get("embedding_backend") == HASH_BACKEND
+            and result.get("reranker_backend") == HASH_BACKEND
+            and MISSING_REASON_KEY in reason
+            and missing_name in reason
+            and missing_name in info_reason
+            and int(result.get("hits_count") or 0) >= 1
+        )
+
+    missing_sparse["check_passed"] = _missing_head_ok(missing_sparse, "sparse_linear.pt")
+    missing_colbert["check_passed"] = _missing_head_ok(missing_colbert, "colbert_linear.pt")
+    runtime_doc["check_passed"] = (
+        runtime_doc["info"]["embedding_backend"] == HASH_BACKEND
+        and runtime_doc["info"]["reranker_backend"] == HASH_BACKEND
+        and runtime_doc["info"]["degraded"] is True
+        and "BGE 文档编码失败" in str(runtime_doc["info"].get("fallback_reason") or "")
+        and runtime_doc["local_dim"] == 64
+        and runtime_doc["result"]["degraded"] is True
+        and runtime_doc["result"]["embedding_backend"] == HASH_BACKEND
+        and runtime_doc["result"]["reranker_backend"] == HASH_BACKEND
+        and "BGE 文档编码失败" in str(runtime_doc["result"].get("degraded_reason") or "")
+        and int(runtime_doc["result"].get("hits_count") or 0) >= 1
+    )
+    runtime_query["check_passed"] = (
+        runtime_query["info"]["degraded"] is True
+        and runtime_query["result"]["degraded"] is True
+        and runtime_query["result"]["embedding_backend"] == HASH_BACKEND
+        and runtime_query["result"]["reranker_backend"] == HASH_BACKEND
+        and "BGE 查询编码失败" in str(runtime_query["result"].get("degraded_reason") or "")
+        and int(runtime_query["result"].get("hits_count") or 0) >= 1
+    )
+    negative_ok = all(bool(case.get("check_passed")) for case in negative_cases)
 
     # ---------------- 可选：用旧哈希 64 维路径复现旧基线集合（64 维） ----------------
     legacy_baseline: dict[str, Any] | None = None
@@ -341,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             "info": old_info.to_dict(),
             "search_backend": old_result.backend,
             "search_embedding_backend": old_result.embedding_backend,
-            "search_reranker_backend": old_result.embedding_backend,
+            "search_reranker_backend": old_result.reranker_backend,
             "collection_state": legacy_state,
             "elapsed_ms": _ms(legacy_start),
         }
@@ -390,9 +711,49 @@ def main(argv: list[str] | None = None) -> int:
     store = getattr(retriever, "local", None)
     store_dim = len(next(iter(store._dense.values()))) if store is not None and store._dense else None  # noqa: SLF001
 
+    # ---------------- 稀疏事实：主进程 + 两次独立子进程跨进程一致性 ----------------
+    first_chunks = seed_chunks[:3]
+    main_sparse_facts: dict[str, Any] = {
+        "query": {
+            "dense_dim": timed_embedder.last_query_dense_dim,
+            **timed_embedder.last_query_sparse_fact,
+        },
+        "docs": [
+            {
+                "chunk_id": chunk.chunk_id,
+                "dense_dim": timed_embedder.doc_dense_dims.get(str(chunk.text), 0),
+                **timed_embedder.doc_facts.get(str(chunk.text), {}),
+            }
+            for chunk in first_chunks
+        ],
+    }
+    sparse_probes = _run_sparse_probes(args.m3_path, device, args.seed_path)
+    probe_first = sparse_probes["runs"][0].get("facts") if sparse_probes["runs"] else None
+    sparse_keys_doc = ("chunk_id", "dense_dim", "sparse_tokens", "sparse_weight_sum", "sparse_digest")
+    sparse_keys_query = ("dense_dim", "sparse_tokens", "sparse_weight_sum", "sparse_digest")
+    sparse_cross_ok = bool(
+        sparse_probes["both_ok"]
+        and sparse_probes["consistent"]
+        and isinstance(probe_first, dict)
+        and len(probe_first.get("docs") or []) == len(first_chunks)
+        and len(main_sparse_facts["docs"]) == len(first_chunks)
+        and all(
+            main_doc.get("sparse_tokens")
+            and all(main_doc.get(key) == probe_doc.get(key) for key in sparse_keys_doc)
+            for main_doc, probe_doc in zip(main_sparse_facts["docs"], probe_first.get("docs") or [])
+        )
+        and all(
+            main_sparse_facts["query"].get(key) == (probe_first.get("query") or {}).get(key)
+            for key in sparse_keys_query
+        )
+    )
+
     # ---------------- 检查项（fail closed，全部基于实测事实） ----------------
     hits = result.hits or []
     rerank_scores = [h.get("rerank_score") for h in hits]
+    sparse_scores = [h.get("sparse_score") for h in hits]
+    bge_m3_files = model_facts["bge_m3"]
+    reranker_files = model_facts["reranker"]
     checks = {
         "negative_cases_explicit_degraded": bool(negative_ok),
         "real_models_loaded": (
@@ -401,6 +762,16 @@ def main(argv: list[str] | None = None) -> int:
             and real_embedder.encode_calls >= 1
             and real_reranker.backend == BGE_RERANKER_BACKEND
             and real_reranker.score_calls >= 1
+        ),
+        "model_files_complete_with_sparse_colbert": (
+            bge_m3_files.get("weights_bytes", 0) > 0
+            and bge_m3_files.get("sparse_linear_pt_exists") is True
+            and int(bge_m3_files.get("sparse_linear_pt_bytes") or 0) > 0
+            and bge_m3_files.get("colbert_linear_pt_exists") is True
+            and int(bge_m3_files.get("colbert_linear_pt_bytes") or 0) > 0
+            and bge_m3_files.get("missing_required_files") == []
+            and reranker_files.get("weights_bytes", 0) > 0
+            and reranker_files.get("missing_required_files") == []
         ),
         "milvus_backend_real": (
             info.backend == "milvus"
@@ -432,7 +803,27 @@ def main(argv: list[str] | None = None) -> int:
             and timed_reranker.calls >= 1
             and timed_reranker.pairs >= 1
         ),
-        "query_encoded_1024_dim": timed_embedder.query_calls >= 1 and timed_embedder.query_ms > 0.0,
+        "query_encoded_1024_dim": (
+            timed_embedder.query_calls >= 1
+            and timed_embedder.query_ms > 0.0
+            and timed_embedder.last_query_dense_dim == 1024
+            and bool(timed_embedder.query_dense_dims)
+            and all(dim == 1024 for dim in timed_embedder.query_dense_dims)
+        ),
+        "sparse_weights_non_zero": (
+            timed_embedder.last_query_sparse_fact.get("sparse_tokens", 0) > 0
+            and float(timed_embedder.last_query_sparse_fact.get("sparse_weight_sum", 0.0)) > 0.0
+            and all(
+                doc.get("dense_dim") == 1024
+                and doc.get("sparse_tokens", 0) > 0
+                and float(doc.get("sparse_weight_sum", 0.0)) > 0.0
+                for doc in main_sparse_facts["docs"]
+            )
+            and len(hits) >= 1
+            and all(isinstance(v, (int, float)) for v in sparse_scores)
+            and any(float(v) > 0.0 for v in sparse_scores)
+        ),
+        "sparse_cross_process_deterministic": sparse_cross_ok,
     }
     if legacy_baseline is not None:
         checks["legacy_64_to_1024_rebuilt"] = (
@@ -446,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     passed = all(checks.values())
 
     payload: dict[str, Any] = {
-        "task": "task-13",
+        "task": "task-16",
         "generated_at": started_at,
         "host": {
             "platform": platform.platform(),
@@ -497,6 +888,10 @@ def main(argv: list[str] | None = None) -> int:
         },
         "store_dim": store_dim,
         "search": _result_facts(result, store_dim=store_dim),
+        "sparse": {
+            "main_process": main_sparse_facts,
+            "cross_process": sparse_probes,
+        },
         "negative_cases": negative_cases,
         "checks": checks,
         "passed": passed,
@@ -519,8 +914,17 @@ def main(argv: list[str] | None = None) -> int:
         "timings_ms": payload["timings_ms"],
         "info": payload["store_info"],
         "hits": [
-            {k: h.get(k) for k in ("chunk_id", "score", "rerank_score", "rerank_mode")} for h in hits
+            {k: h.get(k) for k in ("chunk_id", "score", "rerank_score", "rerank_mode", "sparse_score")} for h in hits
         ],
+        "sparse_evidence": {
+            "consistent": sparse_cross_ok,
+            "query": main_sparse_facts["query"],
+            "first_docs": main_sparse_facts["docs"],
+            "probe_runs": [
+                {"run": r.get("run"), "returncode": r.get("returncode"), "elapsed_ms": r.get("elapsed_ms")}
+                for r in sparse_probes["runs"]
+            ],
+        },
         "negative_cases": [
             {
                 "case": c["case"],

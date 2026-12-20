@@ -19,12 +19,15 @@
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import math
 import re
+import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Protocol, Sequence
@@ -58,6 +61,96 @@ DEFAULT_TOP_K = 10
 _MISSING = object()
 # 种子题库 source 的统一规范标识（入库/测试/文档一致口径）
 SEED_SOURCE = "seed_bank"
+
+# --------------------------------------------------------------------------- #
+# D-RAG-04：并发保护辅助（LocalSeedVectorStore / MilvusVectorStore 读写加 RLocks）
+# --------------------------------------------------------------------------- #
+def _synchronized(method):  # noqa: ANN001, ANN201 - 通用锁装饰器，保留原签名语义
+    """用实例的 ``_lock``（RLock）串行化方法读写，避免镜像/字典并发修改异常。"""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+# --------------------------------------------------------------------------- #
+# D-RAG-03：运行期 RAG 状态事实缓存（/api/health 只读，绝不触发模型加载/重建）
+# --------------------------------------------------------------------------- #
+_STATUS_LOCK = threading.Lock()
+_LAST_RAG_STATUS: dict[str, Any] = {}
+_UNINITIALIZED_RAG_REASON = (
+    "知识库检索器尚未构建，按显式降级口径展示（embedding_backend=hash，reranker_backend=hash）"
+)
+
+
+def _utc_now() -> str:
+    """当前 UTC 时间 ISO 字符串（状态事实时间戳）。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _default_rag_status() -> dict[str, Any]:
+    """从未构建检索器时的安全默认 RAG 状态（显式降级口径，不冒充 BGE/Milvus）。"""
+    return {
+        "built": False,
+        "backend": "local_seed",
+        "fallback": True,
+        "degraded": True,
+        "degraded_reason": _UNINITIALIZED_RAG_REASON,
+        "fallback_reason": _UNINITIALIZED_RAG_REASON,
+        "collection": DEFAULT_COLLECTION,
+        "indexed_count": 0,
+        "mianshiya_enabled": False,
+        "embedding_backend": HASH_BACKEND,
+        "reranker_backend": HASH_BACKEND,
+    }
+
+
+def _status_from_info(info: VectorStoreInfo, *, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """把 VectorStoreInfo 转成可序列化的 RAG 状态事实（含 degraded 原因与双 backend）。"""
+    status: dict[str, Any] = {
+        "built": True,
+        "backend": info.backend,
+        "fallback": bool(info.fallback),
+        "degraded": bool(info.degraded),
+        "degraded_reason": str(info.fallback_reason or ""),
+        "fallback_reason": str(info.fallback_reason or ""),
+        "collection": info.collection,
+        "indexed_count": int(info.indexed_count),
+        "mianshiya_enabled": bool(info.mianshiya_enabled),
+        "embedding_backend": info.embedding_backend,
+        "reranker_backend": info.reranker_backend,
+    }
+    if extra:
+        status.update(dict(extra))
+    status["updated_at"] = _utc_now()
+    return status
+
+
+def record_rag_status(status: Mapping[str, Any]) -> dict[str, Any]:
+    """更新进程内最近一次 RAG 状态事实（加锁拷贝，供 /api/health 与题集/报告透传）。"""
+    snapshot = dict(status)
+    snapshot.setdefault("updated_at", _utc_now())
+    with _STATUS_LOCK:
+        _LAST_RAG_STATUS.clear()
+        _LAST_RAG_STATUS.update(snapshot)
+    return snapshot
+
+
+def get_last_rag_status() -> dict[str, Any]:
+    """返回最近一次 RAG 状态快照的拷贝；从未构建时返回显式降级默认值（不读取/加载模型）。"""
+    with _STATUS_LOCK:
+        if not _LAST_RAG_STATUS:
+            return {**_default_rag_status(), "updated_at": ""}
+        return dict(_LAST_RAG_STATUS)
+
+
+def reset_last_rag_status() -> None:
+    """清空进程内 RAG 状态（测试隔离用）。"""
+    with _STATUS_LOCK:
+        _LAST_RAG_STATUS.clear()
 
 
 def normalize_job_family(value: Any) -> str:
@@ -637,6 +730,8 @@ class LocalSeedVectorStore:
         self.reranker_backend = (
             str(getattr(reranker, "backend", BGE_RERANKER_BACKEND)) if reranker is not None else HASH_BACKEND
         )
+        # D-RAG-04：读写并发保护（RLock 可重入，search→_search_impl 嵌套安全）
+        self._lock = threading.RLock()
         self._chunks: dict[str, ChunkRecord] = {}
         self._dense: dict[str, list[float]] = {}
         self._sparse: dict[str, dict[str, float]] = {}
@@ -645,9 +740,11 @@ class LocalSeedVectorStore:
             self.index_docs(list(chunks))
 
     @property
+    @_synchronized
     def indexed_count(self) -> int:
         return len(self._chunks)
 
+    @_synchronized
     def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
         """幂等 upsert：同 chunk_id 且内容/版本一致则不重复写；新/变更项批量编码后写入。"""
         inserted = 0
@@ -688,6 +785,7 @@ class LocalSeedVectorStore:
         recs = list(records) if records is not None else load_seed_questions(path)
         return self.index_docs(seed_records_to_chunks(recs))
 
+    @_synchronized
     def search(
         self,
         query: str,
@@ -713,6 +811,7 @@ class LocalSeedVectorStore:
             backend=backend or self.backend,
         )
 
+    @_synchronized
     def _search_impl(
         self,
         query: str,
@@ -728,7 +827,23 @@ class LocalSeedVectorStore:
             raise KnowledgeError("检索 query 不能为空")
         top_k = max(1, int(top_k))
         candidate_ids = [cid for cid, chunk in self._chunks.items() if matches_filters(chunk, filters)]
-        q_dense, q_sparse = _encode_query(self.embedder, query)
+        # D-RAG-02：运行期查询编码失败（异常/空稠密向量/稀疏异常）→ 显式降级哈希 64 维，不抛错
+        query_fallback_reason = ""
+        query_backend = self.embedding_backend
+        try:
+            q_dense, q_sparse = _encode_query(self.embedder, query)
+            if self.embedder is not None and (
+                not isinstance(q_dense, (list, tuple)) or len(q_dense) == 0
+            ):
+                raise KnowledgeError("BGE 查询编码返回空稠密向量")
+        except Exception as exc:  # noqa: BLE001 - 查询编码降级需兜底
+            query_fallback_reason = (
+                "BGE 查询编码失败，降级哈希 64 维检索（embedding_backend=hash，非 BGE-M3）: "
+                f"{type(exc).__name__}: {redact_text(str(exc))[:200]}"
+            )
+            logger.warning("kb-search query_encode_degraded=true reason=%s", query_fallback_reason)
+            q_dense, q_sparse = dense_embed(query), sparse_weights(query)
+            query_backend = HASH_BACKEND
 
         dense_ranked: list[dict[str, Any]] = []
         if extra_dense:
@@ -763,17 +878,26 @@ class LocalSeedVectorStore:
             item["sparse_score"] = sparse_by_id.get(item["chunk_id"], 0.0)
 
         max_results = max(top_k * 2, DEFAULT_RRF_MAX_RESULTS)
+        # D-RAG-02：查询编码已降级哈希 64 维时，重排路也一并不再使用真实重排器，
+        # 返回 embedding_backend=hash、reranker_backend=hash 的“双 hash”显式降级结果。
+        active_reranker = None if query_fallback_reason else self.reranker
         kept, cliff_meta, rerank_reason = _fuse_rankings(
             query=query,
             dense_ranked=dense_ranked,
             sparse_ranked=sparse_ranked,
             rag_cfg=rag_cfg,
             max_results=max_results,
-            reranker=self.reranker,
+            reranker=active_reranker,
         )
-        # 降级原因合并：向量库/Milvus 降级 与 BGE 重排降级都要如实暴露
-        effective_reason = "；".join(p for p in (degraded_reason, rerank_reason) if p)
-        used_reranker_backend = self.reranker_backend if not rerank_reason else HASH_BACKEND
+        # 降级原因合并：向量库/Milvus 降级、查询编码降级 与 BGE 重排降级都要如实暴露
+        effective_reason = "；".join(
+            p for p in (degraded_reason, query_fallback_reason, rerank_reason) if p
+        )
+        used_reranker_backend = (
+            self.reranker_backend
+            if not rerank_reason and not query_fallback_reason
+            else HASH_BACKEND
+        )
         hits = kept[:top_k]
         return RetrievalResult(
             query=query,
@@ -783,7 +907,7 @@ class LocalSeedVectorStore:
             degraded_reason=effective_reason,
             cliff=cliff_meta,
             filters=dict(filters or {}),
-            embedding_backend=self.embedding_backend,
+            embedding_backend=query_backend,
             reranker_backend=used_reranker_backend,
         )
 
@@ -838,6 +962,8 @@ class MilvusVectorStore:
         self.dim_before: int | None = None
         self.dim_after: int | None = None
         self._collection_ready = False
+        # D-RAG-04：集合初始化/镜像读写/检索并发保护（RLock 可重入，index_docs→ensure_collection 安全）
+        self._lock = threading.RLock()
         self._client = client or httpx.Client(base_url=self.uri, timeout=timeout)
         self._owns_client = client is None
         self._mirror: dict[str, ChunkRecord] = {}
@@ -902,6 +1028,7 @@ class MilvusVectorStore:
             f"无法从 Milvus describe 响应解析 dense_vector 维度: collection={self.collection}"
         )
 
+    @_synchronized
     def ensure_collection(self) -> None:
         """确保本应用集合存在且 dense_vector 维度与当前嵌入维度一致；维度不符仅重建本集合。"""
         if self._collection_ready:
@@ -1018,6 +1145,7 @@ class MilvusVectorStore:
             metadata=dict(raw.get("metadata") or {}),
         )
 
+    @_synchronized
     def load_mirror(self) -> int:
         """从 Milvus 拉取全部 chunk 到本地镜像，用于稀疏词法路与结果字段补全。"""
         data = self._post(
@@ -1076,6 +1204,7 @@ class MilvusVectorStore:
     def _parse_search_ids(self, data: Any) -> list[str]:
         return [cid for cid, _ in self._parse_search_rows(data)]
 
+    @_synchronized
     def index_docs(self, chunks: Iterable[ChunkRecord]) -> dict[str, Any]:
         """幂等 upsert：仅对本批中新增/变更的 chunk_id 先删后插（不删除未变更行）。"""
         items = list(chunks)
@@ -1181,6 +1310,7 @@ class MilvusVectorStore:
             clauses.append(f'(job_family == "" or job_family in [{vals}])')
         return " and ".join(clauses) or 'chunk_id != ""'
 
+    @_synchronized
     def search(
         self,
         query: str,
@@ -1193,18 +1323,33 @@ class MilvusVectorStore:
             raise KnowledgeError("检索 query 不能为空")
         top_k = max(1, int(top_k))
         expr = self._build_filter_expr(filters)
-        q_dense, q_sparse = _encode_query(self.embedder, query)
-        data = self._post(
-            "/v2/vectordb/entities/search",
-            {
-                "collectionName": self.collection,
-                "data": [q_dense],
-                "annsField": "dense_vector",
-                "limit": max(top_k * 3, 20),
-                "filter": expr,
-                "outputFields": ["chunk_id", "doc_json"],
-            },
-        )
+        # D-RAG-02：Milvus 查询编码失败时不向 Milvus 发 64 维错配请求，直接交给本地镜像显式降级路径
+        try:
+            q_dense, q_sparse = _encode_query(self.embedder, query)
+            if self.embedder is not None and (
+                not isinstance(q_dense, (list, tuple)) or len(q_dense) == 0
+            ):
+                raise KnowledgeError("BGE 查询编码返回空稠密向量")
+        except Exception as exc:  # noqa: BLE001 - 查询编码降级需兜底
+            logger.warning(
+                "kb-search milvus query_encode_degraded=true reason=%s: %s",
+                type(exc).__name__,
+                redact_text(str(exc))[:200],
+            )
+            q_dense, q_sparse = dense_embed(query), sparse_weights(query)
+            data = None
+        else:
+            data = self._post(
+                "/v2/vectordb/entities/search",
+                {
+                    "collectionName": self.collection,
+                    "data": [q_dense],
+                    "annsField": "dense_vector",
+                    "limit": max(top_k * 3, 20),
+                    "filter": expr,
+                    "outputFields": ["chunk_id", "doc_json"],
+                },
+            )
         dense_rows = self._parse_search_rows(data)
         # 稀疏路：本地镜像按同一 filter 过滤后打分（镜像缺失时显式告警，不伪造结果）
         candidate_ids = [cid for cid, chunk in self._mirror.items() if matches_filters(chunk, filters)]
@@ -1260,6 +1405,26 @@ class KnowledgeRetriever:
         self.info = info
         self.rag_cfg = dict(rag_cfg or {})
 
+    def _record_runtime_status(self, result: RetrievalResult) -> None:
+        """D-RAG-03：把本次运行期检索的真实后端/降级事实写入进程内最近状态（health 只读展示）。"""
+        status = _status_from_info(self.info)
+        degraded = bool(self.info.degraded or result.degraded)
+        reason = result.degraded_reason or (self.info.fallback_reason if degraded else "")
+        status.update(
+            {
+                "backend": result.backend,
+                "fallback": result.backend != "milvus",
+                "degraded": degraded,
+                "degraded_reason": reason,
+                "fallback_reason": reason,
+                "embedding_backend": result.embedding_backend or status["embedding_backend"],
+                "reranker_backend": result.reranker_backend or status["reranker_backend"],
+                "query": result.query,
+                "hit_count": len(result.hits),
+            }
+        )
+        record_rag_status(status)
+
     def search(
         self,
         query: str,
@@ -1273,7 +1438,7 @@ class KnowledgeRetriever:
             try:
                 result = self.primary.search(query, filters=filters, top_k=top_k, rag_cfg=cfg)
                 # 保留主检索结果的后端事实（含 BGE 重排运行期降级时 primary 给出的 degraded 状态）
-                return RetrievalResult(
+                merged = RetrievalResult(
                     query=result.query,
                     hits=result.hits,
                     backend="milvus",
@@ -1284,18 +1449,24 @@ class KnowledgeRetriever:
                     embedding_backend=result.embedding_backend or self.info.embedding_backend,
                     reranker_backend=result.reranker_backend or self.info.reranker_backend,
                 )
+                self._record_runtime_status(merged)
+                return merged
             except Exception as exc:  # noqa: BLE001 - 运行期降级必须可见且不阻断主线
                 reason = f"Milvus 检索失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
                 logger.warning("kb-search degraded=true reason=%s", reason)
                 # RetrievalResult 为冻结结构，降级原因通过 local.search 入参一次性写入，不再二次赋值。
-                return self.local.search(
+                fallback_result = self.local.search(
                     query, filters=filters, top_k=top_k, rag_cfg=cfg, degraded_reason=reason, backend="local_seed"
                 )
+                self._record_runtime_status(fallback_result)
+                return fallback_result
         reason = self.info.fallback_reason or "主向量库未启用，使用本地种子适配器（显式降级）"
         logger.warning("kb-search degraded=true backend=local_seed reason=%s", reason)
-        return self.local.search(
+        local_result = self.local.search(
             query, filters=filters, top_k=top_k, rag_cfg=cfg, degraded_reason=reason, backend="local_seed"
         )
+        self._record_runtime_status(local_result)
+        return local_result
 
     def index_seed_bank(
         self,
@@ -1310,6 +1481,9 @@ class KnowledgeRetriever:
                 stats = self.primary.index_seed_bank(path, records=recs)
                 stats["fallback"] = False
                 stats["degraded"] = False
+                record_rag_status(
+                    _status_from_info(self.info, extra={"indexed_count": int(stats.get("total", 0))})
+                )
                 return stats
             except Exception as exc:  # noqa: BLE001 - 索引失败显式回退并记录
                 reason = f"Milvus 索引失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
@@ -1325,6 +1499,9 @@ class KnowledgeRetriever:
                     embedding_backend=self.info.embedding_backend,
                     reranker_backend=self.info.reranker_backend,
                 )
+                record_rag_status(
+                    _status_from_info(self.info, extra={"indexed_count": int(local_stats.get("total", 0))})
+                )
                 result = dict(local_stats)
                 result.update({"fallback": True, "degraded": True, "fallback_reason": reason})
                 return result
@@ -1337,6 +1514,9 @@ class KnowledgeRetriever:
                 "backend": "local_seed",
                 "total": self.local.indexed_count,
             }
+        )
+        record_rag_status(
+            _status_from_info(self.info, extra={"indexed_count": self.local.indexed_count})
         )
         return result
 
@@ -1416,13 +1596,32 @@ def build_knowledge_retriever(
     cfg = dict(rag_cfg) if rag_cfg is not None else _load_rag_cfg(settings)
     recs = list(records) if records is not None else load_seed_questions(seed_path)
     embedder, reranker, emb_backend, rr_backend, _dim, model_reason = _resolve_model_providers(settings)
-    local = LocalSeedVectorStore(seed_records_to_chunks(recs), embedder=embedder, reranker=reranker)
+    # D-RAG-02：文档编码失败（如 sparse_linear.pt/colbert_linear.pt 缺失、编码异常）→ 显式降级本地种子哈希 64 维
+    doc_encode_failed = False
+    try:
+        local = LocalSeedVectorStore(seed_records_to_chunks(recs), embedder=embedder, reranker=reranker)
+    except Exception as exc:  # noqa: BLE001 - 文档编码失败必须显式降级
+        doc_encode_failed = True
+        doc_reason = (
+            "BGE 文档编码失败，降级哈希 64 维（embedding_backend=hash，reranker_backend=hash，非 BGE-M3）: "
+            f"{type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        )
+        logger.warning("kb-search bge_doc_encode_failed degraded=true reason=%s", doc_reason)
+        model_reason = f"{model_reason}；{doc_reason}" if model_reason else doc_reason
+        embedder = None
+        reranker = None
+        emb_backend = HASH_BACKEND
+        rr_backend = HASH_BACKEND
+        local = LocalSeedVectorStore(seed_records_to_chunks(recs))
     milvus_uri = getattr(settings, "milvus_uri", None)
     collection = getattr(settings, "milvus_collection", DEFAULT_COLLECTION) or DEFAULT_COLLECTION
     mianshiya_enabled = bool(getattr(settings, "mianshiya_enabled", False))
 
-    if not milvus_uri:
-        base_reason = "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）"
+    if not milvus_uri or doc_encode_failed:
+        if doc_encode_failed:
+            base_reason = "BGE 文档编码失败，跳过 Milvus 并回退本地种子适配器（显式降级，能力非等价）"
+        else:
+            base_reason = "未配置 MILVUS_URI，使用本地种子适配器（显式降级，能力非等价）"
         reason = f"{base_reason}；{model_reason}" if model_reason else base_reason
         logger.warning("kb-search backend=local_seed fallback=true degraded=true reason=%s", reason)
         info = VectorStoreInfo(
@@ -1436,6 +1635,7 @@ def build_knowledge_retriever(
             embedding_backend=emb_backend,
             reranker_backend=rr_backend,
         )
+        record_rag_status(_status_from_info(info))
         return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
 
     try:
@@ -1470,6 +1670,12 @@ def build_knowledge_retriever(
             embedding_backend=emb_backend,
             reranker_backend=rr_backend,
         )
+        record_rag_status(
+            _status_from_info(
+                info,
+                extra={"collection_action": primary.collection_action},
+            )
+        )
         return KnowledgeRetriever(primary, local, info, rag_cfg=cfg), info
     except Exception as exc:  # noqa: BLE001 - 初始化失败必须显式回退并记录原因
         base_reason = f"Milvus 初始化失败，回退本地种子适配器: {type(exc).__name__}: {redact_text(str(exc))[:200]}"
@@ -1486,6 +1692,7 @@ def build_knowledge_retriever(
             embedding_backend=emb_backend,
             reranker_backend=rr_backend,
         )
+        record_rag_status(_status_from_info(info))
         return KnowledgeRetriever(None, local, info, rag_cfg=cfg), info
 
 
@@ -1501,6 +1708,8 @@ class LocalBankReferenceSource:
 
     def __init__(self, retriever: KnowledgeRetriever) -> None:
         self.retriever = retriever
+        # D-RAG-03：保留最近一次检索结果的后端/降级事实，供出题链与 /api/health 透传
+        self.last_result: RetrievalResult | None = None
 
     def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]:
         result = self.retriever.search(
@@ -1508,6 +1717,7 @@ class LocalBankReferenceSource:
             filters={"doc_type": "question", "status": "published"},
             top_k=max(1, min(int(limit), 5)),
         )
+        self.last_result = result
         items: list[ReferenceItem] = []
         for hit in result.hits:
             meta = dict(hit.get("metadata") or {})
@@ -1686,10 +1896,13 @@ class CompositeReferenceSource:
     def __init__(self, local: QuestionReferenceSource, mianshiya: MianshiyaSource | None = None) -> None:
         self.local = local
         self.mianshiya = mianshiya
+        # D-RAG-03：保存本地检索结果的降级/后端事实（面试鸭失败不改变本地事实）
+        self.last_result: RetrievalResult | None = None
 
     def search(self, query: str, *, limit: int = 5) -> list[ReferenceItem]:
         cap = max(1, min(int(limit), 5))
         local_items = self.local.search(query, limit=cap)
+        self.last_result = getattr(self.local, "last_result", None)
         extra: list[ReferenceItem] = []
         if self.mianshiya is not None and self.mianshiya.enabled:
             try:
@@ -1733,11 +1946,17 @@ def build_reference_source(
         enabled=enabled,
         client=client,
     ) if enabled else None
+    # D-RAG-03：info 不再丢弃检索器降级/后端事实（rag 嵌套 + 扁平关键字段，便于题集/报告/health 透传）
     info = {
         "local_bank": True,
         "mianshiya_enabled": enabled,
         "mianshiya_timeout_seconds": timeout,
         "mianshiya_max_results": max(1, min(max_results, 5)),
+        "rag": retriever.info.to_dict(),
+        "degraded": bool(retriever.info.degraded),
+        "degraded_reason": str(retriever.info.fallback_reason or ""),
+        "embedding_backend": str(retriever.info.embedding_backend),
+        "reranker_backend": str(retriever.info.reranker_backend),
     }
     if enabled:
         logger.info("reference_source mianshiya=enabled timeout=%.1fs max_results=%s（只取标题/标签/难度/链接）", timeout, info["mianshiya_max_results"])
@@ -1759,6 +1978,147 @@ def build_reference_query(job: Mapping[str, Any] | None, required_gaps: Iterable
     return " ".join(p for p in parts if p).strip()[:500]
 
 
+def _reference_source_retriever(
+    source: QuestionReferenceSource | None,
+    retriever: KnowledgeRetriever | None,
+) -> KnowledgeRetriever | None:
+    """从出题参考源回溯其本地检索器（用于状态事实透传，不强依赖具体实现类型）。"""
+    if retriever is not None:
+        return retriever
+    local = getattr(source, "local", None)
+    candidate = getattr(local, "retriever", None)
+    if isinstance(candidate, KnowledgeRetriever):
+        return candidate
+    return None
+
+
+def _reference_source_result(source: QuestionReferenceSource | None) -> RetrievalResult | None:
+    """读取参考源最近一次本地检索结果（若无则返回 None，不猜测/不伪造降级事实）。"""
+    result = getattr(source, "last_result", None)
+    if isinstance(result, RetrievalResult):
+        return result
+    local = getattr(source, "local", None)
+    local_result = getattr(local, "last_result", None)
+    if isinstance(local_result, RetrievalResult):
+        return local_result
+    return None
+
+
+def _rag_fact_for_reference(
+    *,
+    retriever: KnowledgeRetriever | None,
+    source: QuestionReferenceSource | None,
+    query: str,
+    reference_count: int,
+    forced_reason: str = "",
+) -> dict[str, Any]:
+    """汇总单次出题参考检索的 RAG 事实：后端、degraded、原因、双 backend 与命中数。"""
+    info = getattr(retriever, "info", None)
+    if isinstance(info, VectorStoreInfo):
+        status = _status_from_info(info)
+    else:
+        status = get_last_rag_status()
+    result = _reference_source_result(source)
+    if isinstance(result, RetrievalResult):
+        info_degraded = bool(info.degraded) if isinstance(info, VectorStoreInfo) else False
+        degraded = bool(result.degraded or info_degraded)
+        reason = result.degraded_reason or (str(status.get("degraded_reason") or "") if degraded else "")
+        status.update(
+            {
+                "backend": result.backend,
+                "fallback": result.backend != "milvus",
+                "degraded": degraded,
+                "degraded_reason": reason,
+                "embedding_backend": result.embedding_backend or status.get("embedding_backend", HASH_BACKEND),
+                "reranker_backend": result.reranker_backend or status.get("reranker_backend", HASH_BACKEND),
+            }
+        )
+        if result.backend != "milvus":
+            status["fallback_reason"] = reason
+    if forced_reason:
+        status["degraded"] = True
+        status["fallback"] = True
+        status["degraded_reason"] = forced_reason
+        status["fallback_reason"] = forced_reason
+    if isinstance(info, VectorStoreInfo) or isinstance(result, RetrievalResult):
+        status["built"] = True
+    status["query"] = query
+    status["reference_count"] = int(reference_count)
+    status["updated_at"] = _utc_now()
+    return status
+
+
+def reference_search_for_question(
+    *,
+    job: Mapping[str, Any] | None,
+    required_gaps: Iterable[str] = (),
+    gap_texts: Mapping[str, Any] | None = None,
+    settings: Any | None = None,
+    limit: int = 5,
+    retriever: KnowledgeRetriever | None = None,
+    source: QuestionReferenceSource | None = None,
+) -> dict[str, Any]:
+    """出题参考检索（含 RAG 状态事实）：返回 ``{"hits": [...], "rag": {...}}``。
+
+    D-RAG-03：正常/降级/失败均把后端与降级原因随题集落盘并更新进程内状态；
+    任何失败显式降级为空参考（双 hash），不抛异常、不阻断出题。
+    """
+    query = build_reference_query(job, required_gaps, gap_texts)
+    try:
+        if not query:
+            rag = _rag_fact_for_reference(
+                retriever=_reference_source_retriever(source, retriever),
+                source=source,
+                query="",
+                reference_count=0,
+            )
+            return {"hits": [], "rag": rag}
+        if settings is None and retriever is None and _reference_source_retriever(source, retriever) is None:
+            from app.core.settings import load_settings
+
+            settings = load_settings()
+        if retriever is None:
+            retriever = _reference_source_retriever(source, retriever)
+        if retriever is None:
+            retriever, _ = build_knowledge_retriever(settings)
+        if source is None:
+            source, _ = build_reference_source(settings, retriever=retriever)
+        items = source.search(query, limit=limit)
+        hits = [item.to_dict() for item in items]
+        rag = _rag_fact_for_reference(
+            retriever=retriever,
+            source=source,
+            query=query,
+            reference_count=len(hits),
+        )
+        rag["built"] = True
+        rag["updated_at"] = _utc_now()
+        record_rag_status(rag)
+        return {"hits": hits, "rag": rag}
+    except Exception as exc:  # noqa: BLE001 - 参考检索失败不阻断出题
+        reason = (
+            "参考检索失败，显式降级为空参考（embedding_backend=hash，reranker_backend=hash）: "
+            f"{type(exc).__name__}: {redact_text(str(exc))[:200]}"
+        )
+        logger.warning("kb-search 参考检索失败，降级为空参考: %s", redact_text(str(exc))[:200])
+        rag = _rag_fact_for_reference(
+            retriever=_reference_source_retriever(source, retriever),
+            source=source,
+            query=query,
+            reference_count=0,
+            forced_reason=reason,
+        )
+        # 检索失败后按显式降级口径（双 hash）呈现，不冒充 BGE/Milvus 后端事实
+        rag["backend"] = "local_seed"
+        rag["embedding_backend"] = HASH_BACKEND
+        rag["reranker_backend"] = HASH_BACKEND
+        rag["fallback"] = True
+        rag["built"] = True
+        rag["updated_at"] = _utc_now()
+        record_rag_status(rag)
+        return {"hits": [], "rag": rag}
+
+
 def reference_hits_for_question(
     *,
     job: Mapping[str, Any] | None,
@@ -1769,21 +2129,13 @@ def reference_hits_for_question(
     retriever: KnowledgeRetriever | None = None,
     source: QuestionReferenceSource | None = None,
 ) -> list[dict[str, Any]]:
-    """构造出题参考命中（仅安全字段）；任何失败返回空并记录 warning，不阻断出题。"""
-    try:
-        query = build_reference_query(job, required_gaps, gap_texts)
-        if not query:
-            return []
-        if settings is None:
-            from app.core.settings import load_settings
-
-            settings = load_settings()
-        if retriever is None:
-            retriever, _ = build_knowledge_retriever(settings)
-        if source is None:
-            source, _ = build_reference_source(settings, retriever=retriever)
-        items = source.search(query, limit=limit)
-        return [item.to_dict() for item in items]
-    except Exception as exc:  # noqa: BLE001 - 参考检索失败不阻断出题
-        logger.warning("kb-search 参考检索失败，降级为空参考: %s", redact_text(str(exc))[:200])
-        return []
+    """构造出题参考命中（仅安全字段，兼容旧调用）；失败返回空列表，不阻断出题。"""
+    return reference_search_for_question(
+        job=job,
+        required_gaps=required_gaps,
+        gap_texts=gap_texts,
+        settings=settings,
+        limit=limit,
+        retriever=retriever,
+        source=source,
+    )["hits"]

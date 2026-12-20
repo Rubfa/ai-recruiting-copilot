@@ -312,6 +312,8 @@ class QuestionSet(BaseModel):
     prompt_hash: str = ""
     model: str = ""
     mode: str = "mock"
+    # D-RAG-03：出题参考检索的 RAG 后端/降级状态事实（随题集落盘，不参与内容 hash 计算）
+    rag_status: dict[str, Any] = Field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #

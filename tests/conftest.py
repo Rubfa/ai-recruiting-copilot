@@ -33,7 +33,9 @@ _TEST_ENV_DEFAULTS: dict[str, str] = {
     "EMBEDDING_DEVICE": "",
 }
 for _key, _value in _TEST_ENV_DEFAULTS.items():
-    os.environ.setdefault(_key, _value)
+    # D-RAG-06：显式空值覆盖外壳环境，防止已注入的 BGE_M3_MODEL_PATH/BGE_RERANKER_PATH/EMBEDDING_DEVICE
+    # 泄漏进测试导致慢加载或外部依赖；单项测试仍可通过 monkeypatch 覆盖。
+    os.environ[_key] = _value
 
 from app.domain.enums import (
     DegreeLevel,

@@ -76,6 +76,8 @@ class ScreeningState(TypedDict, total=False):
     # ---- 题单 ----
     question_round: int
     question_set: dict[str, Any] | None
+    # D-RAG-03：出题参考检索的 RAG 后端/降级状态事实（随题集落盘并供 health/报告透传）
+    rag_status: dict[str, Any] | None
     validation_errors: list[str]
     previous_errors: list[str]
     route_after_validate: str

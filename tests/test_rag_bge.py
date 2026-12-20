@@ -228,10 +228,25 @@ def _chunks() -> list[ChunkRecord]:
     return seed_records_to_chunks(load_seed_questions())
 
 
-def _model_dir(tmp_path: Path, name: str, weights_file: str, size: int = 16) -> Path:
+def _model_dir(
+    tmp_path: Path,
+    name: str,
+    weights_file: str,
+    size: int = 16,
+    *,
+    with_sidecars: bool = True,
+    skip_files: tuple[str, ...] = (),
+) -> Path:
+    """创建校验用模型目录：默认补齐 BGE-M3 必需文件；负例可显式跳过某些文件。"""
     directory = tmp_path / name
     directory.mkdir(parents=True, exist_ok=True)
     (directory / weights_file).write_bytes(b"w" * size)
+    if with_sidecars:
+        required = ("sparse_linear.pt", "colbert_linear.pt", "config.json", "tokenizer.json", "sentencepiece.bpe.model")
+        for filename in required:
+            if filename in skip_files:
+                continue
+            (directory / filename).write_bytes(b"m" * 8)
     return directory
 
 

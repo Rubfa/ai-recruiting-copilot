@@ -46,6 +46,7 @@ from app.engine.interview_service import (
 )
 from app.engine.service import EngineResult, ScreeningEngine, ThreadReadOnlyError
 from app.services.ingest import IngestError, parse_file
+from app.services.knowledge import get_last_rag_status
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,8 @@ def _report_summary(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "prompt_hash": report.get("prompt_hash", ""),
         "model": report.get("model", ""),
         "mode": report.get("mode", ""),
+        # D-RAG-03：报告摘要透传 RAG 后端/降级事实；报告生成早于出题检索时回填最近状态（未构建即显式降级默认值）
+        "rag_status": report.get("rag_status") or get_last_rag_status(),
     }
 
 
@@ -272,6 +275,8 @@ def _question_set_summary(qs: dict[str, Any] | None) -> dict[str, Any] | None:
         "prompt_hash": qs.get("prompt_hash", ""),
         "model": qs.get("model", ""),
         "mode": qs.get("mode", ""),
+        # D-RAG-03：题单摘要透传 RAG 后端/降级事实
+        "rag_status": qs.get("rag_status") or {},
     }
 
 
@@ -288,6 +293,9 @@ def _screening_view(result: EngineResult) -> dict[str, Any]:
         "next_action": state.get("next_action"),
         "match_report": _report_summary(state.get("match_report")),
         "question_set": _question_set_summary(state.get("question_set")),
+        "rag_status": state.get("rag_status")
+        or (state.get("question_set") or {}).get("rag_status")
+        or get_last_rag_status(),
         "error": state.get("error"),
         "validation_errors": state.get("validation_errors") or [],
     }
@@ -330,6 +338,9 @@ def _snapshot_view(
         "next_action": values.get("next_action"),
         "match_report": _report_summary(values.get("match_report")),
         "question_set": _question_set_summary(values.get("question_set")),
+        "rag_status": values.get("rag_status")
+        or (values.get("question_set") or {}).get("rag_status")
+        or get_last_rag_status(),
         "error": values.get("error"),
         "validation_errors": values.get("validation_errors") or [],
         "run": run_row,
@@ -408,6 +419,17 @@ def _question_set_markdown(qs_doc: dict[str, Any]) -> str:
     lines.append(f"- version: {qs_doc.get('version', 1)}")
     lines.append(f"- status: {qs_doc.get('status', '')}")
     lines.append(f"- hash: {qs_doc.get('hash', '')}")
+    rag = qs_doc.get("rag_status")
+    if isinstance(rag, dict) and rag:
+        # D-RAG-03：导出 Markdown 同步展示 RAG 后端/降级事实，避免把降级路径误读为真实 BGE/Milvus
+        lines.append(
+            f"- rag_status: backend={rag.get('backend', '')} degraded={bool(rag.get('degraded'))} "
+            f"embedding_backend={rag.get('embedding_backend', '')} "
+            f"reranker_backend={rag.get('reranker_backend', '')}"
+        )
+        reason = str(rag.get("degraded_reason") or "").strip()
+        if reason:
+            lines.append(f"- rag_degraded_reason: {reason[:300]}")
     lines.append("")
     for idx, q in enumerate(qs_doc.get("questions") or [], start=1):
         if not isinstance(q, dict):
@@ -675,6 +697,8 @@ def create_app(
                 "mode": getattr(getattr(engine, "provider", None), "mode", None) or resolved_settings.llm_mode,
                 "llm_mode": resolved_settings.llm_mode,
                 "object_store": _object_store_meta(info),
+                # D-RAG-03：RAG 状态事实只读进程内缓存，绝不在此触发模型加载/重建或 Milvus 请求
+                "rag": get_last_rag_status(),
             },
         )
 
@@ -991,16 +1015,40 @@ def create_app(
         engine = _engine(request)
         stored = await store.get_match_report(application_id, run_version)
         report = stored.get("report") if isinstance(stored, dict) else None
+        values: dict[str, Any] | None = None
         if not report:
             snap = await engine.get_snapshot(application_id, run_version)
             values = getattr(snap, "values", None) if snap is not None else None
             if values:
                 report = values.get("match_report")
-        if not report:
+        if not report or not isinstance(report, dict):
             raise ApiError(404, "REPORT_NOT_FOUND", f"申请 {application_id} v{run_version} 尚无匹配报告")
+        report = dict(report)
+        # D-RAG-03：报告响应必须带 RAG 后端/降级事实：报告自身 > 快照/题单 state > 已落库题单 > 进程最近事实
+        rag_status = dict(report.get("rag_status") or {})
+        if not rag_status and values:
+            rag_status = dict(
+                values.get("rag_status")
+                or (values.get("question_set") or {}).get("rag_status")
+                or {}
+            )
+        if not rag_status:
+            sets = await store.list_question_sets(application_id, run_version=run_version)
+            if sets:
+                qs_doc = sets[0].get("question_set") or {}
+                if isinstance(qs_doc, dict):
+                    rag_status = dict(qs_doc.get("rag_status") or {})
+        if not rag_status:
+            rag_status = get_last_rag_status()
+        report["rag_status"] = rag_status
         return _ok(
             request,
-            {"application_id": application_id, "run_version": int(run_version), "report": report},
+            {
+                "application_id": application_id,
+                "run_version": int(run_version),
+                "report": report,
+                "rag_status": rag_status,
+            },
         )
 
     @application.get("/api/screenings/{application_id}/events")

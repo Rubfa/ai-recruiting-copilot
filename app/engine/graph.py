@@ -74,7 +74,7 @@ from app.domain.models import (
 from app.engine.state import ScreeningState
 from app.engine.step_recorder import current_audit_sink, wrap_node_with_recorder
 from app.providers.llm import LLMProvider
-from app.services.knowledge import reference_hits_for_question
+from app.services.knowledge import record_rag_status, reference_search_for_question
 from app.services.matching import (
     build_match_report,
     education_bonus,
@@ -1163,18 +1163,38 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         ver = int(state.get("run_version", 1))  # 运行版本
         round_no = int(state.get("question_round", 0))  # 出题轮次：0=首轮，≥1=补题轮
         set_id = f"qs:{app}:v{ver}"  # 题单 id（同一运行版本共用一套题单）
+        ref_rag: dict[str, Any] = {}  # 本次参考检索的 RAG 后端/降级状态事实
         try:
             # 从种子题库检索参考题（围绕短板 gap），M0 不接 Milvus 也能用本地题库
-            ref_hits = reference_hits_for_question(
+            # D-RAG-03：参考检索同时返回后端/degraded 事实，随题单与终态载荷落盘并更新进程状态
+            ref_res = reference_search_for_question(
                 job=state.get("job") or {},
                 required_gaps=list(state.get("required_gaps") or []),  # 必查短板清单
                 gap_texts=dict(state.get("gap_texts") or {}),  # 短板描述
                 limit=5,  # 最多 5 条参考
             )
+            ref_hits = list((ref_res or {}).get("hits") or [])  # 参考题命中（仅安全字段）
+            ref_rag = dict((ref_res or {}).get("rag") or {})  # 本次检索的 RAG 状态事实
+            if ref_rag:
+                record_rag_status(ref_rag)
         except Exception as exc:  # noqa: BLE001 - 参考命中失败不得阻塞出题
             # 题库检索失败只降级为“无参考出题”，不让整个流程崩掉
             logger.warning("question_gen 参考题库命中失败，按无参考出题: %s", redact_text(f"{type(exc).__name__}: {exc}"))
             ref_hits = []
+            ref_rag = {
+                "built": True,
+                "backend": "local_seed",
+                "fallback": True,
+                "degraded": True,
+                "degraded_reason": (
+                    "参考检索失败，显式降级为空参考（embedding_backend=hash，reranker_backend=hash）: "
+                    f"{type(exc).__name__}: {redact_text(str(exc))[:200]}"
+                ),
+                "embedding_backend": "hash",
+                "reranker_backend": "hash",
+                "reference_count": 0,
+            }
+            record_rag_status(ref_rag)
         # 组装出题输入：JD、原文、短板、证据、轮次、配置快照、上轮错误、参考题
         payload = {
             "job": state.get("job") or {},
@@ -1198,6 +1218,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             err = _skill_error_text(res, "question_gen_failed")
             return {
                 "question_set": None,
+                "rag_status": ref_rag,
                 "validation_errors": [err],
                 "previous_errors": [err],
                 "phase": "question_gen",
@@ -1206,6 +1227,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         # 正常路径：题单写回工单，下一步进入题单校验
         return {
             "question_set": (res.data or {}).get("question_set"),  # 生成的题单（≥10 题为目标）
+            "rag_status": ref_rag,
             "validation_errors": [],
             "previous_errors": [],
             "error": None,
@@ -1253,6 +1275,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             }
         # 题单存在：先做强类型校验，再做业务规则校验（题数、must-have 覆盖、证据 id 白名单等）
         qs = QuestionSet.model_validate(qs_raw)
+        # D-RAG-03：把本次出题参考检索的 RAG 状态事实带入题单（不参与内容 hash 计算）
+        rag_status = dict(state.get("rag_status") or qs.rag_status or {})
+        if rag_status:
+            qs.rag_status = rag_status
         result = validate_question_set(
             qs,
             job,
@@ -1326,6 +1352,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         round_no = int(state.get("question_round", 0))  # 最终出题轮次
         report = state.get("match_report") or {}  # 匹配报告（结案摘要要用）
         qs = QuestionSet.model_validate(state.get("question_set") or {})  # 题单强类型校验
+        # D-RAG-03：锁版题单保留并固化 RAG 状态事实
+        rag_status = dict(state.get("rag_status") or qs.rag_status or {})
+        if rag_status:
+            qs.rag_status = rag_status
         qs.status = QuestionSetStatus.LOCKED  # 状态置为已锁版（之后不可再改）
         qs.hash = compute_question_set_hash(qs)  # 计算题单内容 hash（审计/复现用）
         dump = qs.model_dump(mode="json", by_alias=True)  # 序列化为可落库 dict
@@ -1351,6 +1381,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "score_status": report.get("score_status"),
             "decision_suggestion": report.get("decision_suggestion"),
             "status": RunStatus.COMPLETED.value,
+            "rag_status": qs.rag_status,
         }
         # 整条筛选流程完成，去统一终态出口落库通知
         return {
@@ -1371,6 +1402,10 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         tp = dict(state.get("terminal_payload") or {})  # 上游节点准备好的结案载荷
         report = state.get("match_report") or {}  # 匹配报告（可能没有，如硬门槛淘汰）
         qs = state.get("question_set") or {}  # 题单（可能没有）
+        # D-RAG-03：有 RAG 状态事实时写入终态载荷（结案摘要/审计可复核）
+        rag_status = state.get("rag_status") or qs.get("rag_status")
+        if rag_status and "rag_status" not in tp:
+            tp["rag_status"] = dict(rag_status)
         qs_id = ""
         if status in (RunStatus.COMPLETED.value, RunStatus.UNQUALIFIED.value):
             # 完成/不合格终态需要关联题单 id（其它终态没有题单）

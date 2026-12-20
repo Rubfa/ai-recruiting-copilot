@@ -32,6 +32,23 @@ HASH_FALLBACK_DIM = 64
 # 模型权重文件名白名单：按优先级查找；reranker 不能用 618KB 的 onnx/model.onnx
 _M3_WEIGHT_FILES = ("pytorch_model.bin", "model.safetensors")
 _RERANKER_WEIGHT_FILES = ("model.safetensors", "pytorch_model.bin")
+# D-RAG-01：模型目录必需伴随文件（缺一即抛 RagModelError）。
+# BGE-M3 的 sparse_linear.pt / colbert_linear.pt 若缺失，FlagEmbedding 会静默“新初始化”而非报错，
+# 导致稀疏路全零/随机且不报错；因此必须在加载前 fail closed，并在错误里列出缺失文件名。
+# tokenizer 校验按实际加载所需取 tokenizer.json + sentencepiece.bpe.model（ModelScope 完整 BGE-M3
+# 快照不含 tokenizer_config.json，但包含这两个文件；不得把 HF 缺失 .pt 的快照当推荐目录）。
+_M3_REQUIRED_FILES = (
+    "sparse_linear.pt",
+    "colbert_linear.pt",
+    "config.json",
+    "tokenizer.json",
+    "sentencepiece.bpe.model",
+)
+_RERANKER_REQUIRED_FILES = (
+    "config.json",
+    "tokenizer.json",
+    "sentencepiece.bpe.model",
+)
 
 # 进程内模型缓存（键：BGE-M3 目录、reranker 目录、设备），只缓存加载成功的实例
 _PROVIDER_CACHE: dict[tuple[str, str, str], tuple[Any, Any]] = {}
@@ -96,20 +113,58 @@ def _find_weights_file(directory: Path, label: str, candidates: Sequence[str]) -
     )
 
 
+def _find_missing_required_files(directory: Path, required: Sequence[str]) -> list[str]:
+    """返回模型目录中缺失的必需文件名列表（顺序与 required 一致）。"""
+    return [name for name in required if not (directory / name).is_file()]
+
+
+def _validate_required_files(directory: Path, label: str, required: Sequence[str], kind: str) -> None:
+    """D-RAG-01：校验模型目录必需伴随文件；缺失时抛 RagModelError 并列出全部缺失文件名。"""
+    missing = _find_missing_required_files(directory, required)
+    if missing:
+        hint = (
+            "请使用包含 sparse_linear.pt 与 colbert_linear.pt 的完整 BGE-M3 目录"
+            "（如 ModelScope 快照），HF 快照缺这两个文件不得用于真实路径"
+            if kind == "bge-m3"
+            else "请使用包含 config.json 与 tokenizer 文件的完整 reranker 目录"
+        )
+        raise RagModelError(
+            f"{label} 模型目录缺少必需文件: {', '.join(missing)}（{hint}）: {directory}"
+        )
+
+
+def _file_fact(directory: Path, name: str) -> tuple[bool, int]:
+    """返回目录下某文件的 (是否存在, 字节数)；不存在时字节数为 0。"""
+    target = directory / name
+    if not target.is_file():
+        return False, 0
+    return True, target.stat().st_size
+
+
 def describe_model_files(path: str | Path, kind: str) -> dict[str, Any]:
-    """返回模型目录、实际权重文件名与字节数（供真实 smoke 落盘证据）。kind: bge-m3 | reranker。"""
+    """返回模型目录、实际权重文件名与字节数、伴随文件事实（供真实 smoke 落盘证据）。kind: bge-m3 | reranker。"""
     if kind == "bge-m3":
-        label, candidates = "BGE-M3", _M3_WEIGHT_FILES
+        label, candidates, required = "BGE-M3", _M3_WEIGHT_FILES, _M3_REQUIRED_FILES
     elif kind == "reranker":
-        label, candidates = "BGE-Reranker-Large", _RERANKER_WEIGHT_FILES
+        label, candidates, required = "BGE-Reranker-Large", _RERANKER_WEIGHT_FILES, _RERANKER_REQUIRED_FILES
     else:
         raise RagModelError(f"未知模型类型: {kind!r}（只支持 bge-m3 / reranker）")
     directory = _validate_model_dir(path, label)
     weights = _find_weights_file(directory, label, candidates)
+    sparse_exists, sparse_bytes = _file_fact(directory, "sparse_linear.pt")
+    colbert_exists, colbert_bytes = _file_fact(directory, "colbert_linear.pt")
+    config_exists, config_bytes = _file_fact(directory, "config.json")
     return {
         "path": str(directory),
         "weights_file": weights.name,
         "weights_bytes": weights.stat().st_size,
+        "sparse_linear_pt_exists": sparse_exists,
+        "sparse_linear_pt_bytes": sparse_bytes,
+        "colbert_linear_pt_exists": colbert_exists,
+        "colbert_linear_pt_bytes": colbert_bytes,
+        "config_json_exists": config_exists,
+        "config_json_bytes": config_bytes,
+        "missing_required_files": _find_missing_required_files(directory, required),
     }
 
 
@@ -202,7 +257,9 @@ class BGE_M3Embedder:
         model_loader: Callable[[Path, str, bool], Any] | None = None,
     ) -> None:
         self.model_dir = _validate_model_dir(model_path, "BGE-M3")
+        # 先校验主权重（保持既有“缺少可用权重文件”口径），再校验 sparse/colbert/config/tokenizer 伴随文件
         self.weights_file = _find_weights_file(self.model_dir, "BGE-M3", _M3_WEIGHT_FILES)
+        _validate_required_files(self.model_dir, "BGE-M3", _M3_REQUIRED_FILES, "bge-m3")
         self.device, self._use_fp16 = _resolve_device(device)
         self.batch_size = max(1, int(batch_size))
         self._model_loader = model_loader
@@ -255,7 +312,8 @@ class BGE_M3Embedder:
             raise RagModelError(
                 f"BGE-M3 编码返回条数不匹配: texts={len(texts)} dense={len(dense_rows)} sparse={len(sparse_rows)}"
             )
-        if len(self._encode_cache) > 4096:
+        # 缓存上限收紧到 >= 4096 触发清空，避免无限增长
+        if len(self._encode_cache) >= 4096:
             self._encode_cache.clear()
         for text, dense, sparse in zip(texts, dense_rows, sparse_rows):
             self._encode_cache[text] = (
@@ -306,7 +364,9 @@ class BGE_Reranker:
         reranker_loader: Callable[[Path, str, bool], Any] | None = None,
     ) -> None:
         self.model_dir = _validate_model_dir(model_path, "BGE-Reranker-Large")
+        # 先校验主权重，再校验 config/tokenizer 必需文件
         self.weights_file = _find_weights_file(self.model_dir, "BGE-Reranker-Large", _RERANKER_WEIGHT_FILES)
+        _validate_required_files(self.model_dir, "BGE-Reranker-Large", _RERANKER_REQUIRED_FILES, "reranker")
         self.device, self._use_fp16 = _resolve_device(device)
         self._reranker_loader = reranker_loader
         self._model: Any | None = None
