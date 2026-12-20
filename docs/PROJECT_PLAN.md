@@ -3,7 +3,7 @@
 - 版本：v1.0（2026-12-19）
 - 角色：P10 技术负责人（定战略、造土壤、断事用人）
 - 截止约束：收到任务后 3 个自然日内交付（目标 12-22 前完成全部交付物）
-- 最新模块方案：[MODULE_DESIGN.md](./MODULE_DESIGN.md)（v1.0，2026-12-19）；简历证据 v2 实施方案：[resume-evidence-pluggable-skill-plan-002.md](./reviews/resume-evidence-pluggable-skill-plan-002.md)（已拍板；S1–S3 已签收，S4 待启动）；本计划与模块方案冲突处，以模块方案与 [langgraph-architecture.html](./langgraph-architecture.html)、[adr-001-langgraph.md](./adr-001-langgraph.md) 为准。
+- 最新模块方案：[MODULE_DESIGN.md](./MODULE_DESIGN.md)（v1.0，2026-12-19）；简历证据 v2 实施方案：[resume-evidence-pluggable-skill-plan-002.md](./reviews/resume-evidence-pluggable-skill-plan-002.md)（已拍板；S1–S3 与 evidence-audit 摘出已签收，S4 待启动，按用户 m06813 改为用户本人一份真实简历端到端抽查）；本计划与模块方案冲突处，以模块方案与 [langgraph-architecture.html](./langgraph-architecture.html)、[adr-001-langgraph.md](./adr-001-langgraph.md) 为准。
 - 工作区：`D:\PythonProject\AI_ meeting`
 
 ---
@@ -567,9 +567,9 @@ AI_ meeting/
 
 ## 12. 已拍板与待确认（不阻塞方案定稿）
 
-**已拍板**：双场景 + 飞书 Bot 作为正式接收入口（Web 上传兜底）；编排框架 = LangGraph（任务书硬约束；场景一 = 确定性 `Scene1Graph` + 5 个 Skill（ingest-parse / extract-profile / resume-extract / match-score / question-gen，kb-search 共享检索；`resume-extract` 置于 `match_draft` 开头、不新增图节点，证据 v2 已拍板且 S1–S3 已签收、S4 待启动）；场景二 = 按角色 Profile 编译的 `InterviewGraph`、每场独立 thread）；学历 B 方案（门槛由 `JobSpec.min_degree` 驱动、硕士 +2 / 博士 +5、论文/专利/开源为可选成果维度）；评分方向 = 简历—JD 匹配版 11 维 × 100 分（LLM 给维度分 + 引用，代码聚合）；人设 E 方案（一角色一 Agent Profile、一场面试一独立会话、选项 A 动作一致仅表达模板不同）；面试鸭 = A 方案（只作可选只读参考源，默认关闭）；前端 Vue3 + FastAPI；L2 Redis/Milvus 为默认路线并保留显式降级；旧项目复用前先出接口对账清单（固定模板见 docs/reviews/m0-interface-reconciliation-template.md；适配工时 ≥ 重写工时 → 重写；文档对账引用统一用「小节锚点 + 关键词」，不引行号）。
+**已拍板**：双场景 + 飞书 Bot 作为正式接收入口（Web 上传兜底）；编排框架 = LangGraph（任务书硬约束；场景一 = 确定性 `Scene1Graph` + 5 个 Skill（ingest-parse / extract-profile / resume-extract / match-score / question-gen，kb-search 共享检索；`resume-extract` 置于 `match_draft` 开头、不新增图节点，证据 v2 已拍板且 S1–S3 与 evidence-audit 摘出已签收、S4 待启动（按用户 m06813 改为单份真实简历抽查））；场景二 = 按角色 Profile 编译的 `InterviewGraph`、每场独立 thread）；学历 B 方案（门槛由 `JobSpec.min_degree` 驱动、硕士 +2 / 博士 +5、论文/专利/开源为可选成果维度）；评分方向 = 简历—JD 匹配版 11 维 × 100 分（LLM 给维度分 + 引用，代码聚合）；人设 E 方案（一角色一 Agent Profile、一场面试一独立会话、选项 A 动作一致仅表达模板不同）；面试鸭 = A 方案（只作可选只读参考源，默认关闭）；前端 Vue3 + FastAPI；L2 Redis/Milvus 为默认路线并保留显式降级；旧项目复用前先出接口对账清单（固定模板见 docs/reviews/m0-interface-reconciliation-template.md；适配工时 ≥ 重写工时 → 重写；文档对账引用统一用「小节锚点 + 关键词」，不引行号）。
 
-**简历证据 v2 已拍板（用户 m02277；S1–S3 已签收，S4 待启动、S5 未开始）**：批准 S1–S5（S1→S3 连续、S4 紧跟实测）；不保留 `legacy_v0_1`（直接切 `match-score@v0.2`，Skill 7→8、模板 11→12）；接受首轮 +1 次 LLM 调用（蓝军复评不增；S4 实测设定初评 p95 增幅上限）；同意 golden schema 改动并人工标注 6–8 份；保持单 `quote/span` + 确定性主引用回填、全部有效 `evidence_ids` 进元数据；模板 JSON 放代码资产 `app/skills/assets/resume-template-v1.json`，settings 不新增 `match_evidence` 段，配置只做 taxonomy `4→5`；golden 指标需含证据命中率/错位率/跨维重复率/核心维误转人工率；`resume-extract` 输入不含 job；重跑不复用旧 bundle；已接收评审意见见 plan-002 §0.2。
+**简历证据 v2 已拍板（用户 m02277；S1–S3 与 evidence-audit 摘出已签收，S4 待启动、S5 未开始；S4 按用户 m06813 调整为用户本人一份真实简历端到端抽查，36 份 golden 与 schema 本轮不改，原 6–8 份人工标注与统计指标未验收）**：批准 S1–S5（S1→S3 连续、S4 紧跟实测）；不保留 `legacy_v0_1`（直接切 `match-score@v0.2`，Skill 7→8、模板 11→12）；接受首轮 +1 次 LLM 调用（蓝军复评不增；S4 实测设定初评 p95 增幅上限）；同意 golden schema 改动并人工标注 6–8 份；保持单 `quote/span` + 确定性主引用回填、全部有效 `evidence_ids` 进元数据；模板 JSON 放代码资产 `app/skills/assets/resume-template-v1.json`，settings 不新增 `match_evidence` 段，配置只做 taxonomy `4→5`；golden 指标需含证据命中率/错位率/跨维重复率/核心维误转人工率；`resume-extract` 输入不含 job；重跑不复用旧 bundle；已接收评审意见见 plan-002 §0.2。
 
 **待拍板（v0.1 默认建议见 `MODULE_DESIGN.md` §8，待用户最终确认）**：Q1 场景一「1 Agent + 多 Skill」边界（默认固定 5 Skill 流水线：ingest-parse / extract-profile / resume-extract / match-score / question-gen，kb-search 共享检索）；Q2 HR 人工门数量（默认 **1 道**：匹配评分后、出题前；通过/待定/驳回/淘汰，驳回 → 新版本 `screen:{application_id}:v{run_version}`（`rerun_from` 默认 `match_draft` / 可选 `extract_profile`），待定循环 interrupt 挂起（`awaiting_hr`），淘汰留痕终止；可选扩展第 2 道题单发布确认）；Q3 11 维权重/阈值/论文维默认值（v0.1 默认，待黄金集校准）；Q4 锁版后是否允许定向补题与追问预算（默认不改题、单题追问 ≤2、整场 ≤12 轮；校验不过定向补题 ≤2 轮）；Q5 RAG 首发知识与种子题（题库 + rubric 锚点 + JD 知识；种子题过同一 validator；空库降级）；以及 LLM 平台与 API Key、题库文件、旧飞书项目参考（可选）、D1 Docker/Milvus Spike 执行确认。
 

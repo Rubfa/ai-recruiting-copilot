@@ -1,9 +1,9 @@
 # 简历固定 Schema 证据抽取（方案二强化 + 可插拔 Skill）实施方案 v2
 
-> 状态：**已拍板 Q1–Q6；S1–S3 已签收（S1 复评 002、S2 复评 002、S3 复评 003 通过；S3 代码基线 `evidence-v2-s3-candidate-3` → `080db4a`，签收 tag `evidence-v2-s3-accepted`），S4 待启动（已解冻，待 lead 派单）**。本文件记录方案与口径；实现状态以 README 与各签收记录为准；M3 用户验收代码基线 `8e1d3be` 不动；不 push；不启动 M4/M5。
+> 状态：**已拍板 Q1–Q6；S1–S3 已签收（S1 复评 002、S2 复评 002、S3 复评 003 通过；S3 代码基线 `evidence-v2-s3-candidate-3` → `080db4a`，签收 tag `evidence-v2-s3-accepted`）；evidence-audit 摘出同步链路已签收（`evidence-v2-audit-extract-accepted`，代码基线 `dff660c`，复评 review-001 通过 P0=0/P1=0/P2=3 非阻塞）；S4 待启动（已解冻；按用户 m06813 改为用户本人一份真实简历端到端抽查，36 份 golden/schema 本轮不改，原 6–8 份人工标注与统计指标未验收）**。本文件记录方案与口径；实现状态以 README 与各签收记录为准；M3 用户验收代码基线 `8e1d3be` 不动；不 push；不启动 M4/M5。
 > 前序文档：`docs/reviews/resume-evidence-scheme-eval-001.md`、`resume-evidence-pluggable-skill-plan-001.md`、`resume-evidence-pluggable-skill-eval-002.md`、`resume-evidence-pluggable-skill-eval-003.md`。
 > 口径来源：用户确认 `m01537`、`m01586`、`m02277`；evaluator-2 的 eval-003 4 条修正与 K1–K9 契约；用户评审补充意见（已全部吸收，见 §0.2）。
-> 实施进度：S1–S3 已签收，S4 待启动；最新签收记录见 `docs/reviews/evidence-v2-s3-signoff-001.md`。
+> 实施进度：S1–S3 已签收，evidence-audit 摘出同步链路已签收，S4 待启动（按用户 m06813 改为单份真实简历抽查；6–8 份人工标注/统计指标未验收）；最新签收记录见 `docs/reviews/evidence-v2-audit-extract-signoff-001.md`。
 
 ## 0. 已确认口径（m01586，binding）
 
