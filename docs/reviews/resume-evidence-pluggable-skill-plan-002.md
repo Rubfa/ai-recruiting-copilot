@@ -1,9 +1,9 @@
 # 简历固定 Schema 证据抽取（方案二强化 + 可插拔 Skill）实施方案 v2
 
-> 状态：**定稿方案（已拍板 Q1–Q6，待实施；S1→S3 连续，S4 紧跟实测）**。本文件只落盘方案与口径，不修改任何代码/配置/Prompt/测试；README 已按本方案更新；M3 用户验收代码基线 `8e1d3be` 不动；不 push；不启动 M4/M5。
+> 状态：**已拍板 Q1–Q6；S1–S3 已签收（S1 复评 002、S2 复评 002、S3 复评 003 通过；S3 代码基线 `evidence-v2-s3-candidate-3` → `080db4a`，签收 tag `evidence-v2-s3-accepted`），S4 待启动（已解冻，待 lead 派单）**。本文件记录方案与口径；实现状态以 README 与各签收记录为准；M3 用户验收代码基线 `8e1d3be` 不动；不 push；不启动 M4/M5。
 > 前序文档：`docs/reviews/resume-evidence-scheme-eval-001.md`、`resume-evidence-pluggable-skill-plan-001.md`、`resume-evidence-pluggable-skill-eval-002.md`、`resume-evidence-pluggable-skill-eval-003.md`。
 > 口径来源：用户确认 `m01537`、`m01586`、`m02277`；evaluator-2 的 eval-003 4 条修正与 K1–K9 契约；用户评审补充意见（已全部吸收，见 §0.2）。
-> 当前 HEAD：`bf0a531`（S0 缓存签收；本方案未实施）。
+> 实施进度：S1–S3 已签收，S4 待启动；最新签收记录见 `docs/reviews/evidence-v2-s3-signoff-001.md`。
 
 ## 0. 已确认口径（m01586，binding）
 
