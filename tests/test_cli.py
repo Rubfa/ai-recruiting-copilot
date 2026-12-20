@@ -56,6 +56,7 @@ def test_demo_json_runs_without_api_key(tmp_path: Path) -> None:
     assert payload["registry_calls"] == [
         "ingest-parse",
         "extract-profile",
+        "resume-extract",
         "match-score",
         "blue-team-review",
         "question-gen",
@@ -119,7 +120,7 @@ def test_demo_human_output_contains_closable_summary(tmp_path: Path) -> None:
     lines = {ln.split("=", 1)[0]: ln.split("=", 1)[1] for ln in out.splitlines() if "=" in ln}
     assert "mode=mock" in out
     assert lines["snapshot_hash"] and len(lines["snapshot_hash"]) == 64
-    assert lines["registry_calls"] == "ingest-parse, extract-profile, match-score, blue-team-review, question-gen"
+    assert lines["registry_calls"] == "ingest-parse, extract-profile, resume-extract, match-score, blue-team-review, question-gen"
     assert lines["graph"] == "scene1:ScreeningGraph"
     assert lines["checkpoint"].startswith("thread_id=screen:demo-app-001:v1 ")
     assert "checkpoint_db=" in lines["checkpoint"] and "business_db=" in lines["checkpoint"]

@@ -233,6 +233,15 @@ class SkillManifest(BaseModel):
     limits: dict[str, int]
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+    # 可选资产哈希（如 resume-extract 的冻结模板 JSON sha256）；为空表示该 Skill 无外部代码资产
+    asset_sha256: str = ""
+
+    @field_validator("asset_sha256")
+    @classmethod
+    def _check_asset_sha256(cls, v: str) -> str:
+        if v and not re.fullmatch(r"[0-9a-f]{64}", v):
+            raise ValueError("asset_sha256 必须为空或 64 位小写十六进制 sha256")
+        return v
 
     @field_validator("name")
     @classmethod

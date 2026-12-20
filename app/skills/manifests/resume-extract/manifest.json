@@ -1,0 +1,79 @@
+{
+  "manifest_version": 1,
+  "order": 8,
+  "name": "resume-extract",
+  "version": "1.0.0",
+  "scenario": "scenario1",
+  "description": "证据 v2 简历证据抽取：按确定性章节与脱敏切片输出 resume-template-v1 严格 JSON，逐字回验并生成证据目录",
+  "handler": "_resume_extract",
+  "prompt_version": "resume-extract@v0.1",
+  "deterministic": false,
+  "timeout": 20,
+  "max_tokens": 8192,
+  "required_providers": [],
+  "side_effects": [],
+  "limits": {
+    "max_input_chars": 400000,
+    "max_output_chars": 200000
+  },
+  "asset_sha256": "43f7585d9dce02b0e0159068a997ec110fc6accb88e5e4ec0d55e40a71299a2f",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "parsed_text",
+      "doc_id"
+    ],
+    "properties": {
+      "parsed_text": {
+        "type": "string"
+      },
+      "doc_id": {
+        "type": "string"
+      },
+      "llm_redacted_text": {
+        "type": "string",
+        "description": "LLM 脱敏视图（与原文等长；缺省时由服务端从 parsed_text 生成）"
+      },
+      "injection_hits": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "bundle",
+      "evidence_catalog",
+      "sections_meta",
+      "evidence_meta",
+      "section_coverage"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "bundle": {
+        "type": "object"
+      },
+      "evidence_catalog": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "sections_meta": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "evidence_meta": {
+        "type": "object"
+      },
+      "section_coverage": {
+        "type": "object"
+      }
+    }
+  }
+}

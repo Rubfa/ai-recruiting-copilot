@@ -43,6 +43,7 @@ EXPECTED_NAMES = [
     "blue-team-review",
     "question-gen",
     "supplement-questions",
+    "resume-extract",
 ]
 
 JOB = {
@@ -95,7 +96,7 @@ def test_registry_loads_exactly_manifest_defined_skills(registry):
     manifests = load_manifests_dir(default_manifest_dir())
     assert [m.name for m in manifests] == EXPECTED_NAMES
     assert [s["name"] for s in registry.list()] == EXPECTED_NAMES
-    assert len(manifests) == len(registry.list()) == 7
+    assert len(manifests) == len(registry.list()) == 8
 
     for m in manifests:
         spec = registry.get(m.name)
@@ -454,7 +455,7 @@ def test_missing_required_manifest_field_fails_with_skill_and_field(tmp_path, fi
 
 def test_all_real_manifests_have_required_resource_fields():
     manifests = load_manifests_dir(default_manifest_dir())
-    assert len(manifests) == 7
+    assert len(manifests) == 8
     for m in manifests:
         assert isinstance(m.timeout, float) and 0 < m.timeout <= 600
         assert isinstance(m.max_tokens, int) and not isinstance(m.max_tokens, bool) and m.max_tokens > 0
@@ -616,7 +617,7 @@ async def test_registry_manifest_input_gate_on_real_skill(registry, bundle):
 
 
 # --------------------------------------------------------------------------- #
-# 5) 7 个 Skill 全链路真实出参通过 output_schema（registry 内部已强校验）
+# 5) 8 个 Skill 全链路真实出参通过 output_schema（registry 内部已强校验）
 # --------------------------------------------------------------------------- #
 async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
     ctx = _ctx(bundle)
@@ -672,6 +673,15 @@ async def test_all_seven_skills_flow_outputs_match_manifest(registry, bundle):
     await call(
         "supplement-questions",
         {**qpayload, "question_round": 1, "set_version": 2, "previous_errors": ["高危 gap 未覆盖"]},
+    )
+    await call(
+        "resume-extract",
+        {
+            "doc_id": "resume_flow",
+            "parsed_text": ing["parsed_text"],
+            "llm_redacted_text": ing.get("llm_redacted_text") or ing["parsed_text"],
+            "injection_hits": ing.get("injection_hits") or [],
+        },
     )
 
     assert seen == EXPECTED_NAMES

@@ -1,0 +1,345 @@
+{
+  "asset_version": "1",
+  "schema_version": "resume-evidence-v1",
+  "template_version": "resume-template-v1",
+  "description": "冻结简历证据抽取模板 resume-template-v1（代码资产，不进 config_items；sha256 入 manifest/step_runs/报告元数据）",
+  "top_level_fields": [
+    "schema_version",
+    "template_version",
+    "basic_info",
+    "education",
+    "work_experience",
+    "project_experience",
+    "skills",
+    "open_source",
+    "publications",
+    "patents",
+    "awards",
+    "certifications",
+    "self_evaluation",
+    "extra_sections",
+    "extraction_meta"
+  ],
+  "slot_order": [
+    "basic_info",
+    "education",
+    "work_experience",
+    "project_experience",
+    "skills",
+    "open_source",
+    "publications",
+    "patents",
+    "awards",
+    "certifications",
+    "self_evaluation"
+  ],
+  "slot_contract": {
+    "present_field": "present",
+    "present_false_requires_empty": true,
+    "present_true_requires_content": true,
+    "unknown_keys": "forbid"
+  },
+  "slots": {
+    "basic_info": {
+      "kind": "items",
+      "item_fields": [
+        "field",
+        "value"
+      ],
+      "evidence_fields": [],
+      "evidence_item_fields": [
+        "quote",
+        "section_id"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "basic_info"
+      ],
+      "notes": "field 为条目字段（姓名/电话/邮箱/求职意向等），不限制枚举；evidence 不含 field"
+    },
+    "education": {
+      "kind": "items",
+      "item_fields": [
+        "school",
+        "major",
+        "degree",
+        "start",
+        "end",
+        "highlights"
+      ],
+      "evidence_fields": [
+        "school",
+        "major",
+        "degree",
+        "start",
+        "end",
+        "highlights"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "education"
+      ]
+    },
+    "work_experience": {
+      "kind": "items",
+      "item_fields": [
+        "company",
+        "role",
+        "start",
+        "end",
+        "responsibilities",
+        "achievements",
+        "tech_stack"
+      ],
+      "evidence_fields": [
+        "company",
+        "role",
+        "start",
+        "end",
+        "responsibilities",
+        "achievements",
+        "tech_stack"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "work_experience"
+      ]
+    },
+    "project_experience": {
+      "kind": "items",
+      "item_fields": [
+        "name",
+        "role",
+        "start",
+        "end",
+        "background",
+        "responsibilities",
+        "achievements",
+        "tech_stack",
+        "links"
+      ],
+      "evidence_fields": [
+        "name",
+        "role",
+        "start",
+        "end",
+        "background",
+        "responsibilities",
+        "achievements",
+        "tech_stack",
+        "links"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "project_experience"
+      ]
+    },
+    "skills": {
+      "kind": "groups",
+      "item_fields": [
+        "category",
+        "items"
+      ],
+      "evidence_fields": [
+        "category",
+        "items"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "skills"
+      ],
+      "notes": "category 为技能分组名（如 编程语言/后端/数据库），items 为该组技能列表"
+    },
+    "open_source": {
+      "kind": "items",
+      "item_fields": [
+        "name",
+        "url",
+        "description"
+      ],
+      "evidence_fields": [
+        "name",
+        "url",
+        "description"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "open_source"
+      ]
+    },
+    "publications": {
+      "kind": "items",
+      "item_fields": [
+        "title",
+        "venue",
+        "authors",
+        "year"
+      ],
+      "evidence_fields": [
+        "title",
+        "venue",
+        "authors",
+        "year"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "publications_patents"
+      ]
+    },
+    "patents": {
+      "kind": "items",
+      "item_fields": [
+        "title",
+        "venue",
+        "authors",
+        "year"
+      ],
+      "evidence_fields": [
+        "title",
+        "venue",
+        "authors",
+        "year"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "publications_patents"
+      ],
+      "notes": "专利可无 venue/year，缺省留空"
+    },
+    "awards": {
+      "kind": "items",
+      "item_fields": [
+        "name",
+        "issuer",
+        "year"
+      ],
+      "evidence_fields": [
+        "name",
+        "issuer",
+        "year"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "awards_certifications"
+      ]
+    },
+    "certifications": {
+      "kind": "items",
+      "item_fields": [
+        "name",
+        "issuer",
+        "year"
+      ],
+      "evidence_fields": [
+        "name",
+        "issuer",
+        "year"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "awards_certifications"
+      ]
+    },
+    "self_evaluation": {
+      "kind": "text",
+      "text_field": "text",
+      "evidence_fields": [
+        "text"
+      ],
+      "evidence_item_fields": [
+        "quote",
+        "section_id",
+        "field"
+      ],
+      "evidence_required": false,
+      "section_categories": [
+        "self_evaluation"
+      ]
+    }
+  },
+  "extra_sections": {
+    "backend_generated": true,
+    "llm_must_be_empty": true,
+    "item_fields": [
+      "label",
+      "text",
+      "section_id"
+    ],
+    "text_source": "original_slice"
+  },
+  "extraction_meta": {
+    "fields": [
+      "language",
+      "missing_sections",
+      "warnings",
+      "confidence"
+    ],
+    "audit_only": true,
+    "not_scoring_evidence": true
+  },
+  "evidence_contract": {
+    "item_fields": [
+      "quote",
+      "section_id",
+      "field"
+    ],
+    "quote_must_be_verbatim": true,
+    "quote_section_scoped": true,
+    "no_cross_section": true,
+    "no_fulltext_first_match": true,
+    "summary_and_extraction_meta_not_evidence": true,
+    "allowed_section_categories_from_taxonomy": true
+  },
+  "version_policy": {
+    "schema_version": "resume-evidence-v1",
+    "template_version": "resume-template-v1",
+    "llm_echo_must_match": true,
+    "backend_final_authoritative": true,
+    "extractor_version_from_manifest": true
+  }
+}

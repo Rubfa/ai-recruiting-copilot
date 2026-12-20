@@ -21,6 +21,7 @@ TEMPLATE_NAMES = [
     "match-evidence-repair",
     "question-gen",
     "question-supplement",
+    "resume-extract",
     "interview_answer_analyze",
     "interview_turn_plan",
     "interview_compose_reply",
@@ -46,6 +47,22 @@ def _ctx_for(name: str) -> dict:
             "profile_summary": {"skills": {"hard": ["Python"]}},
             "initial_scores": {"d01": 7},
             "llm_redacted_text": "姓名：***\n技能：Python\n",
+        }
+    if name == "resume-extract":
+        return {
+            "doc_id": "resume-1",
+            "sections": [
+                {
+                    "section_id": "sec-basic",
+                    "label": "基本信息",
+                    "category": "basic_info",
+                    "text_redacted": "姓名：***\n技能：Python\n",
+                }
+            ],
+            "template_schema": {
+                "schema_version": "resume-evidence-v1",
+                "template_version": "resume-template-v1",
+            },
         }
     redacted = "姓名：***\n技能：Python\n"
     if name == "interview_answer_analyze":
@@ -194,6 +211,7 @@ def test_template_versions_and_changelog_are_exposed() -> None:
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"
     assert loader.prompt_version("match-evidence-repair") == "match-evidence-repair@v0.1"
     assert loader.prompt_version("question-supplement") == "question-supplement@v0.2"
+    assert loader.prompt_version("resume-extract") == "resume-extract@v0.1"
     for interview_name in (
         "interview_answer_analyze",
         "interview_turn_plan",

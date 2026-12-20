@@ -64,6 +64,7 @@ class SkillSpec:
     scenario: str = ""
     input_schema: dict[str, Any] = field(default_factory=dict)
     output_schema: dict[str, Any] = field(default_factory=dict)
+    asset_sha256: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -211,6 +212,7 @@ class SkillRegistry:
                 mode=ctx.provider.mode.value,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 3),
                 tokens=tokens,
+                asset_sha256=(spec.asset_sha256 if spec else ""),
             )
 
         def _fail(spec: SkillSpec | None, err: SkillError) -> SkillResult:

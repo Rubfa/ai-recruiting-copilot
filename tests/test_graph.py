@@ -106,6 +106,7 @@ async def test_happy_path_zero_writes_before_resume_then_pass_locks_question_set
         }
         assert prov.calls_by_purpose == {
             "extract_profile": 1,
+            "resume_extract": 1,
             "match_scores": 1,
             "blue_team_review": 1,
         }
@@ -252,9 +253,11 @@ async def test_reject_rerun_from_match_draft(tmp_path: Path) -> None:
         assert r2.interrupt_payload["gate"] == "hr_gate"
         assert r2.state["parent_run_id"] == old_tid
         assert r2.state["rerun_from"] == "match_draft"
-        # 驳回只重跑 match_draft/blue_team，不重复 extract_profile
+        # 驳回只重跑 match_draft/blue_team，不重复 extract_profile；
+        # 证据 v2 首版不复用旧 bundle，match_draft 入口再次执行 resume-extract。
         assert prov.calls_by_purpose == {
             "extract_profile": 1,
+            "resume_extract": 2,
             "match_scores": 2,
             "blue_team_review": 2,
         }
@@ -311,6 +314,7 @@ async def test_reject_rerun_from_extract_profile(tmp_path: Path) -> None:
         assert r2.state["rerun_from"] == "extract_profile"
         assert prov.calls_by_purpose == {
             "extract_profile": 2,
+            "resume_extract": 2,
             "match_scores": 2,
             "blue_team_review": 2,
         }

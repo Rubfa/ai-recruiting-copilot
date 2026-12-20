@@ -45,6 +45,11 @@ class ScreeningState(TypedDict, total=False):
     match_prompt_version: str
     match_prompt_hash: str
     match_model: str
+    # 证据 v2（S2）：resume-extract 的结构化证据包、章节元数据与白名单审计元数据
+    resume_evidence_bundle: dict[str, Any] | None
+    resume_section_meta: list[dict[str, Any]] | None
+    resume_evidence_meta: dict[str, Any] | None
+    resume_extract_error: str | None
 
     # ---- blue team / reflection 蓝军复核与反思触发 ----
     blue_review: dict[str, float | None] | None

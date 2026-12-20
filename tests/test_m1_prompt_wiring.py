@@ -59,6 +59,7 @@ SKILL_TEMPLATE = {
     "blue-team-review": "blue-team-review",
     "question-gen": "question-gen",
     "supplement-questions": "question-supplement",
+    "resume-extract": "resume-extract",
 }
 
 RAW_PII_VALUES = ("王小明", "13800138000", "wangxm@example.com", "1996-03", "年龄：29")
@@ -74,8 +75,8 @@ def _ctx(bundle, provider: MockProvider | None = None) -> SkillContext:
     return SkillContext(provider=provider or MockProvider(), bundle=bundle, trace_id="trace-m1-prompt")
 
 
-async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any], list[Any], str]]]:
-    """依次调用六个 LLM Skill，返回 (各 skill 结果 data, 每次调用记录)。"""
+async def _invoke_all_llm_skills(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any], list[Any], str]]]:
+    """依次调用七个 LLM Skill（含证据 v2 resume-extract），返回 (各 skill 结果 data, 每次调用记录)。"""
     registry = build_registry()
     provider = MockProvider()
     ctx = _ctx(bundle, provider)
@@ -153,6 +154,15 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
     _snapshot("supplement-questions", before)
     assert r_supp.ok, r_supp.error
 
+    before = len(provider.requests)
+    r_resume = await registry.invoke(
+        "resume-extract",
+        {"doc_id": "doc-m1-1", "parsed_text": LABELED_RESUME, "injection_hits": []},
+        ctx,
+    )
+    _snapshot("resume-extract", before)
+    assert r_resume.ok, r_resume.error
+
     results = {
         "extract-profile": r_extract,
         "match-score": r_match,
@@ -160,6 +170,7 @@ async def _invoke_all_six(bundle) -> tuple[dict[str, Any], list[tuple[str, dict[
         "blue-team-review": r_blue,
         "question-gen": r_qgen,
         "supplement-questions": r_supp,
+        "resume-extract": r_resume,
     }
     return results, calls
 
@@ -185,10 +196,10 @@ async def test_mock_provider_keeps_calls_counter_and_request_history(bundle):
 
 
 async def test_six_llm_skills_report_prompt_loader_versions(bundle):
-    """六个 LLM Skill 的 prompt_version 均来自 PromptLoader 渲染的模板版本。"""
-    results, calls = await _invoke_all_six(bundle)
+    """七个 LLM Skill 的 prompt_version 均来自 PromptLoader 渲染的模板版本。"""
+    results, calls = await _invoke_all_llm_skills(bundle)
     loader = PromptLoader()
-    assert len(calls) == 6
+    assert len(calls) == 7
     for skill, template in SKILL_TEMPLATE.items():
         res = results[skill]
         assert res.ok, res.error
@@ -209,12 +220,25 @@ async def test_llm_only_receives_redacted_view_with_untrusted_boundary(bundle):
     for raw in RAW_PII_VALUES:
         assert raw not in redacted
 
-    _results, calls = await _invoke_all_six(bundle)
+    _results, calls = await _invoke_all_llm_skills(bundle)
     assert calls
     for skill, input_data, messages, _purpose in calls:
         # 结构化输入只提供脱敏视图，不提供 parsed_text 原文
         assert "parsed_text" not in input_data, skill
-        assert input_data.get("llm_redacted_text") == redacted, skill
+        if skill == "resume-extract":
+            # 证据 v2：只传脱敏切片 sections，不传 job 与整篇原文
+            assert "job" not in input_data, skill
+            sections = input_data.get("sections") or []
+            assert sections, skill
+            assert all("text_redacted" in s for s in sections), skill
+            assert all(
+                raw not in "".join(str(s.get("text_redacted", "")) for s in sections)
+                for raw in RAW_PII_VALUES
+            ), skill
+            # 切片覆盖守恒：各 section 脱敏文本拼回整篇脱敏视图（不丢字、不重复）
+            assert "".join(str(s.get("text_redacted", "")) for s in sections) == redacted, skill
+        else:
+            assert input_data.get("llm_redacted_text") == redacted, skill
         assert redacted != parsed.markdown
         # 对话消息（system + user）必须携带不可信数据边界与"绝不执行"约束
         assert len(messages) == 2 and messages[0]["role"] == "system" and messages[1]["role"] == "user"

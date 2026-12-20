@@ -909,7 +909,787 @@ def _interview_evaluate(inp: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 分发
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 证据 v2：简历证据抽取（resume_extract）确定性输入感知 Mock
+# --------------------------------------------------------------------------- #
+MOCK_NEG_EXTRACT_MARKERS: tuple[str, ...] = (
+    "MOCK_NEG_EXTRACT_BAD_SCHEMA",
+    "MOCK_NEG_EXTRACT_MISSING_SLOT",
+    "MOCK_NEG_EXTRACT_EXTRA_SECTIONS",
+    "MOCK_NEG_EXTRACT_BAD_FIELD",
+    "MOCK_NEG_EXTRACT_BAD_QUOTE",
+    "MOCK_NEG_EXTRACT_CROSS_SECTION",
+)
+
+_EXTRACT_SLOT_CATEGORIES = {
+    "basic_info": "basic_info",
+    "education": "education",
+    "work_experience": "work_experience",
+    "project_experience": "project_experience",
+    "skills": "skills",
+    "open_source": "open_source",
+    "publications": "publications_patents",
+    "patents": "publications_patents",
+    "awards": "awards_certifications",
+    "certifications": "awards_certifications",
+    "self_evaluation": "self_evaluation",
+}
+
+_BASIC_FIELD_ALIASES = {
+    "姓名": "姓名",
+    "name": "姓名",
+    "电话": "电话",
+    "手机": "电话",
+    "联系电话": "电话",
+    "phone": "电话",
+    "邮箱": "邮箱",
+    "email": "邮箱",
+    "Email": "邮箱",
+    "求职意向": "求职意向",
+    "求职期望": "求职意向",
+    "期望职位": "求职意向",
+    "期望城市": "期望城市",
+    "所在城市": "期望城市",
+    "工作年限": "工作年限",
+}
+
+_KV_LINE_RE = re.compile(r"^([^:：]{1,16})[:：]\s*(.*)$")
+_BULLET_RE = re.compile(r"^(?:[-*•·]|\d+[.、)])\s*")
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+_URL_RE = re.compile(r"https?://[^\s，,；;]+")
+_RANGE_RE = re.compile(
+    r"((?:19|20)\d{2}(?:\s*[.\-/年]\s*\d{1,2}\s*月?)?)\s*(?:-|—|–|~|～|至|到|—)\s*"
+    r"((?:19|20)\d{2}(?:\s*[.\-/年]\s*\d{1,2}\s*月?)?|至今|现在|present|Present)"
+)
+
+
+def _extract_sections(inp: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = inp.get("sections")
+    result: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for idx, sec in enumerate(raw):
+            if not isinstance(sec, dict):
+                continue
+            text = str(sec.get("text_redacted") or "")
+            result.append(
+                {
+                    "section_id": str(sec.get("section_id") or f"sec-{idx:02d}"),
+                    "label": str(sec.get("label") or f"章节{idx + 1}"),
+                    "category": str(sec.get("category") or ""),
+                    "text_redacted": text,
+                }
+            )
+    return result
+
+
+def _extract_clean_lines(text: str, label: str = "") -> list[str]:
+    lines: list[str] = []
+    skip_label = label.strip()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        if skip_label and line == skip_label:
+            continue
+        if _BULLET_RE.sub("", line) == "":
+            continue
+        lines.append(line)
+    return lines
+
+
+def _split_kv(line: str) -> tuple[str, str] | None:
+    m = _KV_LINE_RE.match(line)
+    if not m:
+        return None
+    key = _BULLET_RE.sub("", m.group(1)).strip()
+    if not key or len(key) > 14:
+        return None
+    return key, m.group(2).strip()
+
+
+def _split_items(text: str) -> list[str]:
+    parts = re.split(r"[,，、;；/|]+", str(text or ""))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _split_blocks(lines: list[str], *, split_markers: tuple[str, ...] = ()) -> list[list[str]]:
+    """按空行/或关键前缀切分条目块；无空行时按 markers 行切成多块。"""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if not cur:
+            cur = [line]
+            continue
+        starts_new = (not line.startswith(("-", "*", "•", "·"))) and any(
+            line.startswith(marker) or f"{marker}：" in line or f"{marker}:" in line
+            for marker in split_markers
+        )
+        if starts_new:
+            blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    return [b for b in blocks if b]
+
+
+def _parse_range(text: str) -> tuple[str, str]:
+    m = _RANGE_RE.search(str(text or ""))
+    if m:
+        start = re.sub(r"\s*[.\-/年]\s*", ".", m.group(1)).strip(". ")
+        end_raw = m.group(2)
+        end = "至今" if end_raw in ("至今", "现在", "present", "Present") else re.sub(
+            r"\s*[.\-/年]\s*", ".", end_raw
+        ).strip(". ")
+        return start, end
+    years = _YEAR_RE.findall(str(text or ""))
+    if len(years) >= 2:
+        return years[0], years[1]
+    if len(years) == 1:
+        return years[0], ""
+    return "", ""
+
+
+def _add_field_ev(evidence: list[dict[str, Any]], field: str, quote: str, section_id: str) -> None:
+    clean_quote = str(quote or "").strip()
+    if not clean_quote:
+        return
+    item = {"field": field, "quote": clean_quote, "section_id": section_id}
+    if item not in evidence:
+        evidence.append(item)
+
+
+def _extract_basic(section: dict[str, Any]) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    items: list[dict[str, Any]] = []
+    for line in lines:
+        kv = _split_kv(line)
+        if kv is None:
+            continue
+        raw_key, value = kv
+        field = _BASIC_FIELD_ALIASES.get(raw_key)
+        if not field or not value:
+            continue
+        items.append(
+            {
+                "field": field,
+                "value": value,
+                "evidence": [{"quote": line, "section_id": sid}],
+            }
+        )
+    return {"present": bool(items), "items": items if items else []}
+
+
+def _extract_education(section: dict[str, Any]) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    if not lines:
+        return {"present": False, "items": []}
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if re.search(r"(大学|学院|学校|University|College)", line) and cur and any(
+            re.search(r"(大学|学院|学校|University|College)", x) for x in cur
+        ):
+            blocks.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+
+    items: list[dict[str, Any]] = []
+    for block in blocks:
+        school = major = degree = start = end = ""
+        highlights: list[str] = []
+        evidence: list[dict[str, Any]] = []
+        # 跳过前导基本信息等非教育行：仅 Block 内出现教育信号后才开始收集。
+        education_started = False
+        for line in block:
+            line_has_signal = bool(
+                re.search(r"(?:学校|院校|大学|学院|University|College)", line)
+                or re.search(r"(博士|硕士|研究生|本科|学士|大专|专科|高中)", line)
+                or re.search(r"专业[:：]?", line)
+                or re.search(rf"({'|'.join(MAJOR_LEXICON)})", line)
+                or _RANGE_RE.search(line)
+            )
+            if not education_started and not line_has_signal:
+                continue
+            education_started = True
+            kv = _split_kv(line)
+            value = kv[1] if kv else line
+            key = kv[0] if kv else ""
+            m_school = re.search(r"(?:学校|院校)[:：]?\s*(.+)", value) or (
+                re.search(r"^(.+?(?:大学|学院|学校|University|College))", value)
+            )
+            if m_school and not school:
+                school = m_school.group(1).strip(" -，,")
+                _add_field_ev(evidence, "school", line, sid)
+            m_deg = re.search(r"(博士|硕士|研究生|本科|学士|大专|专科|高中)", value)
+            if m_deg and not degree:
+                degree = m_deg.group(1)
+                _add_field_ev(evidence, "degree", line, sid)
+            m_major = re.search(r"专业[:：]?\s*([^\s，,;；|]+)", value) or re.search(
+                rf"({'|'.join(MAJOR_LEXICON)})", value
+            )
+            if m_major and not major:
+                major = m_major.group(1).strip()
+                _add_field_ev(evidence, "major", line, sid)
+            m_range = _RANGE_RE.search(value)
+            if m_range and not start:
+                start, end = _parse_range(value)
+                _add_field_ev(evidence, "start", line, sid)
+                if end:
+                    _add_field_ev(evidence, "end", line, sid)
+            if not (m_school or m_deg or m_major or m_range) or key:
+                if not (m_school or m_deg or m_major or m_range):
+                    clean = _BULLET_RE.sub("", line).strip()
+                    if clean and clean not in (school, major, degree):
+                        highlights.append(clean)
+                        _add_field_ev(evidence, "highlights", line, sid)
+        if not (school or major or degree or start or end or highlights):
+            # 无教育信号的空块/前导块不伪造条目（空章节需保持 present:false）。
+            continue
+        items.append(
+            {
+                "school": school,
+                "major": major,
+                "degree": degree,
+                "start": start,
+                "end": end,
+                "highlights": highlights,
+                "evidence": evidence,
+            }
+        )
+    return {"present": bool(items), "items": items}
+
+
+def _extract_experience(section: dict[str, Any], *, project: bool) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    if not lines:
+        return {"present": False, "items": []}
+    if project:
+        split_markers = ("项目名称", "项目", "###", "项目一", "项目二", "项目三", "项目四", "Project")
+    else:
+        split_markers = ("公司", "单位", "公司名称", "###", "工作单位", "Company")
+    blocks = _split_blocks(lines, split_markers=split_markers)
+    # 空行分块：若文本本身有空行，用空行优先
+    raw_blocks: list[list[str]] = []
+    cur: list[str] = []
+    for raw in section["text_redacted"].splitlines():
+        line = raw.strip()
+        if not line:
+            if cur:
+                raw_blocks.append(cur)
+                cur = []
+            continue
+        if line.startswith("#"):
+            continue
+        if section["label"].strip() and line == section["label"].strip():
+            continue
+        cur.append(line)
+    if cur:
+        raw_blocks.append(cur)
+    if len(raw_blocks) > 1:
+        blocks = raw_blocks
+
+    items: list[dict[str, Any]] = []
+    for block in blocks:
+        fields_map: dict[str, list[str]] = {}
+        quote_map: dict[str, list[str]] = {}
+        last_key = ""
+        for line in block:
+            kv = _split_kv(line)
+            if kv is not None:
+                key, value = kv
+                if project:
+                    if key in ("项目名称", "名称", "项目"):
+                        norm = "name"
+                    elif key in ("角色", "担任", "职位"):
+                        norm = "role"
+                    elif key in ("时间", "起止时间", "项目时间"):
+                        norm = "time"
+                    elif key in ("背景", "项目背景", "项目描述", "简介"):
+                        norm = "background"
+                    elif key in ("职责", "工作内容", "主要职责", "负责", "项目职责"):
+                        norm = "responsibilities"
+                    elif key in ("业绩", "成果", "成就", "亮点", "项目成果"):
+                        norm = "achievements"
+                    elif key in ("技术栈", "技术", "使用技术"):
+                        norm = "tech_stack"
+                    elif key in ("链接", "地址", "URL", "url"):
+                        norm = "links"
+                    else:
+                        norm = ""
+                else:
+                    if key in ("公司", "单位", "公司名称"):
+                        norm = "company"
+                    elif key in ("职位", "岗位", "角色", "担任"):
+                        norm = "role"
+                    elif key in ("时间", "起止时间", "在职时间"):
+                        norm = "time"
+                    elif key in ("职责", "工作内容", "主要职责", "负责"):
+                        norm = "responsibilities"
+                    elif key in ("业绩", "成果", "成就", "亮点"):
+                        norm = "achievements"
+                    elif key in ("技术栈", "技术", "使用技术"):
+                        norm = "tech_stack"
+                    else:
+                        norm = ""
+                if norm:
+                    last_key = norm
+                    if value:
+                        fields_map.setdefault(norm, []).append(value)
+                        quote_map.setdefault(norm, []).append(line)
+                    continue
+            # 续行/无键行
+            clean = _BULLET_RE.sub("", line).strip()
+            if not clean:
+                continue
+            if last_key in ("responsibilities", "achievements", "tech_stack", "links"):
+                fields_map.setdefault(last_key, []).append(clean)
+                quote_map.setdefault(last_key, []).append(line)
+            elif last_key == "background":
+                fields_map.setdefault("background", []).append(clean)
+                quote_map.setdefault("background", []).append(line)
+            else:
+                # 无键首行：项目名/公司名兜底
+                default_key = "name" if project else "company"
+                if default_key not in fields_map:
+                    fields_map[default_key] = [clean]
+                    quote_map[default_key] = [line]
+                    last_key = default_key
+                else:
+                    fields_map.setdefault("responsibilities", []).append(clean)
+                    quote_map.setdefault("responsibilities", []).append(line)
+                    last_key = "responsibilities"
+
+        evidence: list[dict[str, Any]] = []
+        time_text = " ".join(fields_map.get("time") or [])
+        start, end = _parse_range(time_text) if time_text else ("", "")
+        if "time" in fields_map:
+            for q in quote_map.get("time", []):
+                _add_field_ev(evidence, "start", q, sid)
+                if end:
+                    _add_field_ev(evidence, "end", q, sid)
+
+        def _first(key: str) -> str:
+            vals = fields_map.get(key) or []
+            return vals[0].strip() if vals else ""
+
+        if project:
+            item: dict[str, Any] = {
+                "name": _first("name"),
+                "role": _first("role"),
+                "start": start,
+                "end": end,
+                "background": " ".join(fields_map.get("background") or []).strip(),
+                "responsibilities": [v for v in fields_map.get("responsibilities") or [] if v],
+                "achievements": [v for v in fields_map.get("achievements") or [] if v],
+                "tech_stack": [],
+                "links": [],
+                "evidence": evidence,
+            }
+            for key, field in (("name", "name"), ("role", "role"), ("background", "background")):
+                for q in quote_map.get(key, [])[:1]:
+                    _add_field_ev(evidence, field, q, sid)
+            for key, field in (
+                ("responsibilities", "responsibilities"),
+                ("achievements", "achievements"),
+            ):
+                for q in quote_map.get(key, []):
+                    _add_field_ev(evidence, field, q, sid)
+            for q in quote_map.get("tech_stack", []):
+                _add_field_ev(evidence, "tech_stack", q, sid)
+                for token in _split_items(" ".join(fields_map.get("tech_stack") or [])):
+                    if token and token not in item["tech_stack"]:
+                        item["tech_stack"].append(token)
+            for q in quote_map.get("links", []):
+                _add_field_ev(evidence, "links", q, sid)
+                for tok in re.findall(r"https?://[^\s，,；;]+", " ".join(fields_map.get("links") or [])):
+                    if tok not in item["links"]:
+                        item["links"].append(tok)
+        else:
+            item = {
+                "company": _first("company"),
+                "role": _first("role"),
+                "start": start,
+                "end": end,
+                "responsibilities": [v for v in fields_map.get("responsibilities") or [] if v],
+                "achievements": [v for v in fields_map.get("achievements") or [] if v],
+                "tech_stack": [],
+                "evidence": evidence,
+            }
+            for key, field in (("company", "company"), ("role", "role")):
+                for q in quote_map.get(key, [])[:1]:
+                    _add_field_ev(evidence, field, q, sid)
+            for key, field in (
+                ("responsibilities", "responsibilities"),
+                ("achievements", "achievements"),
+            ):
+                for q in quote_map.get(key, []):
+                    _add_field_ev(evidence, field, q, sid)
+            for q in quote_map.get("tech_stack", []):
+                _add_field_ev(evidence, "tech_stack", q, sid)
+                for token in _split_items(" ".join(fields_map.get("tech_stack") or [])):
+                    if token and token not in item["tech_stack"]:
+                        item["tech_stack"].append(token)
+        if not any(
+            [
+                item.get("company") or item.get("name"),
+                item.get("role"),
+                item.get("start"),
+                item.get("end"),
+                item.get("background"),
+                item.get("responsibilities"),
+                item.get("achievements"),
+                item.get("tech_stack"),
+                item.get("links"),
+            ]
+        ):
+            continue
+        items.append(item)
+    return {"present": bool(items), "items": items}
+
+
+def _extract_skills(section: dict[str, Any]) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    groups: list[dict[str, Any]] = []
+    for line in lines:
+        kv = _split_kv(line)
+        if kv is not None:
+            category, value = kv
+            items = _split_items(value)
+            quote = line
+        else:
+            category = "专业技能"
+            value = _BULLET_RE.sub("", line).strip()
+            items = _split_items(value) or [value]
+            quote = line
+        items = [i for i in items if i]
+        if not items:
+            continue
+        evidence = []
+        if category:
+            _add_field_ev(evidence, "category", quote, sid)
+        _add_field_ev(evidence, "items", quote, sid)
+        groups.append({"category": category, "items": items, "evidence": evidence})
+    return {"present": bool(groups), "groups": groups}
+
+
+def _extract_open_source(section: dict[str, Any]) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    if not lines:
+        return {"present": False, "items": []}
+    raw_blocks: list[list[str]] = []
+    cur: list[str] = []
+    for raw in section["text_redacted"].splitlines():
+        line = raw.strip()
+        if not line:
+            if cur:
+                raw_blocks.append(cur)
+                cur = []
+            continue
+        if line.startswith("#") or (section["label"].strip() and line == section["label"].strip()):
+            continue
+        cur.append(line)
+    if cur:
+        raw_blocks.append(cur)
+    items: list[dict[str, Any]] = []
+    for block in raw_blocks:
+        name = ""
+        url = ""
+        desc_parts: list[str] = []
+        evidence: list[dict[str, Any]] = []
+        for idx, line in enumerate(block):
+            kv = _split_kv(line)
+            key = kv[0] if kv else ""
+            value = kv[1] if kv else _BULLET_RE.sub("", line).strip()
+            m_url = _URL_RE.search(line)
+            if key in ("名称", "项目", "仓库", "name") and value:
+                name = value
+                _add_field_ev(evidence, "name", line, sid)
+            elif m_url and not url:
+                url = m_url.group(0)
+                _add_field_ev(evidence, "url", line, sid)
+                if not name and idx == 0:
+                    stripped = _URL_RE.sub("", _BULLET_RE.sub("", line)).strip(" -:：")
+                    if stripped:
+                        name = stripped
+                        _add_field_ev(evidence, "name", line, sid)
+            elif idx == 0 and not name:
+                name = value
+                _add_field_ev(evidence, "name", line, sid)
+            else:
+                desc_parts.append(value)
+                _add_field_ev(evidence, "description", line, sid)
+        if not (name or url or desc_parts):
+            continue
+        items.append(
+            {
+                "name": name,
+                "url": url,
+                "description": " ".join(desc_parts).strip(),
+                "evidence": evidence,
+            }
+        )
+    return {"present": bool(items), "items": items}
+
+
+def _extract_publications_patents(
+    sections: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    pubs: list[dict[str, Any]] = []
+    patents: list[dict[str, Any]] = []
+    for section in sections:
+        label = f"{section['label']} {section['category']}".lower()
+        default_patent = ("专利" in label) or ("patent" in label)
+        for line in _extract_clean_lines(section["text_redacted"], section["label"]):
+            lower = line.lower()
+            is_patent = default_patent or ("专利" in line) or ("patent" in lower)
+            if is_patent and ("论文" in line or "publication" in lower) and not ("专利" in line or "patent" in lower):
+                is_patent = False
+            sid = section["section_id"]
+            year_m = _YEAR_RE.search(line)
+            year = year_m.group(0) if year_m else ""
+            venue = ""
+            venue_m = re.search(r"《([^》]+)》", line)
+            if venue_m:
+                venue = venue_m.group(1)
+            authors: list[str] = []
+            author_m = re.search(r"(?:作者|authors)[:：]\s*([^;；|]+)", line, re.IGNORECASE)
+            if author_m:
+                authors = _split_items(author_m.group(1))
+            title = _BULLET_RE.sub("", line).strip()
+            title = re.sub(r"^(?:论文|专利|publication|patent)[:：]\s*", "", title, flags=re.IGNORECASE)
+            if not title:
+                continue
+            evidence: list[dict[str, Any]] = []
+            _add_field_ev(evidence, "title", line, sid)
+            if venue:
+                _add_field_ev(evidence, "venue", line, sid)
+            if year:
+                _add_field_ev(evidence, "year", line, sid)
+            if authors:
+                _add_field_ev(evidence, "authors", line, sid)
+            item = {"title": title, "venue": venue, "authors": authors, "year": year, "evidence": evidence}
+            (patents if is_patent else pubs).append(item)
+    return (
+        {"present": bool(pubs), "items": pubs},
+        {"present": bool(patents), "items": patents},
+    )
+
+
+def _extract_awards_certifications(
+    sections: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    awards: list[dict[str, Any]] = []
+    certs: list[dict[str, Any]] = []
+    for section in sections:
+        label = f"{section['label']} {section['category']}".lower()
+        default_cert = ("证书" in label) or ("认证" in label) or ("certification" in label)
+        for line in _extract_clean_lines(section["text_redacted"], section["label"]):
+            lower = line.lower()
+            is_cert = default_cert or any(
+                token in lower for token in ("证书", "认证", "资质", "cet", "英语六级", "英语四级", "计算机等级")
+            )
+            if "获奖" in line or "奖项" in line or "奖学金" in line:
+                is_cert = False
+            sid = section["section_id"]
+            year_m = _YEAR_RE.search(line)
+            year = year_m.group(0) if year_m else ""
+            name = _BULLET_RE.sub("", line).strip()
+            name = re.sub(r"^(?:获奖|奖项|证书|认证|资质)[:：]\s*", "", name).strip()
+            if not name:
+                continue
+            evidence: list[dict[str, Any]] = []
+            _add_field_ev(evidence, "name", line, sid)
+            if year:
+                _add_field_ev(evidence, "year", line, sid)
+            item = {"name": name, "issuer": "", "year": year, "evidence": evidence}
+            (certs if is_cert else awards).append(item)
+    return (
+        {"present": bool(awards), "items": awards},
+        {"present": bool(certs), "items": certs},
+    )
+
+
+def _extract_self_eval(section: dict[str, Any]) -> dict[str, Any]:
+    sid = section["section_id"]
+    lines = _extract_clean_lines(section["text_redacted"], section["label"])
+    if not lines:
+        return {"present": False, "text": "", "evidence": []}
+    text = "\n".join(lines)
+    evidence: list[dict[str, Any]] = []
+    for line in lines[:10]:
+        _add_field_ev(evidence, "text", line, sid)
+    return {"present": True, "text": text, "evidence": evidence}
+
+
+def _resume_extract(inp: dict[str, Any]) -> dict[str, Any]:
+    """按输入 sections 确定性生成 resume-template-v1 JSON（不固定吐常量；支持负例标记）。"""
+    sections = _extract_sections(inp)
+    all_text = "\n".join(sec["text_redacted"] for sec in sections)
+    markers = {m for m in MOCK_NEG_EXTRACT_MARKERS if m in all_text}
+
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    for sec in sections:
+        by_category.setdefault(sec["category"], []).append(sec)
+
+    def _first_section(slot: str) -> dict[str, Any] | None:
+        items = by_category.get(_EXTRACT_SLOT_CATEGORIES[slot]) or []
+        return items[0] if items else None
+
+    empty_slot: dict[str, dict[str, Any]] = {
+        "basic_info": {"present": False, "items": []},
+        "education": {"present": False, "items": []},
+        "work_experience": {"present": False, "items": []},
+        "project_experience": {"present": False, "items": []},
+        "skills": {"present": False, "groups": []},
+        "open_source": {"present": False, "items": []},
+        "publications": {"present": False, "items": []},
+        "patents": {"present": False, "items": []},
+        "awards": {"present": False, "items": []},
+        "certifications": {"present": False, "items": []},
+        "self_evaluation": {"present": False, "text": "", "evidence": []},
+    }
+    bundle: dict[str, Any] = {
+        "schema_version": "resume-evidence-v1",
+        "template_version": "resume-template-v1",
+        **empty_slot,
+    }
+    if (sec := _first_section("basic_info")) is not None:
+        bundle["basic_info"] = _extract_basic(sec)
+    if (sec := _first_section("education")) is not None:
+        bundle["education"] = _extract_education(sec)
+    if (sec := _first_section("work_experience")) is not None:
+        bundle["work_experience"] = _extract_experience(sec, project=False)
+    if (sec := _first_section("project_experience")) is not None:
+        bundle["project_experience"] = _extract_experience(sec, project=True)
+    if (sec := _first_section("skills")) is not None:
+        bundle["skills"] = _extract_skills(sec)
+    if (sec := _first_section("open_source")) is not None:
+        bundle["open_source"] = _extract_open_source(sec)
+    pub_sections = by_category.get("publications_patents") or []
+    if pub_sections:
+        bundle["publications"], bundle["patents"] = _extract_publications_patents(pub_sections)
+    award_sections = by_category.get("awards_certifications") or []
+    if award_sections:
+        bundle["awards"], bundle["certifications"] = _extract_awards_certifications(award_sections)
+    if (sec := _first_section("self_evaluation")) is not None:
+        bundle["self_evaluation"] = _extract_self_eval(sec)
+
+    # 语言识别：任一段章节含 CJK 视为中文
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", all_text))
+    missing_slots = [
+        slot
+        for slot in (
+            "basic_info",
+            "education",
+            "work_experience",
+            "project_experience",
+            "skills",
+            "open_source",
+            "publications",
+            "patents",
+            "awards",
+            "certifications",
+            "self_evaluation",
+        )
+        if not by_category.get(_EXTRACT_SLOT_CATEGORIES[slot])
+    ]
+    bundle["extra_sections"] = []
+    bundle["extraction_meta"] = {
+        "language": "zh-CN" if has_cjk else "en",
+        "missing_sections": missing_slots,
+        "warnings": [],
+        "confidence": 0.8,
+    }
+
+    # ---- 负例构造（只用于测试校验链路，正常简历不会触发） ----
+    if "MOCK_NEG_EXTRACT_BAD_SCHEMA" in markers:
+        bundle["job_fit"] = {"score": 99}  # 未知顶层键 → 领域模型 extra=forbid 拒绝
+    if "MOCK_NEG_EXTRACT_MISSING_SLOT" in markers:
+        bundle.pop("skills", None)
+    if "MOCK_NEG_EXTRACT_EXTRA_SECTIONS" in markers:
+        bundle["extra_sections"] = [
+            {"label": "注入章节", "text": "LLM 自造未归类章节", "section_id": sections[0]["section_id"] if sections else "sec-xx"}
+        ]
+    if "MOCK_NEG_EXTRACT_BAD_FIELD" in markers:
+        for slot in ("education", "work_experience", "project_experience", "skills", "open_source", "self_evaluation"):
+            obj = bundle.get(slot)
+            if not isinstance(obj, dict):
+                continue
+            ev_lists: list[list[dict[str, Any]]] = []
+            if slot == "self_evaluation":
+                ev_lists.append(obj.get("evidence") or [])
+            elif slot == "skills":
+                ev_lists.extend([g.get("evidence") or [] for g in obj.get("groups") or [] if isinstance(g, dict)])
+            else:
+                ev_lists.extend([it.get("evidence") or [] for it in obj.get("items") or [] if isinstance(it, dict)])
+            done = False
+            for ev_list in ev_lists:
+                if ev_list:
+                    ev_list[0]["field"] = "not_allowed_field"
+                    done = True
+                    break
+            if done:
+                break
+    if "MOCK_NEG_EXTRACT_BAD_QUOTE" in markers:
+        done = False
+        for slot in ("education", "work_experience", "project_experience", "skills", "open_source", "self_evaluation"):
+            obj = bundle.get(slot)
+            if not isinstance(obj, dict):
+                continue
+            if slot == "self_evaluation" and obj.get("evidence"):
+                obj["evidence"][0]["quote"] = "完全不存在的量子推荐经历"
+                done = True
+            elif slot == "skills" and obj.get("groups") and obj["groups"][0].get("evidence"):
+                obj["groups"][0]["evidence"][0]["quote"] = "完全不存在的量子推荐经历"
+                done = True
+            elif obj.get("items") and obj["items"][0].get("evidence"):
+                obj["items"][0]["evidence"][0]["quote"] = "完全不存在的量子推荐经历"
+                done = True
+            if done:
+                break
+    if "MOCK_NEG_EXTRACT_CROSS_SECTION" in markers:
+        # 将首条证据指向一个不同的现有 section_id（引文不跨节 → 回验必须丢弃）
+        other_id = next(
+            (s["section_id"] for s in sections if s["section_id"] != (sections[0]["section_id"] if sections else "")),
+            "sec-cross-missing",
+        )
+        target_id = sections[0]["section_id"] if sections else "sec-cross-missing"
+        done = False
+        for slot in ("education", "work_experience", "project_experience", "skills", "open_source", "self_evaluation"):
+            obj = bundle.get(slot)
+            if not isinstance(obj, dict):
+                continue
+            if slot == "self_evaluation" and obj.get("evidence"):
+                obj["evidence"][0]["section_id"] = other_id
+                obj["evidence"][0]["quote"] = obj["evidence"][0]["quote"]
+                done = True
+            elif slot == "skills" and obj.get("groups") and obj["groups"][0].get("evidence"):
+                obj["groups"][0]["evidence"][0]["section_id"] = other_id
+                done = True
+            elif obj.get("items") and obj["items"][0].get("evidence"):
+                obj["items"][0]["evidence"][0]["section_id"] = other_id
+                done = True
+            if done:
+                break
+        _ = target_id
+    return bundle
+
+
 def respond(purpose: str, inp: dict[str, Any]) -> dict[str, Any]:
+    if purpose == "resume_extract":
+        return _resume_extract(inp)
     if purpose == "extract_profile":
         return _extract_profile(inp)
     if purpose == "match_scores":

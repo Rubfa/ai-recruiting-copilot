@@ -33,9 +33,16 @@ from app.domain.models import (
     QuestionSet,
     Skills,
 )
+from app.domain.resume_evidence import ResumeEvidenceValidationError
 from app.services.ingest import parse_file, parse_text_document
 from app.services.matching import verify_evidence
 from app.services.pii import build_llm_redacted_text
+from app.services.resume_evidence import (
+    build_resume_extraction_input,
+    extract_and_validate,
+    load_resume_template,
+    split_resume_for_extraction,
+)
 from app.services.validators import compute_coverage, compute_question_set_hash
 from app.skills.base import (
     SkillContext,
@@ -58,6 +65,8 @@ from app.skills.manifest import (
 # --------------------------------------------------------------------------- #
 _PROMPT_LOADER = PromptLoader()
 logger = logging.getLogger(__name__)
+# 证据 v2 抽取器版本（写入 bundle.extractor_version 与审计元数据；模板版本单独记录）
+RESUME_EXTRACTOR_VERSION = "resume-extract@1.0.0"
 
 
 def _render_prompt(
@@ -524,6 +533,75 @@ async def _extract_profile(payload: dict[str, Any], ctx: SkillContext) -> SkillO
     )
 
 
+async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
+    """证据 v2 简历证据抽取：脱敏章节切片 → LLM 模板 JSON → 确定性回验/目录构建。
+
+    - LLM 输入只有 doc_id + sections（脱敏切片）+ template_schema，不传整篇原文/job/offset；
+    - 回验在声明的 section 内双视图定位并映射回原文偏移，禁止全文 find；
+    - schema/覆盖错误显式抛 ResumeEvidenceValidationError 对应 SkillExecutionError；
+      单条 quote 无法回验由服务层丢弃并计数（不吞结构错误）。
+    """
+    parsed_text = payload.get("parsed_text")
+    doc_id = _clean_str(payload.get("doc_id"), 80)
+    if not isinstance(parsed_text, str):
+        raise SkillExecutionError("INVALID_INPUT", "resume-extract 需要 parsed_text 字符串")
+    if not doc_id:
+        raise SkillExecutionError("INVALID_INPUT", "resume-extract 需要 doc_id")
+    injection_hits = [str(h) for h in (payload.get("injection_hits") or [])]
+    redacted_text = _llm_redacted_view(payload, parsed_text)
+    try:
+        sections = split_resume_for_extraction(
+            parsed_text, redacted_text, taxonomy=ctx.bundle.taxonomy
+        )
+    except Exception as exc:  # noqa: BLE001 - taxonomy/切分异常 fail-closed
+        raise SkillExecutionError(
+            "RESUME_SECTION_SPLIT_FAILED", f"章节切分失败: {exc}", retryable=False
+        ) from exc
+    template = load_resume_template()
+    llm_input = build_resume_extraction_input(doc_id, sections, template)
+    rendered = _render_prompt(
+        "resume-extract",
+        {
+            "doc_id": doc_id,
+            "sections": llm_input["sections"],
+            "template_schema": llm_input["template_schema"],
+        },
+        ctx,
+    )
+    raw, tokens, model = await call_llm_json(
+        ctx,
+        purpose="resume_extract",
+        system_prompt=rendered.system,
+        user_prompt=rendered.user,
+        input_data=llm_input,
+    )
+    try:
+        result = extract_and_validate(
+            raw,
+            doc_id=doc_id,
+            parsed_text=parsed_text,
+            llm_redacted_text=redacted_text,
+            sections=sections,
+            extractor_version=RESUME_EXTRACTOR_VERSION,
+            # 运行时快照 versions 以配置项逻辑键为键且值为条目版本号；taxonomy 语义版本以 YAML 为准
+            taxonomy_version=str((ctx.bundle.taxonomy or {}).get("version", "")),
+            taxonomy_hash=str(
+                (ctx.bundle.raw_sha256 or {}).get("rubrics/resume_taxonomy.yaml", "")
+            ),
+        )
+    except ResumeEvidenceValidationError as exc:
+        raise SkillExecutionError(exc.code, exc.message, retryable=False) from exc
+    catalog = result["evidence_catalog"]
+    return SkillOutcome(
+        data=result,
+        evidence_refs=[str(item["evidence_id"]) for item in catalog],
+        tokens=tokens,
+        model=model,
+        prompt_version=rendered.prompt_version,
+        prompt_hash=rendered.prompt_hash,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 3) match-score / repair-evidence 共用：把 LLM 原始维度归一为合法 DimensionScore
 # --------------------------------------------------------------------------- #
@@ -963,6 +1041,7 @@ def manifest_to_spec(manifest: SkillManifest, handler: SkillHandler) -> SkillSpe
         scenario=manifest.scenario,
         input_schema=manifest.input_schema,
         output_schema=manifest.output_schema,
+        asset_sha256=manifest.asset_sha256,
     )
 
 

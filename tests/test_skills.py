@@ -116,6 +116,7 @@ async def test_registry_lists_scenario1_skills(registry):
         "blue-team-review",
         "question-gen",
         "supplement-questions",
+        "resume-extract",
     ]
     assert registry.get("ingest-parse").deterministic is True
     assert registry.get("ingest-parse") in [registry._skills["ingest-parse"]]  # noqa: SLF001

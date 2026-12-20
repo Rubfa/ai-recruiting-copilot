@@ -302,6 +302,192 @@ def _verify_and_downgrade(
     return dims
 
 
+def _catalog_match_for_span(span: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """为最终回验 span 找包含它的最小 catalog 条目（区间在原文/脱敏等长视图下一致）。"""
+    try:
+        start = int(span.get("char_start"))
+        end = int(span.get("char_end"))
+    except (TypeError, ValueError):
+        return None
+    best: dict[str, Any] | None = None
+    best_len = 1 << 60
+    for c in catalog:
+        try:
+            cs, ce = int(c.get("char_start")), int(c.get("char_end"))
+        except (TypeError, ValueError):
+            continue
+        if cs <= start and end <= ce and (ce - cs) < best_len:
+            best, best_len = c, ce - cs
+    return best
+
+
+def _resume_report_metadata(
+    state: ScreeningState,
+    dims_raw: list[dict[str, Any]],
+    profile_spans: list[dict[str, Any]],
+    gate_span: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """构造证据 v2 的 MatchReport 加法元数据（不改变既有字段语义）。"""
+    ev = state.get("resume_evidence_bundle") or {}
+    meta = state.get("resume_evidence_meta") or ev.get("evidence_meta") or {}
+    coverage = ev.get("section_coverage") or {}
+    catalog = [c for c in (ev.get("evidence_catalog") or []) if isinstance(c, dict)]
+
+    evidence_map: dict[str, dict[str, Any]] = {}
+    for c in catalog:
+        eid = str(c.get("evidence_id") or "")
+        if not eid:
+            continue
+        evidence_map[eid] = {
+            "section_id": str(c.get("section_id") or ""),
+            "section_label": str(c.get("section_label") or ""),
+            "slot": str(c.get("slot") or ""),
+            "field": str(c.get("field_in_item") or c.get("field") or ""),
+        }
+
+    dimension_evidence_ids: dict[str, list[str]] = {}
+    catalog_dimension_map: list[dict[str, Any]] = []
+    dim_spans: list[tuple[str, dict[str, Any]]] = []
+    coverage_sections = [
+        s for s in (coverage.get("sections") or []) if isinstance(s, dict)
+    ]
+    _category_to_slot = {
+        "basic_info": "basic_info",
+        "education": "education",
+        "work_experience": "work_experience",
+        "project_experience": "project_experience",
+        "skills": "skills",
+        "open_source": "open_source",
+        "publications_patents": "publications",
+        "awards_certifications": "awards",
+        "self_evaluation": "self_evaluation",
+    }
+
+    def _fallback_annotation(span: dict[str, Any]) -> dict[str, Any]:
+        """未落入某个 catalog 证据条目的最终 span：按覆盖章节范围补最小来源注解。
+
+        典型场景：评分维度引用了章节标题或摘要行，它不是任何槽位字段证据，但仍是
+        最终 report.evidence_refs 的有效引用；evidence_map 仍为其提供 section 定位，
+        slot/field 留空以免伪造槽位字段来源。
+        """
+        try:
+            start = int(span.get("char_start"))
+            end = int(span.get("char_end"))
+        except (TypeError, ValueError):
+            return {"section_id": "", "section_label": "", "slot": "", "field": ""}
+        best: dict[str, Any] | None = None
+        best_len = 1 << 60
+        for sec in coverage_sections:
+            try:
+                cs, ce = int(sec.get("char_start")), int(sec.get("char_end"))
+            except (TypeError, ValueError):
+                continue
+            if cs <= start and end <= ce and (ce - cs) < best_len:
+                best, best_len = sec, ce - cs
+        if best is None:
+            return {"section_id": "", "section_label": "", "slot": "", "field": ""}
+        category = best.get("category")
+        return {
+            "section_id": str(best.get("section_id") or ""),
+            "section_label": str(best.get("label") or ""),
+            "slot": _category_to_slot.get(str(category), "") if category else "",
+            "field": "",
+        }
+
+    for d in dims_raw or []:
+        dim_id = str(d.get("id") or "")
+        span = d.get("span") if isinstance(d.get("span"), dict) else None
+        if not dim_id or not span:
+            continue
+        eid = str(span.get("evidence_id") or "")
+        if not eid:
+            continue
+        dimension_evidence_ids[dim_id] = [eid]
+        dim_spans.append((dim_id, span))
+        c = _catalog_match_for_span(span, catalog)
+        if c is not None:
+            annotation = {
+                "section_id": str(c.get("section_id") or ""),
+                "section_label": str(c.get("section_label") or ""),
+                "slot": str(c.get("slot") or ""),
+                "field": str(c.get("field_in_item") or c.get("field") or ""),
+            }
+            evidence_map.setdefault(eid, annotation)
+            catalog_dimension_map.append(
+                {
+                    "dimension_id": dim_id,
+                    "dimension_evidence_id": eid,
+                    "catalog_evidence_id": str(c.get("evidence_id") or ""),
+                    **annotation,
+                }
+            )
+        else:
+            # 未匹配到槽位证据条目的最终引用（例如引用章节标题）也写入 evidence_map，
+            # 保证 report.evidence_refs 中每个最终 evidence_id 都有来源定位（slot/field 可为空）。
+            evidence_map.setdefault(eid, _fallback_annotation(span))
+
+    # 画像/学历门槛最终引用 span 若落在某个 catalog 条目内，也补上来源标注（仅报告元数据）
+    for span in [*(profile_spans or []), *([gate_span] if gate_span else [])]:
+        if not isinstance(span, dict):
+            continue
+        eid = str(span.get("evidence_id") or "")
+        if not eid or eid in evidence_map:
+            continue
+        c = _catalog_match_for_span(span, catalog)
+        if c is not None:
+            evidence_map[eid] = {
+                "section_id": str(c.get("section_id") or ""),
+                "section_label": str(c.get("section_label") or ""),
+                "slot": str(c.get("slot") or ""),
+                "field": str(c.get("field_in_item") or c.get("field") or ""),
+            }
+        else:
+            evidence_map[eid] = _fallback_annotation(span)
+
+    return {
+        "resume_schema_version": str(meta.get("schema_version") or ""),
+        "resume_template_version": str(meta.get("template_version") or ""),
+        "resume_extractor_version": str(meta.get("extractor_version") or ""),
+        "resume_taxonomy_version": str(meta.get("taxonomy_version") or ""),
+        "resume_taxonomy_hash": str(meta.get("taxonomy_hash") or ""),
+        "resume_template_hash": str(meta.get("template_sha256") or ""),
+        "section_coverage": dict(coverage) if isinstance(coverage, dict) else {},
+        "evidence_verified_count": int(meta.get("evidence_verified_count") or 0),
+        "evidence_unverified_count": int(meta.get("evidence_unverified_count") or 0),
+        "dimension_evidence_ids": dimension_evidence_ids,
+        "evidence_map": evidence_map,
+        "catalog_dimension_map": catalog_dimension_map,
+    }
+
+
+def _final_referenced_spans(state: ScreeningState, report: dict[str, Any]) -> list[dict[str, Any]]:
+    """只返回最终报告 evidence_refs 引用的 span（dims + gate + 白名单内 profile span）。"""
+    doc_id = str(state.get("resume_doc_id") or f"resume:{state.get('application_id', 'app')}")
+    spans_by_id: dict[str, dict[str, Any]] = {}
+
+    def _add(span: Any) -> None:
+        if not isinstance(span, dict):
+            return
+        eid = str(span.get("evidence_id") or "")
+        if not eid or eid in spans_by_id:
+            return
+        item = dict(span)
+        item["doc_id"] = str(item.get("doc_id") or doc_id)
+        item["field"] = str(item.get("field") or "resume")
+        spans_by_id[eid] = item
+
+    for sp in (state.get("profile") or {}).get("source_spans") or []:
+        _add(sp)
+    gate_span = (state.get("hard_gate") or {}).get("span")
+    if isinstance(gate_span, dict):
+        _add(gate_span)
+    for d in state.get("dimensions") or []:
+        if isinstance(d, dict) and isinstance(d.get("span"), dict):
+            _add(d["span"])
+    refs = [str(r) for r in (report.get("evidence_refs") or [])]
+    return [spans_by_id[r] for r in refs if r in spans_by_id]
+
+
 def _aggregate_state(
     deps: EngineDeps,
     state: ScreeningState,
@@ -343,6 +529,16 @@ def _aggregate_state(
     report.flags = flags
     if "prompt_injection_detected" in flags:
         report.injection_hits = injection_hits
+    # 证据 v2 加法元数据（catalog↔dim 映射、章节覆盖、版本/哈希）；旧报告字段不动
+    profile_spans = list((state.get("profile") or {}).get("source_spans") or [])
+    resume_meta = _resume_report_metadata(
+        state,
+        raw_dims,
+        profile_spans,
+        gate.span.model_dump(mode="json") if gate.span is not None else None,
+    )
+    for _k, _v in resume_meta.items():
+        setattr(report, _k, _v)
 
     required_gaps: list[str] = []
     gap_texts: dict[str, str] = {}
@@ -557,6 +753,58 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
 
     # ---------------- match_draft 草拟 11 维匹配评分节点（LLM 初评） ----------------
     async def match_draft(state: ScreeningState) -> dict[str, Any]:
+        # S2：先在 match_draft 开头确定性章节切分 + resume-extract（不新增图节点）
+        # 输入仅 doc_id + 脱敏章节切片 + 模板 schema + 隔离标记；绝不传整篇原文/job
+        app = state.get("application_id", "")
+        doc_id = str(state.get("resume_doc_id") or f"resume:{app}")
+        extract_payload = {
+            "doc_id": doc_id,
+            "parsed_text": state.get("parsed_text") or "",
+            "llm_redacted_text": state.get("llm_redacted_text") or "",
+            "injection_hits": list(state.get("injection_hits") or []),
+        }
+        extract_res = await registry.invoke(
+            "resume-extract", extract_payload, _ctx(deps, state, "match_draft")
+        )
+        if not extract_res.ok:
+            err = _skill_error_text(extract_res, "resume_extract_failed")
+            return {
+                "status": RunStatus.ERROR.value,
+                "error": err,
+                "dimensions": None,
+                "terminal_payload": {"error": err},
+                "resume_evidence_bundle": None,
+                "resume_section_meta": None,
+                "resume_evidence_meta": None,
+                "resume_extract_error": err,
+                "phase": "match",
+                "next_action": "match_draft",
+            }
+        extract_data = dict(extract_res.data or {})
+        if (
+            not isinstance(extract_data.get("bundle"), dict)
+            or not isinstance(extract_data.get("evidence_catalog"), list)
+            or not isinstance(extract_data.get("evidence_meta"), dict)
+        ):
+            err = "resume_extract_failed: resume-extract 返回结构不完整"
+            return {
+                "status": RunStatus.ERROR.value,
+                "error": err,
+                "dimensions": None,
+                "terminal_payload": {"error": err},
+                "resume_evidence_bundle": None,
+                "resume_section_meta": None,
+                "resume_evidence_meta": None,
+                "resume_extract_error": err,
+                "phase": "match",
+                "next_action": "match_draft",
+            }
+        extract_state: dict[str, Any] = {
+            "resume_evidence_bundle": extract_data,
+            "resume_section_meta": list(extract_data.get("sections_meta") or []),
+            "resume_evidence_meta": dict(extract_data.get("evidence_meta") or {}),
+            "resume_extract_error": None,
+        }
         # 组装初评输入：JD + 简历原文 + 脱敏文本 + 画像
         payload = {
             "job": state.get("job") or {},  # 职位描述（含 min_degree、must-have 等）
@@ -570,6 +818,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             # 初评失败：dimensions 置 None，后续条件边看到 error/None 直接送终点
             err = _skill_error_text(res, "match_failed")
             return {
+                **extract_state,
                 "status": RunStatus.ERROR.value,
                 "error": err,
                 "dimensions": None,  # 无评分结果
@@ -581,6 +830,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         dims = list((res.data or {}).get("dimensions") or [])
         # 正常路径：写回评分，并初始化“证据修复”计数器与待修清单
         return {
+            **extract_state,
             "dimensions": dims,  # 11 维评分（证据还未回验，下一节点查）
             "repair_attempts": 0,  # 证据修复次数从 0 开始（上限由配置控制）
             "repair_misses": [],  # 待修证据清单，初始为空
@@ -985,6 +1235,12 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         job_id = str((state.get("job") or {}).get("job_id") or "")
         resume_doc_id = str(state.get("resume_doc_id") or "")
         parent_run_id = str(state.get("parent_run_id") or "")
+        # S2：仅最终报告 evidence_refs 引用的 span 幂等落库（不新增表/列）
+        async def _save_report_evidence() -> None:
+            spans = _final_referenced_spans(state, report)
+            if spans:
+                await store.save_evidence_spans(spans)
+
         while True:
             # 组装的挂起视图：ok=False 时表示上一次 resume 非法，附带错误与已挂起轮数
             view = {**gate_base, "ok": err is None, "error": err, "pending_rounds": held_rounds}
@@ -1024,6 +1280,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     total=report.get("total"),
                     score_status=str(report.get("score_status") or ""),
                 )
+                await _save_report_evidence()
                 await store.upsert_run(
                     app, ver,
                     status=RunStatus.AWAITING_HR.value,  # 运行状态：等待 HR
@@ -1091,6 +1348,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                     job_id=str((state.get("job") or {}).get("job_id") or ""),
                     resume_doc_id=str(state.get("resume_doc_id") or ""),
                 )
+                await _save_report_evidence()
             except RunVersionConflictError as exc:
                 # 并发驳回导致版本号撞车：拒绝本次操作，保留现场供排查（不会覆盖别人的版本）
                 tp = {"error": str(exc), "code": "RUN_VERSION_CONFLICT", "decision_id": decision_id}
@@ -1144,6 +1402,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             total=report.get("total"),
             score_status=str(report.get("score_status") or ""),
         )
+        await _save_report_evidence()
         # 通过 / 淘汰：写决策反馈（待定不写；幂等键由 decision_id 派生）
         await _record_screening_feedback(
             store,

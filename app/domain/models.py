@@ -256,6 +256,19 @@ class MatchReport(BaseModel):
     mode: str = "mock"
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
     evidence_refs: list[str] = Field(default_factory=list)
+    # 证据 v2（S2）加法元数据：均有默认值，旧报告/旧断言保持兼容
+    resume_schema_version: str = ""
+    resume_template_version: str = ""
+    resume_extractor_version: str = ""
+    resume_taxonomy_version: str = ""
+    resume_taxonomy_hash: str = ""
+    resume_template_hash: str = ""
+    section_coverage: dict[str, Any] = Field(default_factory=dict)
+    evidence_verified_count: int = 0
+    evidence_unverified_count: int = 0
+    dimension_evidence_ids: dict[str, list[str]] = Field(default_factory=dict)
+    evidence_map: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    catalog_dimension_map: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("total")
@@ -428,6 +441,8 @@ class SkillMeta(BaseModel):
     mode: str = "mock"
     latency_ms: float = 0.0
     tokens: int = 0
+    # 证据 v2：代码资产（如简历模板 JSON）的 sha256，空表示该 skill 不使用代码资产
+    asset_sha256: str = ""
 
 
 class SkillResult(BaseModel):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -689,6 +690,57 @@ class BusinessStore:
             ),
         )
         await self._conn.commit()
+
+    @_serialized_write
+    async def save_evidence_spans(self, spans: list[Any]) -> int:
+        """幂等落库证据 span：仅最终报告引用 span 由调用方筛选传入。
+
+        INSERT OR IGNORE 命中 UNIQUE(doc_id, field, char_start, char_end) 或主键时忽略；
+        返回实际新增行数（rowcount 累加），不修改既有 evidence_id 格式。
+        evidence_spans.doc_id 对 documents 有外键约束：未登记文档（如引擎单测的合成
+        doc_id）的 span 跳过落库，避免把合成引用写成孤儿行或让 HR 决策 500。
+        """
+        inserted = 0
+        now = utc_now_iso()
+        known_docs: dict[str, bool] = {}
+        for span in spans or []:
+            if isinstance(span, dict):
+                get = span.get
+            else:
+                get = lambda key, _s=span: getattr(_s, key, None)  # noqa: E731
+            evidence_id = str(get("evidence_id") or "")
+            doc_id = str(get("doc_id") or "")
+            field = str(get("field") or "")
+            quote = str(get("quote") or "")
+            if not (evidence_id and doc_id and field and quote.strip()):
+                continue
+            if doc_id not in known_docs:
+                cur_doc = await self._conn.execute(
+                    "SELECT 1 FROM documents WHERE doc_id=?", (doc_id,)
+                )
+                known_docs[doc_id] = await cur_doc.fetchone() is not None
+            if not known_docs[doc_id]:
+                continue
+            try:
+                char_start = int(get("char_start"))
+                char_end = int(get("char_end"))
+            except (TypeError, ValueError):
+                continue
+            if char_start < 0 or char_end <= char_start:
+                continue
+            sha = str(get("sha256") or "") or hashlib.sha256(quote.encode("utf-8")).hexdigest()
+            if len(sha) != 64:
+                sha = hashlib.sha256(quote.encode("utf-8")).hexdigest()
+            cur = await self._conn.execute(
+                """INSERT OR IGNORE INTO evidence_spans
+                (evidence_id, doc_id, field, quote, char_start, char_end, sha256, created_at)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (evidence_id, doc_id, field, quote, char_start, char_end, sha, now),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                inserted += cur.rowcount
+        await self._conn.commit()
+        return inserted
 
     async def get_match_report(
         self, application_id: str, run_version: int, rerun_count: int | None = None

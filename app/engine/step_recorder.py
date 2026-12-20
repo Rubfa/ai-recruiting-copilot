@@ -314,6 +314,7 @@ def _summarize_result(result: Any) -> dict[str, Any]:
         summary["validation_errors"] = [_redact_short(v, 200) for v in list(verrs)[:6]]
     report = result.get("match_report")
     if isinstance(report, dict):
+        coverage = report.get("section_coverage") if isinstance(report.get("section_coverage"), dict) else {}
         summary["match_report"] = {
             "total": report.get("total"),
             "base_100": report.get("base_100"),
@@ -322,8 +323,39 @@ def _summarize_result(result: Any) -> dict[str, Any]:
             "prompt_version": report.get("prompt_version", ""),
             "prompt_hash": report.get("prompt_hash", ""),
             "model": report.get("model", ""),
-            "mode": report.get("mode", ""),
+            "mode": str(report.get("mode") or ""),
             "dimensions_count": len(report.get("dimensions") or []),
+            # 证据 v2 白名单元数据：仅版本/哈希/计数，不含 items/quote/原文/PII
+            "resume_schema_version": str(report.get("resume_schema_version") or ""),
+            "resume_template_version": str(report.get("resume_template_version") or ""),
+            "resume_extractor_version": str(report.get("resume_extractor_version") or ""),
+            "resume_taxonomy_version": str(report.get("resume_taxonomy_version") or ""),
+            "resume_taxonomy_hash": str(report.get("resume_taxonomy_hash") or ""),
+            "resume_template_hash": str(report.get("resume_template_hash") or ""),
+            "section_count": int(coverage.get("section_count") or 0),
+            "extra_section_count": int(coverage.get("extra_section_count") or 0),
+            "evidence_verified_count": int(report.get("evidence_verified_count") or 0),
+            "evidence_unverified_count": int(report.get("evidence_unverified_count") or 0),
+            "repair_attempts": int(result.get("repair_attempts", report.get("repair_attempts") or 0) or 0),
+        }
+    ev_meta = result.get("resume_evidence_meta")
+    if isinstance(ev_meta, dict):
+        unverified = ev_meta.get("unverified_by_reason") if isinstance(ev_meta.get("unverified_by_reason"), dict) else {}
+        summary["resume_evidence"] = {
+            "schema_version": str(ev_meta.get("schema_version") or ""),
+            "template_version": str(ev_meta.get("template_version") or ""),
+            "extractor_version": str(ev_meta.get("extractor_version") or ""),
+            "taxonomy_version": str(ev_meta.get("taxonomy_version") or ""),
+            "taxonomy_hash": str(ev_meta.get("taxonomy_hash") or ""),
+            "template_sha256": str(ev_meta.get("template_sha256") or ""),
+            "section_count": int(ev_meta.get("section_count") or 0),
+            "extra_section_count": int(ev_meta.get("extra_section_count") or 0),
+            "evidence_verified_count": int(ev_meta.get("evidence_verified_count") or 0),
+            "evidence_unverified_count": int(ev_meta.get("evidence_unverified_count") or 0),
+            "unverified_by_reason": {str(k): int(v) for k, v in unverified.items()},
+            "coverage_ok": bool(ev_meta.get("coverage_ok")),
+            "total_chars": int(ev_meta.get("total_chars") or 0),
+            "covered_chars": int(ev_meta.get("covered_chars") or 0),
         }
     qs = result.get("question_set")
     if isinstance(qs, dict):
@@ -359,6 +391,7 @@ def _summarize_skills(audit: list[dict[str, Any]] | None) -> list[dict[str, Any]
                 "mode": str(meta.get("mode") or ""),
                 "tokens": int(meta.get("tokens") or 0),
                 "latency_ms": float(meta.get("latency_ms") or 0.0),
+                "asset_sha256": str(meta.get("asset_sha256") or ""),
             }
         )
     return out
