@@ -36,6 +36,7 @@ class SkillExecutionError(Exception):
         model: str = "",
         prompt_version: str = "",
         prompt_hash: str = "",
+        audit: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -45,6 +46,8 @@ class SkillExecutionError(Exception):
         self.model = str(model or "")
         self.prompt_version = str(prompt_version or "")
         self.prompt_hash = str(prompt_hash or "")
+        # 失败路径的安全审计附加数据（如重试计数/脱敏摘要），随 SkillError 返回给上层记录
+        self.audit = dict(audit or {})
 
 
 @dataclass
@@ -286,7 +289,12 @@ class SkillRegistry:
         except SkillExecutionError as exc:
             return _fail(
                 spec,
-                SkillError(code=exc.code, message=exc.message, retryable=exc.retryable),
+                SkillError(
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                    audit=exc.audit,
+                ),
                 model=exc.model,
                 tokens=exc.tokens,
                 pv=exc.prompt_version,

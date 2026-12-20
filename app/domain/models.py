@@ -433,6 +433,9 @@ class SkillError(BaseModel):
     code: str
     message: str
     retryable: bool = False
+    # 服务端审计附加数据（如失败路径重试计数/脱敏摘要）；只允许安全计数、错误码与脱敏 loc+reason，
+    # 禁止写入原文/quote/PII；默认空字典保持既有错误信封兼容。
+    audit: dict[str, Any] = Field(default_factory=dict)
 
 
 class SkillMeta(BaseModel):

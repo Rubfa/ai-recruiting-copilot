@@ -292,15 +292,71 @@ _DEGREE_KW_RANKS: tuple[tuple[str, int], ...] = (
     ("高中", 1),
 )
 
+# 英文/缩写学历关键词：使用 ASCII 字母边界 + 语境约束，避免 "master data"、"associate professor"、
+# "database" 等非学历场景误命中；统一大小写不敏感匹配（英文引文不区分大小写）。
+_DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    # 博士：doctor/doctorate/doctoral、PhD/Ph.D.、DPhil/D.Phil.、EdD/Ed.D.
+    (re.compile(r"(?<![A-Za-z])doctor(?:ate|al)?(?![A-Za-z])", re.IGNORECASE), 5),
+    (re.compile(r"(?<![A-Za-z])p\.?\s?h\.?\s?d\.?(?![A-Za-z])", re.IGNORECASE), 5),
+    (re.compile(r"(?<![A-Za-z])d\.?\s?phil\.?(?![A-Za-z])", re.IGNORECASE), 5),
+    (re.compile(r"(?<![A-Za-z])e\.?\s?d\.?\s?d\.?(?![A-Za-z])", re.IGNORECASE), 5),
+    # 硕士：Master 仅在学历语境命中（Master's / Master of/in / Master(s) degree），
+    # 排除 "Master data"、"master branch" 等非学历用法；MSc/MSc./MA/MBA/MPhil/MEng 等缩写
+    (
+        re.compile(
+            r"(?<![A-Za-z])master(?:['’]s)?(?:\s+(?:degree|in)\b|\s+of\s+(?:science|arts|engineering|business\s+administration|laws|education|public\s+health|public\s+policy|public\s+administration|finance|accounting|computer\s+science|data\s+science|information\s+technology|fine\s+arts|music|architecture|nursing|social\s+work|research|philosophy|mathematics|economics|statistics|management|marketing)\b|\s*(?:,|，|$))",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (re.compile(r"(?<![A-Za-z])m\.?\s?sc\.?(?![A-Za-z])", re.IGNORECASE), 4),
+    (re.compile(r"(?<![A-Za-z])mba(?![A-Za-z])", re.IGNORECASE), 4),
+    (re.compile(r"(?<![A-Za-z])m\.?\s?phil\.?(?![A-Za-z])", re.IGNORECASE), 4),
+    (re.compile(r"(?<![A-Za-z])m\.?\s?eng\.?(?![A-Za-z])", re.IGNORECASE), 4),
+    (re.compile(r"(?<![A-Za-z])m\.\s?a\.?(?![A-Za-z])", re.IGNORECASE), 4),
+    # 裸 "MA" 排除 "Ms." 人名敬称（后面紧跟句点时不命中）；美式州名缩写（如 "Boston, MA"）在
+    # _degree_quote_matches 中先由 _US_STATE_MA_RE 剔除，避免把州名误算成硕士、或把本科引文抬成硕士。
+    (re.compile(r"(?<![A-Za-z])ma(?![A-Za-z])(?!\.)", re.IGNORECASE), 4),
+    # 美式硕士缩写：M.S./M.S/M. S. 必须带 "M" 后的句点（排除无句点的 "MS Office"）；
+    # 无句点的 "MS" 仅在学历语境（MS in / MS degree）命中，避免误伤 "MS Office" 等
+    (re.compile(r"(?<![A-Za-z])m\.\s?s\.?(?![A-Za-z])", re.IGNORECASE), 4),
+    (re.compile(r"(?<![A-Za-z])ms\s+(?:in|degree)\b", re.IGNORECASE), 4),
+    # 本科：Bachelor/Bachelor's/Bachelors、Baccalaureate、BSc/B.Sc.、BS/B.S.、BA/B.A.、BEng/B.Eng.、BBA
+    (re.compile(r"(?<![A-Za-z])bachelor(?:['’]?s)?(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])baccalaureate(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])b\.?\s?sc\.?(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])b\.?\s?eng\.?(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])bba(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])b\.\s?a\.?(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])b\.\s?s\.?(?![A-Za-z])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z])(?:bs|ba)(?![A-Za-z])(?!\.)", re.IGNORECASE), 3),
+    # 大专：Associate 仅在学历语境命中（Associate('s) degree / Associate of/in），排除 "associate professor"
+    (re.compile(r"(?<![A-Za-z])associate(?:['’]?s)?\s+(?:degree|of|in)\b", re.IGNORECASE), 2),
+    # 高中：High School / Senior High School
+    (re.compile(r"(?<![A-Za-z])high\s+school(?![A-Za-z])", re.IGNORECASE), 1),
+)
+
+
+# 美式简历里 ", MA" 常表示马萨诸塞州（如 "Boston, MA"、"Cambridge, MA 02139"），不是学位 MA；
+# 仅匹配大写 MA 紧跟英文逗号的形式（"M.A." 带句点、", ma" 小写均不受影响）。
+_US_STATE_MA_RE = re.compile(r",\s*MA\b")
+
 
 def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
-    """学位字段语义绑定：quote 中出现的最高学历关键词必须与 LLM 声称的等级一致（防跨字段引用）。"""
+    """学位字段语义绑定：quote 中出现的最高学历关键词必须与 LLM 声称的等级一致（防跨字段引用）。
+
+    支持中文关键词、英文全称及常见缩写；英文按 ASCII 词边界与学历语境匹配，避免子串误命中。
+    """
     from app.domain.enums import degree_rank
 
     expected = degree_rank(degree)
-    if expected is None:
+    if expected is None or not isinstance(quote, str) or not quote:
         return False
     ranks = [r for kw, r in _DEGREE_KW_RANKS if kw in quote]
+    # 英文引文先剔除 ", MA" 形式的美式州名缩写（马萨诸塞州），防止州名被当成 MA（硕士）：
+    # 例如 "BS Computer Science, Boston, MA" 仍按本科判定，而不会被抬成硕士导致等级不匹配。
+    en_quote = _US_STATE_MA_RE.sub("", quote)
+    ranks.extend(rank for pattern, rank in _DEGREE_EN_PATTERNS if pattern.search(en_quote))
     return bool(ranks) and max(ranks) == expected
 
 
@@ -548,6 +604,9 @@ async def _extract_profile(payload: dict[str, Any], ctx: SkillContext) -> SkillO
 async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
     """证据 v2 简历证据抽取：脱敏章节切片 → LLM 模板 JSON → 确定性回验/目录构建。
 
+    - 失败路径同样保留最小重试审计（retry_count/错误码/脱敏 loc+reason 摘要），
+      通过 SkillError.audit 透传给图状态与 step_runs 白名单，不含原文/quote/PII；
+
     - LLM 输入只有 doc_id + sections（脱敏切片）+ template_schema，不传整篇原文/job/offset；
     - 回验在声明的 section 内双视图定位并映射回原文偏移，禁止全文 find；
     - schema/覆盖错误显式抛 ResumeEvidenceValidationError 对应 SkillExecutionError；
@@ -590,6 +649,18 @@ async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOu
     retry_count = 0
     retry_error_code = ""
     retry_error_summary = ""
+
+    def _failure_audit() -> dict[str, Any]:
+        """失败态最小重试审计（仅计数/错误码/脱敏摘要，禁止写入原文或 PII）。"""
+        return {
+            "resume_evidence_meta": {
+                "failed": True,
+                "retry_count": int(retry_count),
+                "retry_error_code": str(retry_error_code or ""),
+                "retry_error_summary": str(retry_error_summary or ""),
+            }
+        }
+
     while True:
         attempt += 1
         user_prompt = rendered.user + retry_suffix
@@ -608,6 +679,7 @@ async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOu
             exc.model = exc.model or model
             exc.prompt_version = exc.prompt_version or rendered.prompt_version
             exc.prompt_hash = exc.prompt_hash or rendered.prompt_hash
+            exc.audit = {**exc.audit, **_failure_audit()}
             raise
         try:
             result = extract_and_validate(
@@ -656,6 +728,7 @@ async def _resume_extract(payload: dict[str, Any], ctx: SkillContext) -> SkillOu
                 model=model,
                 prompt_version=rendered.prompt_version,
                 prompt_hash=rendered.prompt_hash,
+                audit=_failure_audit(),
             ) from exc
     catalog = result["evidence_catalog"]
     return SkillOutcome(

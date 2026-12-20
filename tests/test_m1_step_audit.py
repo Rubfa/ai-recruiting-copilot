@@ -34,8 +34,10 @@ NODE_TEMPLATE = {
     "question_gen": "question-gen",
 }
 
-# S3 显式版本口径：match-score / repair-evidence 升级为 v0.2，其余 LLM 模板仍 v0.1。
+# S3 显式版本口径：match-score / repair-evidence 升级为 v0.2；候选-2 起 extract-profile 升级为 v0.2
+# （degree_quote 明确允许英文/缩写学历引文），其余 LLM 模板仍 v0.1。
 TEMPLATE_VERSION = {
+    "extract-profile": "v0.2",
     "match-score": "v0.2",
     "match-evidence-repair": "v0.2",
 }
@@ -471,7 +473,7 @@ async def test_prompt_version_mismatch_fails_closed_and_records_error(
         assert skills[0]["error_code"] == "PROMPT_VERSION_MISMATCH"
         # 模板版本不匹配：不得把其他版本的哈希冒充为本次执行哈希
         assert row["prompt_hash"] == ""
-        assert "v9.9" in row["error"] and "extract-profile@v0.1" in row["error"]
+        assert "v9.9" in row["error"] and "extract-profile@v0.2" in row["error"]
 
 
 OLD_STEP_RUNS_DDL = """

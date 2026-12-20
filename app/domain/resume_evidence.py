@@ -56,7 +56,8 @@ SLOT_NAMES: tuple[str, ...] = (
     "self_evaluation",
 )
 
-# 各槽位条目/分组中类型为 list[str] 的字段（与模板资产 field_types 保持单一真源对齐）。
+# 各槽位条目/分组中类型为 list[str] 的字段（字段类型声明由 resume-extract Prompt 与代码侧
+# field_types/array_field_rules 承载，冻结模板资产不写入类型规则；代码侧清单与 Prompt 声明保持一致）。
 # 服务端仅对这些字段做确定性无损归一：单字符串→单元素数组、可选字段 null→[]；
 # 对象/数字/混合数组原样交给 Pydantic strict 校验显式失败，绝不静默丢弃。
 SLOT_LIST_FIELDS: dict[str, tuple[str, ...]] = {

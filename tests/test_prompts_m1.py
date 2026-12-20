@@ -220,8 +220,9 @@ def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) ->
     tpl = loader.load(name)
     # F-07：question-supplement 升 v0.2（整份重出 + previous_questions）；
     # S3：match-score / match-evidence-repair 升 v0.2（仅输出 evidence_ids，后端回填主引用）；
-    # P0：resume-extract 升 v0.2（显式声明 list[str] 字段与空数组语义），其余模板 v0.1
-    if name in {"question-supplement", "match-score", "match-evidence-repair", "resume-extract"}:
+    # P0：resume-extract 升 v0.2（显式声明 list[str] 字段与空数组语义）；
+    # 候选-2：extract-profile 升 v0.2（degree_quote 明确允许英文/缩写学历关键词），其余模板 v0.1
+    if name in {"question-supplement", "match-score", "match-evidence-repair", "resume-extract", "extract-profile"}:
         expected_version = "v0.2"
     else:
         expected_version = "v0.1"
@@ -261,7 +262,7 @@ def test_template_has_front_matter_and_renders_real_chinese_prompt(name: str) ->
 
 def test_template_versions_and_changelog_are_exposed() -> None:
     loader = PromptLoader()
-    assert loader.prompt_version("extract-profile") == "extract-profile@v0.1"
+    assert loader.prompt_version("extract-profile") == "extract-profile@v0.2"
     assert loader.prompt_version("match-score") == "match-score@v0.2"
     assert loader.prompt_version("blue-team-review") == "blue-team-review@v0.1"
     assert loader.prompt_version("question-gen") == "question-gen@v0.1"

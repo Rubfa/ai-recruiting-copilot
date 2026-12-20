@@ -20,7 +20,8 @@ import pytest
 
 from app.api.app import _decode_run_row, _screening_view
 from app.core.error_summary import ERROR_HINTS, sanitize_schema_feedback, summarize_run_error
-from app.domain.enums import LLMMode
+from app.domain.enums import DegreeLevel, LLMMode
+from app.skills.scenario1 import _degree_quote_matches
 from app.domain.resume_evidence import (
     EXTRACTION_META_LIST_FIELDS,
     NON_EMPTY_LIST_FIELDS,
@@ -478,6 +479,42 @@ async def test_handler_second_schema_failure_raises_with_accumulated_tokens(bund
     assert "111" not in second_user and "333" not in second_user
 
 
+async def test_handler_second_schema_failure_carries_failure_retry_audit(bundle):
+    """P2-3：二次 schema 失败也必须保留失败态最小重试审计（计数/错误码/脱敏 loc+reason）。"""
+    bad1 = _base_raw()
+    bad1["work_experience"]["items"][0]["responsibilities"] = {"secret": "13800138000"}
+    bad2 = _base_raw()
+    bad2["education"]["items"][0]["highlights"] = 123
+    provider = ScriptedProvider([(bad1, 111), (bad2, 222)])
+    registry = build_registry()
+    res = await registry.invoke(
+        "resume-extract",
+        {"doc_id": "doc-p0-fail-audit", "parsed_text": RESUME_P0, "injection_hits": []},
+        _ctx(bundle, provider),
+    )
+    assert res.ok is False
+    assert res.error is not None and res.error.code == "RESUME_EVIDENCE_SCHEMA_INVALID"
+    assert len(provider.requests) == 2
+    assert res.meta.tokens == 333
+    audit = res.error.audit["resume_evidence_meta"]
+    assert audit["failed"] is True
+    assert audit["retry_count"] == 1
+    assert audit["retry_error_code"] == "RESUME_EVIDENCE_SCHEMA_INVALID"
+    summary = audit["retry_error_summary"]
+    assert "responsibilities" in summary
+    assert "13800138000" not in summary and "secret" not in summary
+    # 错误信封序列化保留 audit 字段，但不含原文/PII
+    dumped = json.dumps(res.error.model_dump(mode="json"), ensure_ascii=False)
+    assert "13800138000" not in dumped and "secret" not in dumped
+    # step_runs 白名单只收计数/错误码/脱敏摘要，失败态字段不泄漏到摘要
+    step = _summarize_result({"resume_evidence_meta": audit, "thread_id": "t-p0-fail"})
+    ev = step["resume_evidence"]
+    assert ev["retry_count"] == 1
+    assert ev["retry_error_code"] == "RESUME_EVIDENCE_SCHEMA_INVALID"
+    assert "13800138000" not in json.dumps(step, ensure_ascii=False)
+    assert "failed" not in ev
+
+
 async def test_handler_retry_only_for_schema_invalid_and_capped_once(bundle):
     registry = build_registry()
     # 1) 首次 extra_sections 属于业务拒绝，不重试
@@ -597,6 +634,102 @@ def test_summarize_run_error_only_outputs_code_and_fixed_hint():
         "resume_extract_failed:RESUME_EXTRACT_FAILED:" + ERROR_HINTS["RESUME_EXTRACT_FAILED"]
     )
     assert "13800138000" not in prefix_only
+    # P2-1：任意小写前缀一律不接受（仅白名单前缀可透出），未知前缀整体收敛 RUN_FAILED
+    for crafted in (
+        "foo:RESUME_EVIDENCE_SCHEMA_INVALID:13800138000 张三",
+        "arbitrary_prefix:LLM_BAD_JSON:secret",
+        "resume_extract_failed_extra:RESUME_EXTRACT_FAILED:secret",
+        "master:13800138000",
+    ):
+        out = summarize_run_error(crafted)
+        assert out == "RUN_FAILED:" + ERROR_HINTS["RUN_FAILED"]
+        assert "13800138000" not in out and "secret" not in out and "张三" not in out
+        assert not out.startswith(crafted.split(":", 1)[0] + ":")
+
+
+def test_degree_quote_matches_english_abbreviations_and_rejects_false_positives():
+    """P1-1：英文/缩写学历引文与 LLM 等级语义绑定；大小写不敏感、误匹配拒绝。"""
+    cases = [
+        (DegreeLevel.BACHELOR, "Bachelor of Science in Computer Science", True),
+        (DegreeLevel.BACHELOR, "BSc Computer Science, University of Glasgow", True),
+        (DegreeLevel.BACHELOR, "B.Sc. (Hons) Software Engineering", True),
+        (DegreeLevel.BACHELOR, "BS in Mathematics", True),
+        (DegreeLevel.BACHELOR, "BA English Literature", True),
+        (DegreeLevel.BACHELOR, "bachelor's degree", True),
+        (DegreeLevel.BACHELOR, "BS Computer Science, Boston, MA", True),
+        (DegreeLevel.BACHELOR, "Bachelor of Science, Cambridge, MA 02139", True),
+        (DegreeLevel.MASTER, "Master of Science in Data Science", True),
+        (DegreeLevel.MASTER, "MSc Computer Science", True),
+        (DegreeLevel.MASTER, "M.Sc. Artificial Intelligence", True),
+        (DegreeLevel.MASTER, "MA Digital Media", True),
+        (DegreeLevel.MASTER, "MS in Computer Science", True),
+        (DegreeLevel.MASTER, "M.S. Computer Science", True),
+        (DegreeLevel.MASTER, "2018-2020 MA Economics, Boston, MA", True),
+        (DegreeLevel.MASTER, "MBA", True),
+        (DegreeLevel.MASTER, "master's degree in Finance", True),
+        (DegreeLevel.DOCTORATE, "PhD in Computer Science", True),
+        (DegreeLevel.DOCTORATE, "Ph.D. Economics", True),
+        (DegreeLevel.DOCTORATE, "Doctor of Philosophy", True),
+        (DegreeLevel.DOCTORATE, "Doctorate in Engineering", True),
+        # 等级不匹配必须拒绝
+        (DegreeLevel.MASTER, "Bachelor of Science", False),
+        (DegreeLevel.BACHELOR, "MSc Computer Science", False),
+        (DegreeLevel.DOCTORATE, "MSc Computer Science", False),
+        # 非学历语境不得误命中
+        (DegreeLevel.MASTER, "Master data management and ETL pipelines", False),
+        (DegreeLevel.MASTER, "master branch ownership", False),
+        (DegreeLevel.MASTER, "Master of Ceremonies for campus event", False),
+        (DegreeLevel.BACHELOR, "associate professor at university", False),
+        (DegreeLevel.DOCTORATE, "postdoctoral researcher", False),
+        (DegreeLevel.BACHELOR, "database administration", False),
+        (DegreeLevel.BACHELOR, "Ms. Zhang's contact", False),
+        (DegreeLevel.MASTER, "Responsible for master data governance", False),
+        # 美式州名缩写 ", MA" 不是学位 MA：本科引文不得被抬成硕士，硕士声称也不得靠州名过关
+        (DegreeLevel.MASTER, "Bachelor of Science, Boston, MA", False),
+        (DegreeLevel.MASTER, "MS Office specialist", False),
+    ]
+    for degree, quote, expected in cases:
+        assert _degree_quote_matches(degree, quote) is expected, (degree, quote)
+
+
+async def test_extract_profile_accepts_english_msc_degree_quote(bundle):
+    """P1-1：LLM 输出 degree_level=硕士 + 英文 MSc 引文时不被强制降为 unknown。"""
+    resume_text = (
+        "## 教育背景\n"
+        "2018-2020 MSc Computer Science, University of Glasgow\n"
+        "\n## 工作经历\n"
+        "Software Engineer, Python backend, 2020-2024\n"
+    )
+    raw_profile = {
+        "name": "",
+        "contact": "",
+        "summary": "",
+        "degree_level": "硕士",
+        "degree_quote": "2018-2020 MSc Computer Science, University of Glasgow",
+        "major": "Computer Science",
+        "major_quote": "MSc Computer Science, University of Glasgow",
+        "years_of_experience": None,
+        "years_quote": "",
+        "skills": {"hard": ["Python"], "soft": []},
+        "skills_quote": "Software Engineer, Python backend, 2020-2024",
+        "certificates": [],
+        "publications": [],
+        "patents": [],
+        "open_source": [],
+    }
+    provider = ScriptedProvider([(raw_profile, 77)])
+    registry = build_registry()
+    res = await registry.invoke(
+        "extract-profile",
+        {"doc_id": "doc-degree-en", "parsed_text": resume_text, "injection_hits": []},
+        _ctx(bundle, provider),
+    )
+    assert res.ok, res.error
+    assert res.data["profile"]["degree_level"] == "master"
+    assert "degree_level" not in res.data["unverified_fields"]
+    assert any(s["field"] == "degree_level" for s in res.data["profile"]["source_spans"])
+    # 中文硕士引文同样保持命中（不回归）
+    assert _degree_quote_matches(DegreeLevel.MASTER, "硕士研究生") is True
 
 
 def test_sanitize_schema_feedback_strips_quoted_values_pii_and_truncates():

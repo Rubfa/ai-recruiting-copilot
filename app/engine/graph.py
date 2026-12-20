@@ -823,6 +823,12 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
         )
         if not extract_res.ok:
             err = _skill_error_text(extract_res, "resume_extract_failed")
+            # 失败态最小重试审计：仅透传白名单安全字段（计数/错误码/脱敏摘要），不含原文/PII
+            fail_meta: dict[str, Any] | None = None
+            err_obj = getattr(extract_res, "error", None)
+            audit_payload = getattr(err_obj, "audit", None)
+            if isinstance(audit_payload, dict) and isinstance(audit_payload.get("resume_evidence_meta"), dict):
+                fail_meta = dict(audit_payload["resume_evidence_meta"])
             return {
                 "status": RunStatus.ERROR.value,
                 "error": err,
@@ -830,7 +836,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
                 "terminal_payload": {"error": err},
                 "resume_evidence_bundle": None,
                 "resume_section_meta": None,
-                "resume_evidence_meta": None,
+                "resume_evidence_meta": fail_meta,
                 "resume_extract_error": err,
                 "phase": "match",
                 "next_action": "match_draft",

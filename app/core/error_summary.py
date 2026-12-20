@@ -18,9 +18,26 @@ from app.services.pii import build_llm_redacted_text
 #   prefix:CODE:detail（如 resume_extract_failed:RESUME_EVIDENCE_SCHEMA_INVALID:...）
 #   CODE:detail（如 LLM_BAD_JSON:...）
 #   prefix:detail（如 resume_extract_failed: resume-extract 返回结构不完整）
-_PREFIX_CODE_RE = re.compile(r"^([a-z][a-z0-9_]*):([A-Z][A-Z0-9_]+):")
+# 前缀白名单：仅允许后端已知生产者（graph._skill_error_text 调用点）使用的固定前缀；
+# 不接受任意小写标识符（如用户可控文本以 "foo:" 开头时不得透出该前缀）。
+KNOWN_ERROR_PREFIXES: tuple[str, ...] = (
+    "resume_extract_failed",
+    "question_gen_failed",
+    "blue_team_failed",
+    "reeval_failed",
+    "ingest_failed",
+    "extract_failed",
+    "repair_failed",
+    "match_failed",
+)
+# 固定前缀映射：前缀 -> 已知错误码（prefix:detail 形态无 CODE 时使用）。
+PREFIX_CODE_MAP: dict[str, str] = {prefix: prefix.upper() for prefix in KNOWN_ERROR_PREFIXES}
+_KNOWN_PREFIX_PATTERN = "|".join(
+    re.escape(prefix) for prefix in sorted(KNOWN_ERROR_PREFIXES, key=len, reverse=True)
+)
+_PREFIX_CODE_RE = re.compile(rf"^({_KNOWN_PREFIX_PATTERN}):([A-Z][A-Z0-9_]+):")
 _CODE_ONLY_RE = re.compile(r"^([A-Z][A-Z0-9_]+):")
-_PREFIX_ONLY_RE = re.compile(r"^([a-z][a-z0-9_]*):")
+_PREFIX_ONLY_RE = re.compile(rf"^({_KNOWN_PREFIX_PATTERN}):")
 
 # 固定中文提示词表（后端与前端保持同一组错误码；新增错误码必须在此登记）。
 ERROR_HINTS: dict[str, str] = {
@@ -46,18 +63,18 @@ _FALLBACK_HINT = ERROR_HINTS["RUN_FAILED"]
 
 
 def _safe_prefix(text: str) -> str:
-    """仅提取错误串开头的小写前缀标识符（安全字符集），否则返回空串。"""
+    """仅提取白名单内的已知错误前缀，否则返回空串（绝不接受任意小写标识符）。"""
     match = _PREFIX_CODE_RE.match(text) or _PREFIX_ONLY_RE.match(text)
     return match.group(1) if match else ""
 
 
 def _extract_code(text: str, prefix: str) -> str:
-    """提取结构化错误码；只接受错误串开头的大写 CODE，不做全文匹配（防止回显 PII）。"""
+    """提取结构化错误码；只接受错误串开头的大写 CODE 或白名单前缀的固定映射，不做全文匹配。"""
     match = _PREFIX_CODE_RE.match(text) or _CODE_ONLY_RE.match(text)
     if match:
         return match.group(match.lastindex or 1)
-    if prefix:
-        return prefix.upper()
+    if prefix in PREFIX_CODE_MAP:
+        return PREFIX_CODE_MAP[prefix]
     return "RUN_FAILED"
 
 
