@@ -3,7 +3,7 @@
 - 版本：v1.0（2026-12-19）
 - 角色：P10 技术负责人（定战略、造土壤、断事用人）
 - 截止约束：收到任务后 3 个自然日内交付（目标 12-22 前完成全部交付物）
-- 最新模块方案：[MODULE_DESIGN.md](./MODULE_DESIGN.md)（v1.0，2026-12-19）；本计划与模块方案冲突处，以模块方案与 [langgraph-architecture.html](./langgraph-architecture.html)、[adr-001-langgraph.md](./adr-001-langgraph.md) 为准。
+- 最新模块方案：[MODULE_DESIGN.md](./MODULE_DESIGN.md)（v1.0，2026-12-19）；简历证据 v2 实施方案：[resume-evidence-pluggable-skill-plan-002.md](./reviews/resume-evidence-pluggable-skill-plan-002.md)（已拍板、待实施）；本计划与模块方案冲突处，以模块方案与 [langgraph-architecture.html](./langgraph-architecture.html)、[adr-001-langgraph.md](./adr-001-langgraph.md) 为准。
 - 工作区：`D:\PythonProject\AI_ meeting`
 
 ---
@@ -324,6 +324,7 @@ flowchart TB
 - **LLM 职责**：每维输出 `score(0-10) + quote（简历原文引用） + gap + confidence`，**不输出总分**；核心维无证据记 `insufficient_evidence`，可选成果维（论文/专利/开源/资质）无证据记 0 分且引用为空。
 - **代码职责**：证据逐字回验（未命中修复 1 次后按规则降级）→ `base_100 = Σ(score_i × weight_i) / 10` → `total = min(100, base_100 + education_bonus)`；任一核心维 `insufficient_evidence` → `total=null`、转人工核实；阈值（待黄金集校准）：≥75 强烈推进 / 60–74 建议面试 / 45–59 待定 / <45 不推进；输出 `score_breakdown`。
 - **蓝军复核（反思机制）**：第二遍 LLM 以「挑剔的用人经理」视角指出高估/低估与硬伤；初评与蓝军复核均分差 >1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥2 → 复评 1 次（`max_visits: 1`）；仍分歧标 `unresolved_disagreement` 转 HR，不无限循环。
+- **证据 v2（已拍板 · 待实施）**：`match_draft` 开头新增 `resume-extract`（一次 LLM 调用；输入仅 `doc_id + 章节脱敏切片 + 固定模板 JSON`，不传整篇、不传 job）；代码先做确定性章节切分（双视图、全字覆盖、偏移可逆、`###` 留父章节、未匹配进 `extra_sections`），LLM 只在切片内抽 items + 逐字 quote；后端按「schema / 覆盖守恒 / 章节内双视图回验 / 字段枚举」校验并生成证据目录，`match-score@v0.2` 闭卷只看已核验证据目录、输出 `evidence_ids[] + score/status`（不再抄 quote）；共享校验执行维度→槽位/字段允许、d04 量化、d10 仅 `education.major`、`summary` 不作证据、跨维去重与主引用回填（单 `quote/span`，全部有效 evidence_ids 进报告元数据），并被 `match_draft` / `evidence_verify` / `repair-evidence` / `blue_team_reflect` 四处共用；失败三档：结构级 ERROR / 单条 quote 丢弃计数 / 全空按核心维 `insufficient_evidence` 转人工、可选维 0 分空引用。配置：taxonomy 入配置第 5 项（4→5），模板 JSON 放代码资产，`settings.yaml` 不加 `match_evidence`，**不做 legacy**；`evidence_spans` 只幂等落最终报告引用 span；`step_runs` 只落白名单元数据（不落 items/quote/原文/PII）；重跑 `rerun_from=match_draft` 首版不复用旧 bundle，记录 token。详见 [plan-002](./reviews/resume-evidence-pluggable-skill-plan-002.md)。
 - **人工决策**：AI 只给建议；HR 在 `hr_decisions` 中显式选择「通过/待定/驳回/淘汰」（驳回仅场景一：新版本 `screen:{application_id}:v{run_version}`，`rerun_from` 默认 `match_draft`、可选 `extract_profile`，材料问题走重新上传；场景二终场为通过/待定/淘汰）并填写非空理由；改判留审计；写入 `decision_feedback` 供飞轮使用。两种挂起（`awaiting_hr` 循环 interrupt vs `needs_manual_education`/`rejected_hard_gate` 终态）的 HR 操作按钮见 MODULE Mod-04。
 - **排序与解释**：候选人列表按总分降序，支持按维度筛选；详情页展示维度得分拆解、证据高亮、gap、学历加分与推进建议。
 
@@ -566,9 +567,11 @@ AI_ meeting/
 
 ## 12. 已拍板与待确认（不阻塞方案定稿）
 
-**已拍板**：双场景 + 飞书 Bot 作为正式接收入口（Web 上传兜底）；编排框架 = LangGraph（任务书硬约束；场景一 = 确定性 `Scene1Graph` + 4 个 Skill（ingest-parse / extract-profile / match-score / question-gen，kb-search 共享检索）；场景二 = 按角色 Profile 编译的 `InterviewGraph`、每场独立 thread）；学历 B 方案（门槛由 `JobSpec.min_degree` 驱动、硕士 +2 / 博士 +5、论文/专利/开源为可选成果维度）；评分方向 = 简历—JD 匹配版 11 维 × 100 分（LLM 给维度分 + 引用，代码聚合）；人设 E 方案（一角色一 Agent Profile、一场面试一独立会话、选项 A 动作一致仅表达模板不同）；面试鸭 = A 方案（只作可选只读参考源，默认关闭）；前端 Vue3 + FastAPI；L2 Redis/Milvus 为默认路线并保留显式降级；旧项目复用前先出接口对账清单（固定模板见 docs/reviews/m0-interface-reconciliation-template.md；适配工时 ≥ 重写工时 → 重写；文档对账引用统一用「小节锚点 + 关键词」，不引行号）。
+**已拍板**：双场景 + 飞书 Bot 作为正式接收入口（Web 上传兜底）；编排框架 = LangGraph（任务书硬约束；场景一 = 确定性 `Scene1Graph` + 5 个 Skill（ingest-parse / extract-profile / resume-extract / match-score / question-gen，kb-search 共享检索；`resume-extract` 置于 `match_draft` 开头、不新增图节点，证据 v2 已拍板待实施）；场景二 = 按角色 Profile 编译的 `InterviewGraph`、每场独立 thread）；学历 B 方案（门槛由 `JobSpec.min_degree` 驱动、硕士 +2 / 博士 +5、论文/专利/开源为可选成果维度）；评分方向 = 简历—JD 匹配版 11 维 × 100 分（LLM 给维度分 + 引用，代码聚合）；人设 E 方案（一角色一 Agent Profile、一场面试一独立会话、选项 A 动作一致仅表达模板不同）；面试鸭 = A 方案（只作可选只读参考源，默认关闭）；前端 Vue3 + FastAPI；L2 Redis/Milvus 为默认路线并保留显式降级；旧项目复用前先出接口对账清单（固定模板见 docs/reviews/m0-interface-reconciliation-template.md；适配工时 ≥ 重写工时 → 重写；文档对账引用统一用「小节锚点 + 关键词」，不引行号）。
 
-**待拍板（v0.1 默认建议见 `MODULE_DESIGN.md` §8，待用户最终确认）**：Q1 场景一「1 Agent + 多 Skill」边界（默认固定 4 Skill 流水线：ingest-parse / extract-profile / match-score / question-gen，kb-search 共享检索）；Q2 HR 人工门数量（默认 **1 道**：匹配评分后、出题前；通过/待定/驳回/淘汰，驳回 → 新版本 `screen:{application_id}:v{run_version}`（`rerun_from` 默认 `match_draft` / 可选 `extract_profile`），待定循环 interrupt 挂起（`awaiting_hr`），淘汰留痕终止；可选扩展第 2 道题单发布确认）；Q3 11 维权重/阈值/论文维默认值（v0.1 默认，待黄金集校准）；Q4 锁版后是否允许定向补题与追问预算（默认不改题、单题追问 ≤2、整场 ≤12 轮；校验不过定向补题 ≤2 轮）；Q5 RAG 首发知识与种子题（题库 + rubric 锚点 + JD 知识；种子题过同一 validator；空库降级）；以及 LLM 平台与 API Key、题库文件、旧飞书项目参考（可选）、D1 Docker/Milvus Spike 执行确认。
+**简历证据 v2 已拍板（用户 m02277，待实施）**：批准 S1–S5（S1→S3 连续、S4 紧跟实测）；不保留 `legacy_v0_1`（直接切 `match-score@v0.2`，Skill 7→8、模板 11→12）；接受首轮 +1 次 LLM 调用（蓝军复评不增；S4 实测设定初评 p95 增幅上限）；同意 golden schema 改动并人工标注 6–8 份；保持单 `quote/span` + 确定性主引用回填、全部有效 `evidence_ids` 进元数据；模板 JSON 放代码资产 `app/skills/assets/resume-template-v1.json`，settings 不新增 `match_evidence` 段，配置只做 taxonomy `4→5`；golden 指标需含证据命中率/错位率/跨维重复率/核心维误转人工率；`resume-extract` 输入不含 job；重跑不复用旧 bundle；已接收评审意见见 plan-002 §0.2。
+
+**待拍板（v0.1 默认建议见 `MODULE_DESIGN.md` §8，待用户最终确认）**：Q1 场景一「1 Agent + 多 Skill」边界（默认固定 5 Skill 流水线：ingest-parse / extract-profile / resume-extract / match-score / question-gen，kb-search 共享检索）；Q2 HR 人工门数量（默认 **1 道**：匹配评分后、出题前；通过/待定/驳回/淘汰，驳回 → 新版本 `screen:{application_id}:v{run_version}`（`rerun_from` 默认 `match_draft` / 可选 `extract_profile`），待定循环 interrupt 挂起（`awaiting_hr`），淘汰留痕终止；可选扩展第 2 道题单发布确认）；Q3 11 维权重/阈值/论文维默认值（v0.1 默认，待黄金集校准）；Q4 锁版后是否允许定向补题与追问预算（默认不改题、单题追问 ≤2、整场 ≤12 轮；校验不过定向补题 ≤2 轮）；Q5 RAG 首发知识与种子题（题库 + rubric 锚点 + JD 知识；种子题过同一 validator；空库降级）；以及 LLM 平台与 API Key、题库文件、旧飞书项目参考（可选）、D1 Docker/Milvus Spike 执行确认。
 
 ## 13. 团队编排建议（确认后启动）
 
