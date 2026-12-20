@@ -47,6 +47,7 @@
 - [核心亮点](#核心亮点)
 - [两个核心场景](#两个核心场景)
 - [系统架构](#系统架构)
+- [简历章节切分与 RAG 证据召回（设计草案，未实现）](#简历章节切分与-rag-证据召回设计草案未实现)
 - [评分体系：11 维 × 100 分](#评分体系11-维--100-分)
 - [工程化与反幻觉设计](#工程化与反幻觉设计)
 - [创新与飞轮](#创新与飞轮)
@@ -96,7 +97,7 @@
 - **证据闸门（反幻觉核心）**：每维给分必须带原文引用 → 规范化后逐字回验 → 未命中先修复 Prompt 重试 1 次 → 仍失败按维度类型降级（可选成果型 0 分；核心能力型记 `insufficient_evidence` 转人工，不按 0 分计）。
 - **代码算分，不让模型自评总分**：11 维权重合计 100；`base_100 = Σ(score_i × weight_i) / 10`，学历加分单列；分级 75 / 60 / 45（0–10 制 7.5 / 6.0 / 4.5）为 **v0.1 默认值、待黄金集校准后锁定**（不是固定口径）；蓝军触发阈值：初评与蓝军复核均分差 > 1.5（10 分制均分差，等价 100 分制 15 分）或任一维差 ≥ 2，复评 ≤ 1 次。
 - **人设防污染（E 方案，选项 A）**：3 个白名单角色包（严厉技术总监 / 亲切 HR / 结构化用人经理），每场面试锁角色、独立会话与 memory；**人格只注入 `compose_reply`**，分析/计划/校验/评估 Skill 不读人设；换角/重开一律新会话。3 个角色的动作 / 题序 / 追问次数 / 评分尺度完全一致，仅表达模板不同（公平性设计）。
-- **RAG 只做解析之后的事**：解析/抽取/评分不引入检索结果；RAG 只服务出题参考、知识库、飞轮回查；题库 1 题 1 chunk；面试鸭仅作参考源（不搬题、不取题解），默认关闭。
+- **RAG 与评分职责分离**：当前已签收基线中解析/抽取/评分不走向量检索，RAG 只服务出题参考、知识库与飞轮回查（题库 1 题 1 chunk；面试鸭仅作参考源，默认关闭）；规划中的**简历 RAG 证据召回**（见「简历章节切分与 RAG 证据召回（设计草案，未实现）」）只负责为每个评分维度召回候选证据块，检索分（dense/sparse/RRF/rerank）**绝不进入**报告总分或维度分，分数仍由 LLM 逐维 0–10 + 确定性代码聚合得出。
 - **可观测的反思与飞轮**：证据修复 ≤1 轮、蓝军复核 ≤1 次、定向补题 ≤2 轮、追问单题 ≤2 次全部有硬上限并测试；HR 决策与理由、题质量分、一致率进反馈库，用于检索校准与 Prompt 版本对比（**不是模型微调**）。
 
 ## 两个核心场景
@@ -290,7 +291,109 @@ flowchart TB
 | 角色运行时（E 方案） | 角色白名单 3 角色：`strict_tech_director` / `friendly_hr` / `structured_hiring_manager` | 每个角色一份 Profile（`interview_core.md` + `persona.md` + `methodology.md`）；编译一份 InterviewGraph，每场独立 `thread_id`；锁 `persona_id/version/prompt_hash`；人设只进 `compose_reply` |
 | 审计与回放 | `step_runs` + `ConfigSnapshot` | 节点级 input_hash / output_json / error / latency / trace_id / prompt_version / prompt_hash / mode（同一 run+node+attempt 幂等 upsert）；`MatchReport` / `QuestionSet` JSON 写 prompt_version / prompt_hash / model / mode；业务真源 SQLite，Checkpointer 只存图恢复状态 |
 
-**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；**解析 / 结构化抽取 / 匹配评分不走 RAG**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库 / 评分锚点检索与飞轮回查。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（配置 REDIS_URL 才启用，未配置/不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
+**存储分工与 RAG 边界**：解析产物只解析一次、统一登记 `documents` 表；当前已签收基线中**解析 / 结构化抽取 / 匹配评分不走向量检索**，避免检索结果造成先验污染；RAG 只负责解析之后的题库 / 知识库与飞轮回查。规划中的「简历章节切分与 RAG 证据召回」见下节：RAG 只负责为每个维度召回候选证据块，检索分只做内部排序与审计，不参与任何报告分数计算。三个库的分工：`SQLite` 是唯一业务真源，`MinIO` 是对象存储，`Milvus` 是可重建的向量索引。配置读取另有「L1 进程内 LRU → L2 Redis（配置 REDIS_URL 才启用，未配置/不可用显式 NullCache）→ L3 SQLite」三级缓存（仅配置，不缓存业务真源/密钥/PII），见 [docs/config-cache-architecture.html](docs/config-cache-architecture.html)。
+
+## 简历章节切分与 RAG 证据召回（设计草案，未实现）
+
+> **状态（2026-12-20）**：与用户讨论后落盘的**设计方案，尚未编码、未验收**；当前 M3 用户验收代码基线仍为 `8e1d3be`（解析/评分不走向量检索，RAG 仅用于出题参考）。本方案实施后需重新跑门禁、真实 BGE-M3/Milvus 冒烟与同一份简历（如 `resume-009-strong.pdf`）修复前后对比，再更新状态。
+>
+> **要解决的问题**：当前 `match-score` 的证据引文只做「逐字子串 + 偏移回验」，不校验章节归属；实测 `app-f4cb6323`（resume-009）的 d01「核心技能匹配」引用了「开源与自驱」段的“深度使用 Codex / Claude Code / Cursor…”而简历另有独立「技能清单」段，d07/d11 还重复引用同一句。本方案用「章节切分 + RAG 证据召回」把证据限定到该维度应看的章节。
+
+### 目标与总流程
+
+沿用旧「电商 RAG」项目的成熟链路，但按简历场景改造：
+
+```text
+简历上传 → 原件存 MinIO（sha256 幂等）
+  → MinerU 解析为规范 Markdown + 图片（不可用时 PyMuPDF 显式兜底）
+  → 图片抽离存 MinIO（VLM 可选生成 name/description；未配置用规则 caption，不造假）
+  → 按章节切分（长章节二次切分，保留 doc_id/section/char_start/char_end/page）
+  → BGE-M3 一次前向产出 dense(1024) + sparse lexical weights
+  → Milvus 独立集合 recruit_resume_v1（只存向量 + 标量元数据，原文在业务库/MinIO）
+  → 每维 query（维度名 + 锚点 + JD 要求）→ 元数据前筛（doc_id + 允许章节）
+  → dense+sparse hybrid + 关键词召回 → RRF k=60 → BGE-Reranker-Large → 断崖动态 TopK
+  → 候选证据块（带 section/chunk/偏移）→ match-score LLM 只从候选块选 quote
+  → 代码校验 quote 逐字存在 + 偏移一致 + 落在允许章节 + 跨维去重 → 分数仍由 LLM 0–10 + 代码聚合
+```
+
+### 1. 解析、图片与元数据
+
+- **原件**：仍存 MinIO，sha256 幂等，不改现有上传/去重/限额逻辑；`documents` 表继续作为解析登记真源。
+- **解析器**：新增 `PARSER_BACKEND`。PDF 优先 MinerU（本地 `mineru[all]` CLI 或在线 API，二选一，由 `MINERU_MODE=local|api` 控制）；MinerU 未配置、安装缺失或解析失败时回退 PyMuPDF，并在解析元数据中显式记录 `parser_backend` 与原因，**不得静默伪装 MinerU 成功**。DOCX/MD/TXT 仍走现有解析器。MinerU 产出的 Markdown 为该简历的**规范正文**，后续证据 span/偏移回验以它为准（原件仍留 MinIO 可追溯）。
+- **图片**：从 MinerU 结果提取图片存 MinIO；每张图记录 `name`、`page`、`context`、`caption`。可选接入 VLM（`VLM_API_BASE` / `VLM_API_KEY` / `VLM_MODEL`）生成图片名称与描述；未配置 VLM 时用规则 caption（文件名/页码/邻近文本），标记 `image_caption_backend=rule`，不伪造 VLM 结果。
+- **元数据**：姓名、学历、年龄等抽取字段写入 `resume_docs` 与 Milvus 标量字段，用于候选人搜索/筛选与展示。**年龄不得进入评分证据召回前筛或评分依据**（仅可作为候选人检索条件/展示，不作为模型判断输入）。
+
+### 2. 章节切分（结构化 chunk）
+
+- 一级按标题与同义词/编号识别章节：`基本信息`、`教育背景`、`工作经历`、`项目经历`、`技能清单`、`论文/开源/自驱`、`自我评价`、`其他`；无法识别标题的内容归入 `其他`，**不得丢字**。
+- 长章节（超过阈值，如 500–700 字）二次切分，相邻块保留 60–80 字 overlap；每个 chunk 记录 `doc_id`/`resume_id`/`section`/`chunk_id`/`char_start`/`char_end`/`page`，偏移与规范 Markdown 可逆（`md[char_start:char_end]` 即 chunk 文本）。
+- 章节与维度映射作为**配置资产**维护（见下表），不硬编码进 Prompt；切分失败/无章节标题时退化为全文 chunk 并显式标记，避免解析失败导致整份简历不可评分。
+
+### 3. 索引与检索
+
+- **独立集合**：`recruit_resume_v1`（与题库 `recruit_knowledge_v1` 隔离），稠密维度 1024，与现有 BGE-M3 路径同源；集合维度不符仅重建本集合，不影响其他集合。
+- **向量**：BGE-M3 一次前向得到稠密 1024 维 + 稀疏 lexical weights；Milvus 保存稠密向量与标量元数据（`doc_id`/`resume_id`/`section`/`chunk_id`/`char_start`/`char_end`/`page` 等），稀疏权重沿用现有进程内镜像 + RRF 融合方式，原文不入 Milvus。
+- **降级**：BGE-M3/重排未配置、必需权重文件缺失、加载失败或运行期编码失败时，沿用现有显式降级（哈希 64 维 + 确定性公式重排，`degraded=true`、`degraded_reason`、`embedding_backend`/`reranker_backend=hash` 可见），不得把哈希向量标记为 BGE-M3；Milvus 不可达时显式降级并标记，不静默返回空结果冒充“无证据”。
+- **每维召回**：query = 维度名称 + 评分锚点 + JD 该维度岗位要求关键词；前筛 = `doc_id` + 该维度允许章节（不按年龄/性别筛选）；召回 = dense + sparse 混合/关键词 → RRF k=60 → BGE-Reranker-Large 重排 → 断崖动态 TopK（min 3 / max 10，`abs_gap`/`rel_gap` 参数化）→ 返回带 `section/chunk_id/char_start/char_end` 的候选证据块。
+
+### 4. 章节 → 维度允许映射（初稿，待 rubric 校准）
+
+| 维度 | 允许章节（按优先级） |
+| --- | --- |
+| d01 核心技能匹配 | 技能清单 → 项目经历 / 工作经历 |
+| d02 技能深度 | 项目经历 → 工作经历 → 技能清单 |
+| d03 项目相关度 | 项目经历 → 工作经历 |
+| d04 成果与量化 | 项目经历 → 工作经历 |
+| d05 工作经历连续性 | 工作经历 |
+| d06 职责与岗位匹配度 | 工作经历 → 项目经历 |
+| d07 领域 / 行业相关度 | 工作经历 / 项目经历 → 论文/开源/自驱 |
+| d08 自驱与开源贡献 | 论文/开源/自驱 → 项目经历 |
+| d09 资质 / 证书 | 教育背景 → 其他 |
+| d10 教育背景 | 教育背景 |
+| d11 成长潜力 | 自我评价 → 工作经历 / 项目经历 |
+
+（维度名称与允许章节以实际 rubric 配置为准；d09 无证据时仍按现有可选维 0 分并打 Flag，不强行编造。）
+
+### 5. 检索分与报告总分严格隔离（硬约束）
+
+- **内部检索分**：dense/sparse 原始分、RRF 融合分、rerank 断崖分与排名，仅用于召回排序与审计，写入 `step_runs`/`retrieval_meta`；**绝不进入** `MatchReport.base_100`、维度分、`total_100` 或前端展示总分。
+- **报告分不变**：前端与 API 展示的总分/维度分仍由「`match-score` 的 0–10 维度分 × 权重 / 10 + 学历加分 + 确定性规则」产生，LLM 不直接给总分，RAG 不参与算分。
+- **证据绑定**：`match-score` Prompt 升 v0.2，输入改为候选证据块（含 `chunk_id`/`section`/偏移）而非整篇简历；LLM 只能从候选块中引用原文，禁止跨块拼接。`evidence_verify` 校验：quote 逐字存在于规范正文、偏移与 span 一致、quote 落在该维度允许章节的 chunk 内、跨维重复引用拒绝（重复则 repair 或判无效）；失败走现有 repair ≤1 次，仍失败按维度类型降级（核心能力维 `insufficient_evidence` 转人工，可选成果维 0 分）。
+- **可观测**：`MatchReport`/题单新增召回审计信息（每维候选 chunk 数、命中章节、检索后端/降级状态），前端只展示「证据原文 + 所属章节 + 偏移」，不展示内部检索分作为简历分数。
+
+### 6. 配置与降级矩阵
+
+- **新增环境变量**（由用户自行写入 `.env`，不入库、不打印）：
+  - `PARSER_BACKEND`（如 `mineru` / 默认走现有解析器）
+  - `MINERU_MODE=local|api`、`MINERU_API_BASE=https://mineru.org.cn`、`MINERU_API_TOKEN`（仅在线模式需要）、`MINERU_TIMEOUT_SECONDS=300`、`MINERU_MODEL_DIR`（仅本地模式）
+  - `VLM_API_BASE` / `VLM_API_KEY` / `VLM_MODEL`（可选，用于图片描述）
+  - 复用现有 `BGE_M3_MODEL_PATH`（须指向含 `sparse_linear.pt`/`colbert_linear.pt` 的完整 ModelScope 目录）、`BGE_RERANKER_PATH`、`EMBEDDING_DEVICE`、`MILVUS_URI`、`MILVUS_COLLECTION`。
+  - 当前本机事实：已安装的 MinerU 是 Electron 桌面客户端（调用 `mineru.org.cn` 在线接口，不是本地 CLI）；本地 `mineru[all]` 尚未安装。在线模式会把简历上传第三方，使用前需用户确认 PII 边界。
+
+| 场景 | 行为 | 可观察标记 |
+| --- | --- | --- |
+| MinerU 未配置/不可用/失败 | 回退 PyMuPDF；DOCX/MD/TXT 用现有解析器 | `parser_backend` + 原因 |
+| VLM 未配置 | 规则 caption，不伪造描述 | `image_caption_backend=rule` |
+| BGE 权重缺失/加载失败/编码失败 | 显式降级 hash 64 维 + 公式重排 | `degraded=true` + 原因 + `embedding_backend=hash` / `reranker_backend=hash` |
+| Milvus 不可达 | 显式降级并标记，不静默当“无证据” | `vector_backend` / `rag_status` |
+| 召回无候选或全部校验失败 | 该维 quote 为空：核心维 `insufficient_evidence` 转人工，可选维 0 分 | `gap` / Flag |
+
+- 测试隔离：自动化测试默认 Mock/离线，不联网、不读 `.env`；MinerU/VLM/真实 Milvus/BGE 走注入或本地桩，真实服务验证单独作为开发自测/独立验收证据。
+
+### 7. 实施顺序与验收计划（尚未开始）
+
+1. 章节切分 + 规范 Markdown 偏移可逆单测 + 未识别内容不丢字；
+2. MinIO 图片抽离 + 规则 caption（VLM 可选）+ 解析器工厂（MinerU→PyMuPDF 显式回退）；
+3. `recruit_resume_v1` 集合 + BGE-M3 双向量索引 + 混合召回 + RRF + 重排 + 断崖；
+4. `match-score` v0.2 + 章节/偏移/去重校验 + 候选块输入；Prompt 版本与 golden/契约测试同步；
+5. 证据验证：resume-009 的 d01 必须引「技能清单」、d07/d11 不再重复同句；50 份合成简历批量建索引与检索性能（CPU 口径）；真实 BGE-M3 + Milvus 冒烟；
+6. 回归门禁：M0 322 / M1 86 / M2 63 / M3 11、全量基线、`validate_golden.py --strict`、`check_docs_consistency.py` 全绿；未验收项如实列明。
+
+### 8. 待用户确认后实施
+
+- MinerU 采用**本地 `mineru[all]`** 还是**在线 API**（在线需 `MINERU_API_TOKEN`，简历会离开本机）；
+- 是否配置 VLM 做图片名称/描述；
+- 确认后按上述顺序实现；实施前保持 M3 用户验收基线 `8e1d3be` 不动，不 push。
 
 ## 评分体系：11 维 × 100 分
 
