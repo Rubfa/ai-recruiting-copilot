@@ -77,8 +77,6 @@ from app.providers.llm import LLMProvider
 from app.services.knowledge import record_rag_status, reference_search_for_question
 from app.services.evidence_validation import (
     apply_evidence_downgrades,
-    audit_thresholds,
-    audit_verdict,
     load_dimension_rules,
     normalize_quote_key,
     validate_dimension_evidence,
@@ -808,50 +806,6 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             allowed_evidence_ids_by_dim=allowed_evidence_ids_by_dim,
         )
 
-    def _audit_state_from_result(audit_res: Any) -> dict[str, Any]:
-        """把 evidence-audit 结果转为 state/step_runs 安全摘要（失败显式未核验）。"""
-        meta = getattr(audit_res, "meta", None)
-        mode = str(getattr(meta, "mode", "") or deps.provider.mode.value)
-        model = str(getattr(meta, "model", "") or "")
-        pv = str(getattr(meta, "prompt_version", "") or "")
-        ph = str(getattr(meta, "prompt_hash", "") or "")
-        data = getattr(audit_res, "data", None)
-        if audit_res.ok and isinstance(data, dict) and isinstance(data.get("audit"), dict):
-            audit = dict(data["audit"])
-            audit.update(
-                {
-                    "status": "verified",
-                    "mode": mode,
-                    "model": model,
-                    "prompt_version": pv,
-                    "prompt_hash": ph,
-                    "error_code": "",
-                    "error_message": "",
-                }
-            )
-            return audit
-        err = _skill_error_text(audit_res, "evidence_audit_failed")
-        err_obj = getattr(audit_res, "error", None)
-        return {
-            "status": "unverified",
-            "supported": None,
-            "confidence": None,
-            "checks": [],
-            "reason": "",
-            "verdict": "unverified",
-            "rubric_version": "evidence-dimensions-v1",
-            "threshold_band": "medium",
-            "thresholds": audit_thresholds(),
-            "heuristic": True,
-            "threshold_note": "审计调用失败/超时/非法，按未核验显式记录（不改变任何分数与硬校验）",
-            "mode": mode,
-            "model": model,
-            "prompt_version": pv,
-            "prompt_hash": ph,
-            "error_code": str(getattr(err_obj, "code", "") or ""),
-            "error_message": err[:300],
-        }
-
     # ---------------- match_draft 草拟 11 维匹配评分节点（LLM 初评） ----------------
     async def match_draft(state: ScreeningState) -> dict[str, Any]:
         # S2：先在 match_draft 开头确定性章节切分 + resume-extract（不新增图节点）
@@ -932,19 +886,8 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             }
         # 取出 11 维评分列表（每维含 id/score/status/evidence_ids；quote/span 为空待回填）
         dims = list((res.data or {}).get("dimensions") or [])
-        # 独立 evidence-audit：在 match-score 之后单独调用，只产出固定评分卡，不改分/不推翻硬校验
-        audit_payload = {
-            "job": state.get("job") or {},
-            "parsed_text": state.get("parsed_text") or "",
-            "llm_redacted_text": state.get("llm_redacted_text") or "",
-            "doc_id": doc_id,
-            "dimensions": dims,
-            "resume_evidence_bundle": extract_data,
-        }
-        audit_res = await registry.invoke(
-            "evidence-audit", audit_payload, _ctx(deps, state, "match_draft")
-        )
-        audit_state = _audit_state_from_result(audit_res)
+        # 默认同步链路不再调用 evidence-audit（audit-p0 摘出）；
+        # 资产保留供离线/显式直调，state 字段保留可选以兼容旁听，默认置 None。
         # 正常路径：写回评分，并初始化“证据修复”计数器与待修清单
         return {
             **extract_state,
@@ -954,7 +897,7 @@ def _make_nodes(deps: EngineDeps):  # noqa: C901 - 节点集中定义便于对�
             "match_prompt_version": res.meta.prompt_version,  # 记录初评用的 prompt 版本（审计）
             "match_prompt_hash": res.meta.prompt_hash,  # 记录初评用的 prompt 模板哈希（真实 sha256）
             "match_model": res.meta.model,  # 记录初评用的模型（审计）
-            "evidence_audit": audit_state,
+            "evidence_audit": None,
             "error": None,
             "phase": "match",
             "next_action": "evidence_verify",  # 下一步：证据回验

@@ -111,7 +111,7 @@ def test_screen_cli_json_one_jd_three_resumes(tmp_path: Path) -> None:
 
     calls = set(body["registry_calls"])
     # registry_calls 来自 registry.call_log，只记录实际调用；三份样本的核心路径固定包含以下 Skill。
-    required = {"ingest-parse", "extract-profile", "resume-extract", "match-score", "evidence-audit", "blue-team-review", "question-gen"}
+    required = {"ingest-parse", "extract-profile", "resume-extract", "match-score", "blue-team-review", "question-gen"}
     assert required <= calls
     # 回归保护：repair-evidence 只在回验未命中时触发；本样本未触发则不得伪造调用记录。
     assert "repair-evidence" not in calls

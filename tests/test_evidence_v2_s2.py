@@ -1406,7 +1406,9 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert md_row["prompt_version"] == "match-score@v0.2"
     md_out = json.loads(md_row["output_json"])
     skills = {s["skill"]: s for s in md_out["skills"]}
-    assert set(skills) == {"resume-extract", "match-score", "evidence-audit"}
+    # audit-p0 摘出：默认 match_draft 不调用 evidence-audit
+    assert set(skills) == {"resume-extract", "match-score"}
+    assert "evidence-audit" not in skills
     re_meta = skills["resume-extract"]
     assert re_meta["ok"] is True
     assert re_meta["prompt_version"] == "resume-extract@v0.1"
@@ -1418,21 +1420,9 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert skills["match-score"]["ok"] is True
     assert skills["match-score"]["prompt_version"] == "match-score@v0.2"
     assert skills["match-score"]["asset_sha256"] == ""
-    # S3 独立证据审计：版本/hash 入白名单，仅结论/置信度，无 quote/原文/PII
-    assert skills["evidence-audit"]["ok"] is True
-    assert skills["evidence-audit"]["prompt_version"] == "evidence-audit@v0.1"
-    assert len(skills["evidence-audit"]["prompt_hash"]) == 64
-    assert skills["evidence-audit"]["mode"] == "mock"
-    audit_meta = md_out["result"]["evidence_audit"]
-    assert audit_meta["status"] == "verified"
-    assert audit_meta["supported"] is True
-    assert audit_meta["verdict"] == "pass"
-    assert audit_meta["rubric_version"] == "evidence-dimensions-v1"
-    assert audit_meta["threshold_band"] == "medium"
-    assert audit_meta["heuristic"] is True
-    assert audit_meta["checks_count"] >= 1
-    assert audit_meta["prompt_version"] == "evidence-audit@v0.1"
-    assert len(audit_meta["prompt_hash"]) == 64
+    # audit-p0 摘出：默认同步链路不再产生审计 skill 与 result.evidence_audit 摘要
+    assert "evidence_audit" not in md_out["result"]
+    assert "evidence-audit" not in json.dumps(md_out, ensure_ascii=False)
 
     res_meta = md_out["result"]["resume_evidence"]
     assert res_meta["schema_version"] == SCHEMA_VERSION

@@ -5,8 +5,10 @@
 - 共享校验 evidence_validation：伪造 ID、跨维重复、同句重复、越槽位/字段、d04 量化、d10 仅专业；
 - 主引用由后端回填 quote/span，LLM 篡改 quote/confidence 不影响维度分与总分；
 - repair 仅重选 evidence_ids、保留原分与状态，≤1 次仍失败按契约降级；
-- 独立审计失败/超时/非法显式未核验，审计结论不改变任何分数；
-- step_runs 审计白名单无 quote/原文/PII，match_draft 主 prompt_version 仍为 match-score@v0.2；
+- evidence-audit 资产保留为离线/显式直调；默认 match_draft 同步链路不调用（audit-p0 摘出），
+  state.evidence_audit 默认 None、step_runs 默认无同步审计摘要；
+- 独立审计失败/超时/非法显式未核验，审计结论不改变任何分数（显式直调验证）；
+- step_runs 默认白名单无 quote/原文/PII，match_draft 主 prompt_version 仍为 match-score@v0.2；
 - 16 节点/边冻结不变；Mock 输入感知（不同简历证据随输入变化）；
 - 50 份 resume_parse_kit 抽取探针 + resume-009 引擎端到端探针。
 """
@@ -142,6 +144,35 @@ async def _extract(reg, ctx, bundle, text: str, doc_id: str):
     )
     assert res.ok, res.error
     return res.data, redacted
+
+
+async def _direct_audit(
+    dims: list[dict[str, Any]],
+    resume_bundle: dict[str, Any],
+    doc_id: str,
+    *,
+    provider: MockProvider | None = None,
+    text: str = PII_RESUME,
+):
+    """显式/离线直调 evidence-audit：默认同步链路摘出后仍保留独立能力与业务断言。"""
+    bundle = load_config()
+    reg = build_registry()
+    prov = provider or MockProvider()
+    ctx = _ctx(bundle, prov)
+    redacted, _ = build_llm_redacted_text(text)
+    return await reg.invoke(
+        "evidence-audit",
+        {
+            "job": JOB,
+            "parsed_text": text,
+            "llm_redacted_text": redacted,
+            "profile": PROFILE_A,
+            "dimensions": dims,
+            "resume_evidence_bundle": resume_bundle,
+            "doc_id": doc_id,
+        },
+        ctx,
+    )
 
 
 async def _run_engine(
@@ -660,25 +691,38 @@ async def test_tampered_match_score_quote_and_confidence_do_not_change_scores_or
 async def test_tampered_audit_result_never_changes_dimension_scores_or_total(
     tmp_path: Path,
 ) -> None:
-    base_res, _ = await _run_engine(tmp_path / "base", PII_RESUME, "app-audit-base")
+    base_res, base_prov = await _run_engine(tmp_path / "base", PII_RESUME, "app-audit-base")
     base_rep = base_res.state["match_report"]
-    base_audit = base_res.state["evidence_audit"]
-    assert base_audit["status"] == "verified" and base_audit["verdict"] == "pass"
+    assert base_prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert base_res.state["evidence_audit"] is None
 
-    tamper_res, _ = await _run_engine(
+    tamper_res, tamper_prov = await _run_engine(
         tmp_path / "tamper",
         PII_RESUME,
         "app-audit-tamper",
         provider=TamperProvider(audit_confidence=0.99, audit_supported=False),
     )
     tamper_rep = tamper_res.state["match_report"]
-    tamper_audit = tamper_res.state["evidence_audit"]
-    assert tamper_audit["status"] == "verified" and tamper_audit["supported"] is False
-    assert tamper_audit["confidence"] == 0.99 and tamper_audit["verdict"] == "reject"
+    # 默认同步链路不调用 evidence-audit，篡改 audit 结果不可能影响分数
+    assert tamper_prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert tamper_res.state["evidence_audit"] is None
     assert tamper_rep["total"] == base_rep["total"]
     assert [(d["id"], d["status"], d["score"]) for d in tamper_rep["dimensions"]] == [
         (d["id"], d["status"], d["score"]) for d in base_rep["dimensions"]
     ]
+
+    # 显式/离线直调 evidence-audit：篡改 confidence/supported 只影响审计结论，不改维度分与总分
+    direct = await _direct_audit(
+        base_rep["dimensions"],
+        base_res.state["resume_evidence_bundle"],
+        "resume:app-audit-base",
+        provider=TamperProvider(audit_confidence=0.99, audit_supported=False),
+    )
+    assert direct.ok, direct.error
+    audit = direct.data["audit"]
+    assert audit["supported"] is False and audit["confidence"] == 0.99
+    assert audit["verdict"] == "reject"
+    assert base_res.state["match_report"]["total"] == base_rep["total"]
 
 
 async def test_repair_only_reselects_evidence_and_preserves_original_score(
@@ -820,57 +864,94 @@ async def test_evidence_audit_handler_rejects_malformed_scorecard(
 async def test_audit_timeout_is_explicitly_unverified_and_scores_unchanged(tmp_path: Path) -> None:
     base_res, _ = await _run_engine(tmp_path / "base", PII_RESUME, "app-audit-base2")
     base_total = base_res.state["match_report"]["total"]
-    timeout_res, _ = await _run_engine(
+    timeout_res, timeout_prov = await _run_engine(
         tmp_path / "timeout",
         PII_RESUME,
         "app-audit-timeout",
         provider=TamperProvider(audit_timeout=True),
     )
+    # 默认同步链路不调用审计：超时注入不会进入流程，分数不变、state 保持 None
+    assert timeout_prov.calls_by_purpose.get("evidence_audit", 0) == 0
     assert timeout_res.state["match_report"]["total"] == base_total
-    audit = timeout_res.state["evidence_audit"]
-    assert audit["status"] == "unverified"
-    assert audit["verdict"] == "unverified"
-    assert audit["supported"] is None and audit["confidence"] is None
-    assert audit["error_code"] == "LLM_TIMEOUT"
-    assert "LLM_TIMEOUT" in audit["error_message"]
-    assert audit["prompt_version"] == "evidence-audit@v0.1"
+    assert timeout_res.state["evidence_audit"] is None
+
+    # 显式直调：超时以 provider 错误码 fail-closed 暴露，不产生非法审计结论
+    direct = await _direct_audit(
+        base_res.state["match_report"]["dimensions"],
+        base_res.state["resume_evidence_bundle"],
+        "resume:app-audit-base2",
+        provider=TamperProvider(audit_timeout=True),
+    )
+    assert direct.ok is False
+    assert direct.error.code == "LLM_TIMEOUT"
+    assert "超时" in direct.error.message
 
 
 async def test_audit_bad_schema_and_heuristic_verdicts_are_explicit(tmp_path: Path) -> None:
     base_res, _ = await _run_engine(tmp_path / "base", PII_RESUME, "app-audit-base3")
     base_total = base_res.state["match_report"]["total"]
 
-    bad_res, _ = await _run_engine(
+    # 默认链路带 marker 也不调用审计：三份简历均 state None 且总分与基线一致
+    bad_res, bad_prov = await _run_engine(
         tmp_path / "bad",
         PII_RESUME + "\nMOCK_NEG_AUDIT_BAD_SCHEMA\n",
         "app-audit-bad",
     )
-    bad_audit = bad_res.state["evidence_audit"]
-    assert bad_audit["status"] == "unverified"
-    assert bad_audit["error_code"] == "LLM_BAD_SCHEMA"
-    assert bad_audit["verdict"] == "unverified"
+    assert bad_prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert bad_res.state["evidence_audit"] is None
     assert bad_res.state["match_report"]["total"] == base_total
 
-    low_res, _ = await _run_engine(
+    low_res, low_prov = await _run_engine(
         tmp_path / "low",
         PII_RESUME + "\nMOCK_NEG_AUDIT_LOW\n",
         "app-audit-low",
     )
-    low_audit = low_res.state["evidence_audit"]
-    assert low_audit["status"] == "verified"
-    assert low_audit["supported"] is True and low_audit["confidence"] == 0.3
-    assert low_audit["verdict"] == "manual"
+    assert low_prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert low_res.state["evidence_audit"] is None
     assert low_res.state["match_report"]["total"] == base_total
 
-    unsupported_res, _ = await _run_engine(
+    unsupported_res, unsupported_prov = await _run_engine(
         tmp_path / "unsupported",
         PII_RESUME + "\nMOCK_NEG_AUDIT_UNSUPPORTED\n",
         "app-audit-unsupported",
     )
-    unsupported_audit = unsupported_res.state["evidence_audit"]
-    assert unsupported_audit["status"] == "verified"
+    assert unsupported_prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert unsupported_res.state["evidence_audit"] is None
+    assert unsupported_res.state["match_report"]["total"] == base_total
+
+    # 显式/离线直调保留评分卡校验与启发式 verdict 业务断言
+    audit_bad = await _direct_audit(
+        bad_res.state["match_report"]["dimensions"],
+        bad_res.state["resume_evidence_bundle"],
+        "resume:app-audit-bad",
+        text=PII_RESUME + "\nMOCK_NEG_AUDIT_BAD_SCHEMA\n",
+    )
+    assert audit_bad.ok is False and audit_bad.error.code == "LLM_BAD_SCHEMA"
+
+    audit_low = await _direct_audit(
+        low_res.state["match_report"]["dimensions"],
+        low_res.state["resume_evidence_bundle"],
+        "resume:app-audit-low",
+        text=PII_RESUME + "\nMOCK_NEG_AUDIT_LOW\n",
+    )
+    assert audit_low.ok, audit_low.error
+    low_audit = audit_low.data["audit"]
+    assert low_audit["supported"] is True and low_audit["confidence"] == 0.3
+    assert low_audit["verdict"] == "manual"
+
+    audit_unsupported = await _direct_audit(
+        unsupported_res.state["match_report"]["dimensions"],
+        unsupported_res.state["resume_evidence_bundle"],
+        "resume:app-audit-unsupported",
+        text=PII_RESUME + "\nMOCK_NEG_AUDIT_UNSUPPORTED\n",
+    )
+    assert audit_unsupported.ok, audit_unsupported.error
+    unsupported_audit = audit_unsupported.data["audit"]
     assert unsupported_audit["supported"] is False
     assert unsupported_audit["verdict"] == "reject"
+    # 显式审计不改写任何总分/维度分
+    assert bad_res.state["match_report"]["total"] == base_total
+    assert low_res.state["match_report"]["total"] == base_total
     assert unsupported_res.state["match_report"]["total"] == base_total
 
 
@@ -886,15 +967,14 @@ async def test_core_and_optional_negatives_repair_once_then_downgrade(tmp_path: 
     core_rep = core_res.state["match_report"]
     assert core_prov.calls_by_purpose.get("resume_extract") == 1
     assert core_prov.calls_by_purpose.get("repair_evidence") == 1
-    assert core_prov.calls_by_purpose.get("evidence_audit") == 1
+    assert core_prov.calls_by_purpose.get("evidence_audit", 0) == 0
     assert core_rep["total"] is None and core_rep["score_status"] == "insufficient_evidence"
     d03 = next(d for d in core_rep["dimensions"] if d["id"] == "d03")
     assert d03["status"] == "insufficient_evidence" and d03["score"] is None
     assert d03["quote"] == "" and d03["span"] is None and d03["evidence_ids"] == []
     assert "evidence_downgraded:d03" in core_rep["flags"]
-    assert core_res.state["evidence_audit"]["status"] == "verified"
-    assert core_res.state["evidence_audit"]["supported"] is False
-    assert core_res.state["evidence_audit"]["verdict"] == "reject"
+    # 降级由共享校验唯一裁判；默认链路不生成同步审计状态
+    assert core_res.state["evidence_audit"] is None
 
     opt_res, opt_prov = await _run_engine(
         tmp_path / "opt",
@@ -920,7 +1000,8 @@ async def test_blue_team_reeval_reuses_bundle_and_does_not_reaudit_or_reextract(
     )
     assert prov.calls_by_purpose.get("resume_extract") == 1
     assert prov.calls_by_purpose.get("match_scores") == 2
-    assert prov.calls_by_purpose.get("evidence_audit") == 1
+    assert prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert res.state["evidence_audit"] is None
     rep = res.state["match_report"]
     assert rep["total"] is not None
     # 复评后的维度同样由共享校验回填主引用
@@ -943,6 +1024,9 @@ async def test_step_runs_audit_whitelist_and_no_pii_or_quote(tmp_path: Path) -> 
         )
         assert res.interrupted is True and res.status == "awaiting_hr"
         rows = await eng.store.list_step_runs(thread_id=res.thread_id)
+    # 默认 match_draft 摘出 evidence-audit：不再产生同步审计调用与摘要
+    assert prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert res.state["evidence_audit"] is None
     assert len(rows) >= 8
     for row in rows:
         blob = row["output_json"] + "\n" + row["error"]
@@ -959,13 +1043,39 @@ async def test_step_runs_audit_whitelist_and_no_pii_or_quote(tmp_path: Path) -> 
     assert mrow["prompt_version"] == "match-score@v0.2"
     mout = json.loads(mrow["output_json"])
     skills = {s["skill"]: s for s in mout["skills"]}
-    assert set(skills) == {"resume-extract", "match-score", "evidence-audit"}
+    assert set(skills) == {"resume-extract", "match-score"}
+    assert "evidence-audit" not in skills
     assert skills["match-score"]["prompt_version"] == "match-score@v0.2"
-    assert skills["evidence-audit"]["prompt_version"] == "evidence-audit@v0.1"
-    assert len(skills["evidence-audit"]["prompt_hash"]) == 64
     for s in skills.values():
         assert s["ok"] is True and s["mode"] == "mock" and s["tokens"] > 0
-    audit_summary = mout["result"]["evidence_audit"]
+    assert "evidence_audit" not in mout["result"]
+    assert "MOCK 独立审计" not in mrow["output_json"]
+
+    # 显式/离线传入 evidence_audit 时，step_recorder 白名单摘要能力仍保留且无 quote/PII
+    from app.engine.step_recorder import _summarize_result
+
+    explicit_summary = _summarize_result(
+        {
+            "evidence_audit": {
+                "status": "verified",
+                "supported": True,
+                "confidence": 0.82,
+                "verdict": "pass",
+                "rubric_version": DIMENSION_RULE_VERSION,
+                "threshold_band": "medium",
+                "heuristic": True,
+                "checks": ["evidence_ids_in_catalog"],
+                "reason": "李雷 13800138000 lilei@example.com 敏感理由",
+                "prompt_version": "evidence-audit@v0.1",
+                "prompt_hash": "a" * 64,
+                "model": "mock",
+                "mode": "mock",
+                "error_code": "",
+                "error_message": "审计运行失败",
+            }
+        }
+    )
+    audit_summary = explicit_summary["evidence_audit"]
     assert set(audit_summary) == {
         "status",
         "supported",
@@ -984,9 +1094,12 @@ async def test_step_runs_audit_whitelist_and_no_pii_or_quote(tmp_path: Path) -> 
     }
     assert audit_summary["status"] == "verified"
     assert audit_summary["verdict"] == "pass"
-    assert audit_summary["checks_count"] >= 1
+    assert audit_summary["checks_count"] == 1
     assert "reason" not in audit_summary and "checks" not in audit_summary
     assert audit_summary["prompt_version"] == "evidence-audit@v0.1"
+    serialized = json.dumps(explicit_summary, ensure_ascii=False)
+    for pii in ("李雷", "13800138000", "lilei@example.com"):
+        assert pii not in serialized
 
 
 async def test_s3_keeps_sixteen_nodes_and_frozen_edges(tmp_path: Path) -> None:
@@ -1039,6 +1152,40 @@ async def test_s3_keeps_sixteen_nodes_and_frozen_edges(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # 6. 50 份 kit 抽取探针 + resume-009 引擎端到端探针
 # --------------------------------------------------------------------------- #
+async def test_default_match_draft_does_not_invoke_evidence_audit(tmp_path: Path) -> None:
+    """audit-p0 摘出：默认 match_draft 只调 resume-extract + match-score，不调 evidence-audit。"""
+    prov = MockProvider()
+    eng = ScreeningEngine(_settings(tmp_path), provider=prov, registry=build_registry())
+    async with eng:
+        res = await eng.start(
+            "app-audit-extracted",
+            JOB,
+            resume_text=PII_RESUME,
+            resume_doc_id="resume:app-audit-extracted",
+        )
+        assert res.interrupted is True and res.status == "awaiting_hr"
+        rows = await eng.store.list_step_runs(thread_id=res.thread_id)
+    assert prov.calls_by_purpose.get("evidence_audit", 0) == 0
+    assert res.state["evidence_audit"] is None
+    md_rows = [r for r in rows if r["node"] == "match_draft"]
+    assert len(md_rows) == 1
+    md_row = md_rows[0]
+    assert md_row["prompt_version"] == "match-score@v0.2"
+    md_out = json.loads(md_row["output_json"])
+    skills = {s["skill"]: s for s in md_out["skills"]}
+    assert set(skills) == {"resume-extract", "match-score"}
+    assert md_row["prompt_version"] == skills["match-score"]["prompt_version"]
+    assert len(skills["match-score"]["prompt_hash"]) == 64
+    assert "evidence_audit" not in md_out["result"]
+    # 唯一裁判仍由共享校验产出主引用/降级；总分与证据与既有契约一致
+    rep = res.state["match_report"]
+    assert rep["total"] == 59.6 and rep["score_status"] == "scored"
+    for d in rep["dimensions"]:
+        if d["status"] == "scored":
+            assert d["quote"] and d["span"] and d["evidence_ids"]
+            assert d["span"]["field"] == f"dim:{d['id']}"
+
+
 async def test_resume_parse_kit_fifty_documents_extract_probe() -> None:
     docs = json.loads(
         (REPO_ROOT / "tests/fixtures/resume_parse_kit.json").read_text(encoding="utf-8")
@@ -1114,19 +1261,28 @@ async def test_resume_009_engine_end_to_end_v2_evidence_and_audit(tmp_path: Path
             assert m["dimension_evidence_id"].startswith(
                 f"ev:{doc['doc_id']}:dim:{m['dimension_id']}:"
             )
-        audit = state["evidence_audit"]
-        assert audit["status"] == "verified"
-        assert audit["supported"] is True and audit["verdict"] == "pass"
-        assert audit["confidence"] == 0.82
-        assert audit["rubric_version"] == DIMENSION_RULE_VERSION
-        assert audit["prompt_version"] == "evidence-audit@v0.1"
+        # 默认同步链路不调用 evidence-audit：state 为 None、calls 无审计 purpose
+        assert state["evidence_audit"] is None
+        assert "evidence_audit" not in prov.calls_by_purpose
         assert prov.calls_by_purpose == {
             "extract_profile": 1,
             "resume_extract": 1,
             "match_scores": 1,
-            "evidence_audit": 1,
             "blue_team_review": 1,
         }
+        # 显式/离线直调 evidence-audit：独立评分卡仍可用且不改分
+        direct = await _direct_audit(
+            rep["dimensions"],
+            bundle,
+            doc["doc_id"],
+            text=doc["markdown"],
+        )
+        assert direct.ok, direct.error
+        audit = direct.data["audit"]
+        assert audit["supported"] is True and audit["verdict"] == "pass"
+        assert audit["confidence"] == 0.82
+        assert audit["rubric_version"] == DIMENSION_RULE_VERSION
+        assert direct.meta.prompt_version == "evidence-audit@v0.1"
     # 50 份 kit 抽取探针独立覆盖；resume-009 端到端校验 evidence_refs 来自实际 span
     assert len(rep["evidence_refs"]) >= len(scored_dims)
     assert rep["evidence_verified_count"] > 0

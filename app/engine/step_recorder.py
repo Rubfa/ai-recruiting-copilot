@@ -424,9 +424,9 @@ def _derive_primary_meta(
 ) -> dict[str, Any]:
     """选主 Skill 元数据：优先带真实 prompt_hash 的 LLM 调用，其次最后一个调用。
 
-    match_draft 节点内会依次调用 resume-extract / match-score / evidence-audit；
-    节点主 prompt 元数据仍应归属 match-score（报告 prompt_version/hash 口径不变），
-    evidence-audit 作为独立 skill 记录保留在 skills[] 与 result.evidence_audit。
+    默认 match_draft 节点内依次调用 resume-extract / match-score（audit-p0 已摘出同步
+    evidence-audit 调用，资产保留为离线/显式直调）；节点主 prompt 元数据仍归属
+    match-score（报告 prompt_version/hash 口径不变）。
     """
     entries = list(audit or [])
     if not entries:
