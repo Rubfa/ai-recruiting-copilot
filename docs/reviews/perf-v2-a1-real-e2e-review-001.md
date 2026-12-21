@@ -1,8 +1,8 @@
 # A1（观测与按 purpose 的 LLM 预算）独立复评记录
 
-> 复评角色：evaluator-fresh（独立只读复核，不继承历史评审结论）  
-> 复评日期：2026-12-21（Asia/Shanghai）  
-> 任务指定复核基线：工作树 `D:/PythonProject/AI_meeting_perf_v2_a1`，分支 `feature/perf-v2-a1`，HEAD `494d520`（父 `afdd622`，`main` 为 `8bc733c`，未合并 main）  
+> 复评角色：evaluator-fresh（独立只读复核，不继承历史评审结论）
+> 复评日期：2026-12-21（Asia/Shanghai）
+> 任务指定复核基线：工作树 `D:/PythonProject/AI_meeting_perf_v2_a1`，分支 `feature/perf-v2-a1`，HEAD `494d520`（父 `afdd622`，`main` 为 `8bc733c`，未合并 main）
 > 约束遵守：未读取/打印 `.env` 与 API Key；未打印真实简历 PII/原文/quote/完整路径；未发起真实 LLM 调用；未修改代码；未 commit/push/tag；未触碰 8000/8010/8001 服务；除本报告外未写入仓库文件（测试临时目录按任务要求使用主仓库 gitignored 的 `data/_tmp_review_a1/`）。
 
 > **复核期间分支变动说明**：复核开始时 HEAD 为任务指定 `494d520`；复核临近结束时分支新增两个仅文档提交 `96b61a3`、`14ef695`（`git diff --stat 494d520..HEAD` 仅 `docs/reviews/perf-v2-a1-real-e2e-runbook-001.md`，+23/-17），HEAD 变为 `14ef695`。代码、测试、证据文档 `perf-v2-a1-real-e2e-001.md` 与 `494d520` 完全一致；`main` 未变（`8bc733c`），分支仍未合并 main 且与 `origin/feature/perf-v2-a1` 同步。本报告的文件行号与实测均基于任务指定基线 `494d520`（代码同 `afdd622`）。

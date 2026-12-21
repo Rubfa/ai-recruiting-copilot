@@ -2,7 +2,7 @@
 
 ## 1. 结论
 
-- **通过（单次真实链路）**：修复后的 `feature/perf-v2-a1` 在真实 `.env` 模式下完成 1 次真实简历筛选，`resume-extract` 正常返回，不再出现 `LLM_EMPTY_OUTPUT` / 3 次重试。
+- **通过（3 次真实链路，同一份真实简历与金标 JD）**：修复后的 `feature/perf-v2-a1` 在真实 `.env` 模式下完成 3 次真实简历筛选（`app-a1fix-001`/`002`/`003`；首次为根因验证，后两次补运行期阶段与事件证据），`resume-extract` 均正常返回，不再出现 `LLM_EMPTY_OUTPUT` / 3 次重试。
 - 统计级验收、真实浏览器 E2E、真实 RAG（当前环境为 `hash` 降级）、题单/面试链路**未验收**，本记录不将其包装为已验收。
 
 ## 2. 被测基线与隔离环境
@@ -16,7 +16,7 @@
 | 对象存储 | 本地回退（`MINIO_ENDPOINT` 置空；`backend=local`） |
 | RAG | `built=false`、`backend=local_seed`、`embedding_backend=hash`、`reranker_backend=hash`、`degraded=true`（既有环境状态，本次筛选未进入题单阶段） |
 | 真实简历/JD | 用户本机真实 PDF（路径/姓名不落库）、金标 `tests/fixtures/golden/jd-ai-agent/jd.json` |
-| 单次授权口径 | 共 3 次真实筛选：目录 A（`data/_a1_real_fix_20261221`）1 次 `app-a1fix-001`；目录 B（`data/_a1_real_fix_20261221_b`）2 次 `app-a1fix-002`/`app-a1fix-003`（其中 002 因蓝军触发二次复核，含额外 LLM 调用）。每次筛选的 LLM skill 调用数见 §4/§8；未重跑题单/面试 |
+| 单次授权口径 | 共 3 次真实筛选：目录 A（`data/_a1_real_fix_20261221`）1 次 `app-a1fix-001`；目录 B（`data/_a1_real_fix_20261221_b`）2 次 `app-a1fix-002`/`app-a1fix-003`（其中 002 因蓝军触发二次复核，含额外 LLM 调用）。每次筛选的 LLM skill 调用数见 §4/§8；未重跑题单/面试。执行时间：`step_runs.created_at` 为 UTC 05:46:38 / 05:56:07 / 05:58:21，即 Asia/Shanghai 13:46:38 / 13:56:07 / 13:58:21；运行时业务代码与 `afdd622` 一致，之后的 `96b61a3`/`14ef695`/`494d520` 仅改文档 |
 
 ## 3. 调用过程（脱敏）
 
@@ -36,9 +36,9 @@
 | `repair-evidence` | `ok=true`、`finish_reason=stop`、`max_tokens=null`、`truncated=false`、`prompt_tokens=9711`、`completion_tokens=4315`、`tokens=14026`、`latency_ms=19050.847`、`model=deepseek-flash` |
 | `blue-team-review` | `ok=true`、`finish_reason=stop`、`max_tokens=null`、`truncated=false`、`prompt_tokens=6493`、`completion_tokens=1241`、`tokens=7734`、`latency_ms=6596.781`、`model=deepseek-flash` |
 | LLM 调用数 | 本次筛选共 **5 次 LLM skill 调用**：`extract-profile`、`resume-extract`、`match-score`、`repair-evidence`、`blue-team-review` 各 1 次（`ingest-parse` 为确定性节点，不计入）；此前写“4 次”漏列 `extract-profile`，已在此更正 |
-| `step_runs` 行数 | 10 行（`ingest_parse`、`extract_profile`、`hard_filter`、`match_draft`、`evidence_verify`×2、`repair_evidence`、`aggregate_score`、`blue_team_reflect`、`hr_gate`） |
+| `step_runs` 行数 | 10 行（`ingest_parse`、`extract_profile`、`hard_filter`、`match_draft`、`evidence_verify`、`repair_evidence`、`evidence_verify`、`aggregate_score`、`blue_team_reflect`、`hr_gate`；`latency_ms` 取自 `output_json.skills[]` 明细） |
 | 失败/重试信号 | 无 `LLM_EMPTY_OUTPUT`、无 `LLM_TRUNCATED`、无 `resume_extract_failed`；每次 LLM skill 调用在 `step_runs` 中恰出现 1 条（`ok=true`），无 schema 重试追加条目；`match_draft.skills` 恰含 `resume-extract` 与 `match-score` 各 1 条 |
-| 匹配报告 | `match_report` 已生成（11 维）；`total=null`、`decision_suggestion=待人工核实`、`flags=['optional_dim_zeroed:d08','optional_dim_zeroed:d09','insufficient_core:d04','evidence_repair_started:d03,d10']`；`hard_gate` 已通过，`d04` 为证据不足，属业务判定而非提取失败。注意此时 `match_reports` 数据表为空，报告在响应 JSON/图快照中，`/api/screenings/{id}/report` 可读；落表发生在 HR 决策后的持久化节点，本次未触发 HR 决策 |
+| 匹配报告 | `match_report` 已生成（11 维）；`total=null`、`decision_suggestion=待人工核实`、`flags=['optional_dim_zeroed:d08','optional_dim_zeroed:d09','insufficient_core:d04','evidence_repair_started:d03,d10']`；`hard_gate` 已通过，`d04` 为证据不足，属业务判定而非提取失败。注意此时 `match_reports` 数据表为空，报告内容在创建响应 JSON 与图快照中（`/api/screenings/{id}/report` 路由存在，但本次隔离产物未保存其真实 GET 响应，见 §6）；落表发生在 HR 决策后的持久化节点，本次未触发 HR 决策 |
 | 脱敏 | 本记录不含真实姓名、简历原文、quote、完整文件路径、API Key；`.env` 未被读取或打印 |
 
 ## 5. 与失败基线的对照
@@ -58,7 +58,8 @@
 - schema 重试次数没有独立的持久化计数字段可直接证明为 0；本次依据 `step_runs` 中每个 LLM skill 仅 1 条 `ok=true` 记录、无重试追加条目与无错误码推断未发生重试。
 - 运行中 `stage`/`stage_state`、阶段序列与 `/events` 的 `type=stage` 事件已在 §8 的第 2、3 次真实运行中实测（此前 §1 首轮探针未轮询，已补测）；`/events` 在完成后的最终响应只保留 `run_status`/`snapshot`，`stage` 事件仅在运行期间可见，该现象如实记录。
 - 失败路径若网关未返回 `finish_reason`，实现会以最近一次失败调用的 `last_finish_reason` 兜底；这是为避免误判截断的既有约定，本次真实成功链路未受影响，失败场景需由单测覆盖。
-- `hr_gate` 步骤的 `error=interrupted` 是 LangGraph 人工门中断的正常语义，不是执行失败；POST 墙钟耗时（如 86.5s）与各步骤耗时之和存在精度/调度差异，以 step_runs 的 `latency_ms` 为准。
+- `hr_gate` 步骤的 `error=interrupted` 是 LangGraph 人工门中断的正常语义，不是执行失败；POST 墙钟耗时（如 86.5s）与各步骤耗时之和存在精度/调度差异，以 skill 明细 `step_runs.output_json.skills[].latency_ms` 为准（与步骤级 `step_runs.latency_ms` 相差约 0.07–1.0ms）。
+- `GET /api/screenings/{id}/report` 的真实 GET 响应未在隔离产物中保存；报告内容由创建响应 `match_report` 11 维确认（该路由代码存在，见 `app/api/app.py:1214`）。
 - A1 分支是否合并 `main`、性能方案 A2/A3/B 是否启动，待用户确认。
 
 ## 7. 复评入口
@@ -95,8 +96,8 @@
 | `match-score` | 1 | 1 | 0 | 1 | 13636（9236+4400） | 版本 `match-score@v0.2`，latency 15570.227ms |
 | `repair-evidence` | 1 | 1 | 0 | 1 | 9897（9499+398） | 版本 `match-evidence-repair@v0.2`，latency 2247.573ms |
 | `blue-team-review` | 1 | 1 | 0 | 1 | 8532（6690+1842） | 版本 `blue-team-review@v0.1`，latency 14777.233ms |
-| `ingest-parse` | 1 | 1 | 0 | 0 | 0 | 确定性节点，`mode=real:deepseek-flash` 仅为记录字段，无 LLM 调用 |
+| `ingest-parse` | 1 | 1 | 0 | 0 | 0 | 确定性节点，`model=real:deepseek-flash`（`mode=real`）仅为记录字段，无 LLM 调用 |
 
 - `load_skill_metrics` 的 `by_skill` 中 `model`/`max_tokens` 聚合字段本次为 `None`；上表模型与预算字段来自 `step_runs.output_json.skills[]`，`calls/ok/failed/usage_known_calls` 来自 `by_skill`，两者已交叉核对一致（5 个 LLM skill 均 calls=ok=usage_known_calls=1、failed=0）。
-- 运行 3 的 `step_runs` 仍为 10 行；`match_reports` 表为空、报告从 `GET /api/screenings/app-a1fix-003/report` 与创建响应可读（`total=null` 为 `d04` 证据不足的业务判定）。
+- 运行 3 的 `step_runs` 仍为 10 行；`match_reports` 表为空，报告内容见创建响应 `match_report` 与图快照（`/api/screenings/app-a1fix-003/report` 路由存在，但本次隔离产物未保存该 GET 响应，列为未留证边界；`total=null` 为 `d04` 证据不足的业务判定）。
 - 3 次运行均未出现 `LLM_EMPTY_OUTPUT`、`LLM_TRUNCATED`、`resume_extract_failed`；`resume-extract` 均一次成功、`max_tokens=null`、`finish_reason=stop`。
