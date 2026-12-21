@@ -138,6 +138,80 @@ def test_usage_accumulates_across_truncation_repair_attempts() -> None:
     assert resp.completion_tokens == 70
 
 
+def test_complete_http_retry_then_success_reports_final_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(500, text="upstream error")
+        return _response(
+            '{"a": 1}',
+            finish_reason="stop",
+            usage={"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+        )
+
+    provider = _provider(handler, max_retries=1, json_repair_max=0)
+    resp = asyncio.run(provider.complete(_req()))
+    assert calls == 2
+    assert resp.tokens == 40 and resp.prompt_tokens == 30 and resp.completion_tokens == 10
+    assert resp.finish_reason == "stop" and resp.repaired is False
+
+
+def test_complete_empty_output_then_success_accumulates_usage() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _response(
+                "",
+                finish_reason="stop",
+                usage={"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100},
+            )
+        return _response(
+            '{"a": 1}',
+            finish_reason="stop",
+            usage={"prompt_tokens": 110, "completion_tokens": 20, "total_tokens": 130},
+        )
+
+    provider = _provider(handler, max_retries=1, json_repair_max=0)
+    resp = asyncio.run(provider.complete(_req()))
+    assert calls == 2
+    assert resp.tokens == 230
+    assert resp.prompt_tokens == 210 and resp.completion_tokens == 20
+    assert resp.finish_reason == "stop" and resp.truncated is False
+
+
+def test_repair_success_without_finish_reason_is_not_falsely_truncated() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _response(
+                '{"a": 1}',
+                finish_reason="length",
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+        # 修复成功但网关未返回 finish_reason：不得沿用上一次的 length 误判为截断
+        return _response(
+            '{"a": 1}',
+            finish_reason=None,
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )
+
+    provider = _provider(handler, json_repair_max=1)
+    resp = asyncio.run(provider.complete(_req(max_tokens=2048)))
+    assert calls == 2
+    assert resp.repaired is True and resp.truncated is False
+    assert resp.finish_reason == ""
+    assert resp.tokens == 30
+
+
 def test_truncated_failure_error_carries_accumulated_usage_and_finish_reason() -> None:
     calls = 0
 

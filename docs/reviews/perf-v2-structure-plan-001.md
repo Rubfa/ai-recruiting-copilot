@@ -254,7 +254,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_idem
 
 | 候选 | 内容 | 主要文件 |
 | --- | --- | --- |
-| A1 观测/配置接口 | skills 明细投影 + stage 运行中记录 + `LLMRequest` model/max_tokens/timeout + max_tokens 三来源优先级 + finish_reason/usage 记录（默认行为不变） | `app/providers/llm.py`、`app/core/settings.py`、`config/settings.yaml`、`app/engine/step_recorder.py`、`app/skills/base.py`、`app/skills/scenario1.py`/`scenario2.py` 传参、新 `app/services/metrics.py`（或 helper） |
+| A1 观测/配置接口 | skills 明细投影 + stage 运行中记录 + `LLMRequest` model/max_tokens/timeout + max_tokens 默认不下发/显式 purpose 配置才下发（manifest 仅作上限校验）+ finish_reason/usage 记录（默认行为不变） | `app/providers/llm.py`、`app/core/settings.py`、`config/settings.yaml`、`app/engine/step_recorder.py`、`app/skills/base.py`、`app/skills/scenario1.py`/`scenario2.py` 传参、新 `app/services/metrics.py`（或 helper） |
 | A2 异步队列/状态 | `screening_jobs` + worker + 恢复/取消/关停 + API 状态矩阵 + 列表合并 + 前端排队/进行中/失败重试 UI | `app/core/db.py`、`app/engine/service.py`、新 `app/engine/job_worker.py`、`app/api/app.py`、`web/src/api/*`、`CandidatesView.vue`/`ReportsView.vue`/`ReportDetailView.vue`/`QuestionSetsView.vue`/`QuestionSetDetailView.vue` |
 | A3 阶段优化 | resume-extract 瘦身/配置化、question 3 批并行 + 补题契约、面试 analyze 优化 + evaluate pending/SSE 流式、模型分层效果 | `app/skills/scenario1.py`、`scenario2.py`、`interview_service.py`、`interview_graph.py`（仅必要小心）、`app/api/app.py`、`web/src/views/InterviewRoomView.vue` |
 | A4 收尾 | README/runbook/配置文档、旧同步路径清理（如有）、性能报告（脱敏） | 文档 |

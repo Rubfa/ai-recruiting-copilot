@@ -348,8 +348,8 @@ class OpenAICompatibleProvider:
                 accum_completion_tokens = (accum_completion_tokens or 0) + int(completion_tokens)
             if finish_reason:
                 last_finish_reason = finish_reason
-            else:
-                finish_reason = last_finish_reason
+            # 注意：本次响应缺少 finish_reason 时保持空串，不能回填上一次的 finish_reason，
+            # 否则上一次 length + 本次成功但缺字段会被误判为截断（只在失败路径用 last_finish_reason 兜底）。
 
             err: LLMProviderError | None = None
             if finish_reason == "length":
@@ -395,7 +395,7 @@ class OpenAICompatibleProvider:
                 err.tokens = accum_tokens
                 err.prompt_tokens = accum_prompt_tokens
                 err.completion_tokens = accum_completion_tokens
-                err.finish_reason = finish_reason or ""
+                err.finish_reason = finish_reason or last_finish_reason
                 raise err
             repair_used += 1
             if err.code == "LLM_TRUNCATED":

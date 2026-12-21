@@ -409,3 +409,36 @@ def test_step_recorder_skill_summary_contains_a1_fields() -> None:
     assert entry["finish_reason"] == "stop"
     assert entry["truncated"] is False
     assert entry["tokens"] == 50
+
+
+def test_step_recorder_failed_skill_keeps_usage_and_truncated_fields() -> None:
+    from app.engine.step_recorder import _summarize_skills
+
+    audit = [
+        {
+            "skill": "resume-extract",
+            "ok": False,
+            "error": {"code": "LLM_TRUNCATED", "message": "truncated", "retryable": True},
+            "meta": SkillMeta(
+                skill="resume-extract",
+                skill_version="0.2.0",
+                prompt_version="resume-extract@v0.2",
+                prompt_hash="h" * 64,
+                model="deepseek-flash",
+                mode="real",
+                latency_ms=90000.0,
+                tokens=36,
+                prompt_tokens=22,
+                completion_tokens=14,
+                max_tokens=None,
+                finish_reason="length",
+                truncated=True,
+            ).model_dump(mode="json"),
+        }
+    ]
+    entry = _summarize_skills(audit)[0]
+    assert entry["ok"] is False
+    assert entry["error_code"] == "LLM_TRUNCATED"
+    assert entry["tokens"] == 36 and entry["prompt_tokens"] == 22 and entry["completion_tokens"] == 14
+    assert entry["max_tokens"] is None
+    assert entry["finish_reason"] == "length" and entry["truncated"] is True
