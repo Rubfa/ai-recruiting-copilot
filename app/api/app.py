@@ -1024,7 +1024,10 @@ def create_app(
             "page_count": doc.get("page_count"),
             "sha256": doc.get("sha256"),
         }
-        return _ok(request, {"document": document, "text": text, "raw_available": raw_available})
+        response = _ok(request, {"document": document, "text": text, "raw_available": raw_available})
+        # 简历全文含 PII，禁止浏览器/代理缓存（与 /file 的 no-store 口径一致）。
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @application.get("/api/resumes/{doc_id}/file")
     async def get_resume_file(request: Request, doc_id: str) -> Response:

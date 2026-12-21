@@ -67,7 +67,15 @@ def _upload_resume(client: TestClient, name: str = RESUME_NAME, raw: bytes = RES
     return client.post("/api/resumes", files={"file": (name, raw, "text/markdown")})
 
 
-def _insert_document(tmp_path: Path, *, doc_id: str, kind: str, sha256: str, markdown_ref: str) -> None:
+def _insert_document(
+    tmp_path: Path,
+    *,
+    doc_id: str,
+    kind: str,
+    sha256: str,
+    markdown_ref: str,
+    filename: str | None = None,
+) -> None:
     conn = sqlite3.connect(str(tmp_path / "recruit.sqlite"), timeout=5)
     try:
         conn.execute(
@@ -77,7 +85,7 @@ def _insert_document(tmp_path: Path, *, doc_id: str, kind: str, sha256: str, mar
              created_at, updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                doc_id, kind, "manual", "", f"{doc_id}.md", sha256, markdown_ref, "markdown",
+                doc_id, kind, "manual", "", filename or f"{doc_id}.md", sha256, markdown_ref, "markdown",
                 "parsed", 1, "[]", markdown_ref, None, None,
                 "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
             ),
@@ -97,6 +105,8 @@ def test_resume_content_returns_full_text_and_whitelisted_document(env):
 
     resp = client.get(f"/api/resumes/{doc_id}/content")
     assert resp.status_code == 200, resp.text
+    # 简历全文含 PII，禁止浏览器/代理缓存（与 /file 口径一致）。
+    assert resp.headers.get("cache-control") == "no-store"
     body = resp.json()
     assert body["ok"] is True
     data = body["data"]
@@ -106,10 +116,12 @@ def test_resume_content_returns_full_text_and_whitelisted_document(env):
     assert data["document"]["filename"] == RESUME_NAME
     assert data["document"]["parse_status"] == "parsed"
     assert data["document"]["sha256"] == hashlib.sha256(raw).hexdigest()
-    # 只返回展示所需白名单字段，不暴露对象存储内部 key。
+    # 只返回展示所需白名单字段（精确键集合），不暴露对象存储内部 key。
+    assert set(data["document"].keys()) == {
+        "doc_id", "kind", "filename", "parser", "parse_status", "page_count", "sha256",
+    }
     assert "minio_key" not in data["document"]
     assert "markdown_ref" not in data["document"]
-    assert "objects" not in json.dumps(data, ensure_ascii=False)
 
 
 def test_resume_file_returns_raw_bytes_with_security_headers(env):
@@ -231,3 +243,71 @@ def test_match_report_resume_doc_id_can_open_original_resume(env):
     file_resp = client.get(f"/api/resumes/{report['resume_doc_id']}/file")
     assert file_resp.status_code == 200
     assert file_resp.content == raw
+
+
+@pytest.mark.parametrize(
+    ("filename", "raw", "expected_media", "expected_disposition"),
+    [
+        ("候选人.pdf", b"%PDF-1.4\n%fake\n", "application/pdf", "inline"),
+        (
+            "候选人.docx",
+            b"PK\x03\x04fake-docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "attachment",
+        ),
+        ("候选人.txt", "纯文本简历".encode("utf-8"), "text/plain", "attachment"),
+        ("候选人.md", b"# md", "text/markdown", "attachment"),
+        ("候选人.bin", b"\x00\x01", "application/octet-stream", "attachment"),
+    ],
+)
+def test_resume_file_media_type_and_disposition_by_suffix(env, filename, raw, expected_media, expected_disposition):
+    """A9：仅 PDF 内联预览；其余后缀一律按附件下载并映射白名单媒体类型（未知后缀 octet-stream）。"""
+    client, tmp_path = env
+    doc_id = f"resume-{hashlib.sha256(raw).hexdigest()[:16]}"
+    sha = hashlib.sha256(raw).hexdigest()
+    markdown_ref = f"parsed/{doc_id}.md"
+    _insert_document(
+        tmp_path,
+        doc_id=doc_id,
+        kind="resume",
+        sha256=sha,
+        markdown_ref=markdown_ref,
+        filename=filename,
+    )
+    raw_path = tmp_path / "objects" / "raw" / doc_id / sha
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(raw)
+
+    resp = client.get(f"/api/resumes/{doc_id}/file")
+    assert resp.status_code == 200, resp.text
+    assert resp.content == raw
+    headers = {k.lower(): v for k, v in resp.headers.items()}
+    assert headers["content-type"].lower().startswith(expected_media)
+    assert headers["content-disposition"].startswith(f"{expected_disposition}; filename=")
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["cache-control"] == "no-store"
+    assert "filename*=UTF-8''" in headers["content-disposition"]
+
+
+def test_resume_view_endpoints_do_not_write_business_tables(env):
+    """A12：/content 与 /file 是纯读接口，调用前后业务表行数不变。"""
+    client, tmp_path = env
+    raw = RESUME_TEXT.encode("utf-8")
+    uploaded = _upload_resume(client, RESUME_NAME, raw)
+    assert uploaded.status_code == 201, uploaded.text
+    doc_id = uploaded.json()["data"]["document"]["doc_id"]
+
+    tables = ("screening_runs", "match_reports", "hr_decisions", "outbox", "step_runs", "documents")
+
+    def _counts() -> dict[str, int]:
+        conn = sqlite3.connect(str(tmp_path / "recruit.sqlite"), timeout=5)
+        try:
+            return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+        finally:
+            conn.close()
+
+    before = _counts()
+    for _ in range(2):
+        assert client.get(f"/api/resumes/{doc_id}/content").status_code == 200
+        assert client.get(f"/api/resumes/{doc_id}/file").status_code == 200
+    assert _counts() == before

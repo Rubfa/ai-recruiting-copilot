@@ -161,16 +161,23 @@ const resumeFileHref = computed(() =>
   resumeDocId.value && resumeRawAvailable.value ? resumeFileUrl(resumeDocId.value) : '',
 )
 
-// 高亮分段：优先使用后端校验过的字符偏移（与证据同一口径），偏移非法时回退 quote 首次出现位置
+// 后端 char_start/char_end 是 Python Unicode 码点偏移，前端 String#slice 按 UTF-16 码元，
+// 含 emoji/非 BMP 字符时直接 slice 会偏位；统一用 Array.from 按码点切分与校验。
+function codePointLength(value: string): number {
+  return Array.from(value).length
+}
+
+// 高亮分段：优先使用后端校验过的码点偏移（与证据同一口径），偏移非法时回退 quote 首次出现位置
 const resumeSegments = computed<{ text: string; mark: boolean }[]>(() => {
   const text = resumeText.value
   if (!text) return []
+  const chars = Array.from(text)
   const hl = resumeHighlight.value
-  if (hl && hl.start >= 0 && hl.end > hl.start && hl.end <= text.length) {
+  if (hl && hl.start >= 0 && hl.end > hl.start && hl.end <= chars.length) {
     return [
-      { text: text.slice(0, hl.start), mark: false },
-      { text: text.slice(hl.start, hl.end), mark: true },
-      { text: text.slice(hl.end), mark: false },
+      { text: chars.slice(0, hl.start).join(''), mark: false },
+      { text: chars.slice(hl.start, hl.end).join(''), mark: true },
+      { text: chars.slice(hl.end).join(''), mark: false },
     ].filter((seg) => seg.text.length > 0)
   }
   return [{ text, mark: false }]
@@ -456,6 +463,7 @@ function resolveHighlightRange(text: string, span: EvidenceSpan | null): { start
   if (!span || !text) return null
   const start = span.char_start
   const end = span.char_end
+  const total = codePointLength(text)
   if (
     typeof start === 'number' &&
     typeof end === 'number' &&
@@ -463,14 +471,19 @@ function resolveHighlightRange(text: string, span: EvidenceSpan | null): { start
     Number.isInteger(end) &&
     start >= 0 &&
     end > start &&
-    end <= text.length
+    end <= total
   ) {
     return { start, end }
   }
+  // 回退：quote 字面首次出现位置（后端回验可能折叠过空白；落空时仅不高亮，不报错）。
+  // indexOf 返回 UTF-16 下标，需换算为码点下标后再与 resumeSegments 对齐。
   const quote = String(span.quote || '')
   if (quote) {
     const idx = text.indexOf(quote)
-    if (idx >= 0) return { start: idx, end: idx + quote.length }
+    if (idx >= 0) {
+      const cpStart = codePointLength(text.slice(0, idx))
+      return { start: cpStart, end: cpStart + codePointLength(quote) }
+    }
   }
   return null
 }
