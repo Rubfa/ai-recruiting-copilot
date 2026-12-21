@@ -250,7 +250,9 @@ def test_screenings_list_adds_filename_job_title_and_supports_filters(tmp_path):
                 "/api/screenings",
                 json={"application_id": app_id, "job_id": job_id, "resume_doc_id": doc_id},
             )
-            assert resp.status_code == 201, resp.text
+            assert resp.status_code == 202, resp.text
+            got_screen = client.get(f"/api/screenings/{app_id}?run_version=1")
+            assert got_screen.status_code == 200, got_screen.text
             # 待定决策使运行行落库（不改变 additive 字段语义）
             decision = client.post(
                 "/api/decisions",

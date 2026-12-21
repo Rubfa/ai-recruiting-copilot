@@ -101,8 +101,10 @@ def test_health_and_full_flow_expose_rag_status(env):
         "/api/screenings",
         json={"job_id": job["job_id"], "resume_doc_id": doc_id, "application_id": "app-rag-status-001"},
     )
-    assert screening.status_code == 201, screening.text
-    sdata = screening.json()["data"]
+    assert screening.status_code == 202, screening.text
+    got_screen = client.get("/api/screenings/app-rag-status-001?run_version=1")
+    assert got_screen.status_code == 200, got_screen.text
+    sdata = got_screen.json()["data"]
     _assert_hash_degraded(sdata.get("rag_status") or {}, context="创建筛选项 rag_status")
     _assert_hash_degraded(
         (sdata.get("match_report") or {}).get("rag_status") or {},
@@ -124,8 +126,10 @@ def test_health_and_full_flow_expose_rag_status(env):
             "operator": "hr-test",
         },
     )
-    assert decided.status_code == 200, decided.text
-    ddata = decided.json()["data"]
+    assert decided.status_code == 202, decided.text
+    got_decided = client.get("/api/screenings/app-rag-status-001?run_version=1")
+    assert got_decided.status_code == 200, got_decided.text
+    ddata = got_decided.json()["data"]
     _assert_hash_degraded(ddata.get("rag_status") or {}, context="决策后 rag_status")
     qs_summary = ddata.get("question_set") or {}
     assert qs_summary.get("count", 0) >= 10

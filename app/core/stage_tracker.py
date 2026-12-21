@@ -22,6 +22,7 @@ _STAGES_MAX = 256
 _CURRENT_SCOPE: ContextVar[tuple[str, int] | None] = ContextVar("stage_current_scope", default=None)
 _LOCK = threading.Lock()
 _STAGES: dict[tuple[str, int], dict[str, Any]] = {}
+_STAGE_LISTENERS: list[Any] = []
 
 _STATE_BY_PHASE = {
     "start": "running",
@@ -140,6 +141,21 @@ def report_stage(stage: str, *, phase: str = "start") -> None:
             del history[: len(history) - _HISTORY_MAX]
         if len(_STAGES) > _STAGES_MAX:
             _evict_stages_locked(key)
+        snapshot = {
+            "scope_id": key[0],
+            "version": key[1],
+            "stage": entry.get("stage") or stage_name,
+            "state": state,
+            "phase": phase,
+            "updated_at": now,
+        }
+        listeners = list(_STAGE_LISTENERS)
+    # 监听器在锁外调用，单个监听器异常不得影响图执行
+    for listener in listeners:
+        try:
+            listener(snapshot)
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def get_stage(key: str, version: int = 0, *, include_history: bool = False) -> dict[str, Any] | None:
@@ -163,6 +179,19 @@ def is_running_stage(info: dict[str, Any] | None) -> bool:
     return bool(info) and info.get("state") == "running"
 
 
+def register_stage_listener(listener: Any) -> None:
+    """注册阶段变化监听器（A2 worker 用于同步 screening_jobs.stage）。"""
+    with _LOCK:
+        if listener not in _STAGE_LISTENERS:
+            _STAGE_LISTENERS.append(listener)
+
+
+def unregister_stage_listener(listener: Any) -> None:
+    with _LOCK:
+        if listener in _STAGE_LISTENERS:
+            _STAGE_LISTENERS.remove(listener)
+
+
 def reset_stages() -> None:
     """清空进程内阶段记录（测试隔离用）。"""
     with _LOCK:
@@ -173,8 +202,10 @@ __all__ = [
     "get_stage",
     "is_running_stage",
     "node_stage_name",
+    "register_stage_listener",
     "report_stage",
     "reset_stages",
     "skill_stage_name",
     "stage_scope",
+    "unregister_stage_listener",
 ]

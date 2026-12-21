@@ -429,8 +429,10 @@ def test_second_blue_team_failure_preserves_unresolved_flags(tmp_path: Path) -> 
         created = client.post(
             "/api/screenings", json={"job_id": job_id, "resume_doc_id": doc_id, "application_id": app_id}
         )
-        assert created.status_code == 201, created.text
-        data = created.json()["data"]
+        assert created.status_code == 202, created.text
+        got = client.get(f"/api/screenings/{app_id}?run_version=1")
+        assert got.status_code == 200, got.text
+        data = got.json()["data"]
         flags = data["match_report"]["flags"]
         assert "reflection_unresolved" in flags
         assert any(f.startswith("blue_team_failed:LLM_TEST_FAIL") for f in flags), flags
@@ -445,7 +447,10 @@ def test_second_blue_team_failure_preserves_unresolved_flags(tmp_path: Path) -> 
             "/api/decisions",
             json={"application_id": app_id, "decision": "通过", "reason": "复评失败但保留标记"},
         )
-        assert decided.status_code == 200, decided.text
+        assert decided.status_code == 202, decided.text
+        done_view = client.get(f"/api/screenings/{app_id}?run_version=1")
+        assert done_view.status_code == 200
+        assert done_view.json()["data"]["status"] == "completed"
         report_api = client.get(f"/api/screenings/{app_id}/report")
         assert report_api.status_code == 200, report_api.text
         report = report_api.json()["data"]["report"]

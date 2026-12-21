@@ -31,6 +31,8 @@ _TEST_ENV_DEFAULTS: dict[str, str] = {
     "BGE_M3_MODEL_PATH": "",
     "BGE_RERANKER_PATH": "",
     "EMBEDDING_DEVICE": "",
+    # A2：测试默认 inline 任务执行（POST 仍返回 202 + job_id，但提交请求内同步执行完成）
+    "SCREENING_JOBS_MODE": "inline",
 }
 for _key, _value in _TEST_ENV_DEFAULTS.items():
     # D-RAG-06：显式空值覆盖外壳环境，防止已注入的 BGE_M3_MODEL_PATH/BGE_RERANKER_PATH/EMBEDDING_DEVICE

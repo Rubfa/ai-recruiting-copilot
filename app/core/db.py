@@ -17,6 +17,7 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -43,6 +44,7 @@ BUSINESS_TABLES: tuple[str, ...] = (
     "config_snapshots",
     "outbox",
     "question_stats",
+    "screening_jobs",
 )
 
 # 兼容旧 API：table_counts() 仍统计原有 5 表
@@ -119,6 +121,39 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at TEXT NOT NULL,
     delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0,1))
 );
+
+-- A2：场景一异步任务队列（与业务 screening_runs 结果读模型分离；单进程 worker）
+CREATE TABLE IF NOT EXISTS screening_jobs (
+    job_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL,
+    run_version INTEGER NOT NULL CHECK (run_version >= 1),
+    action TEXT NOT NULL CHECK (action IN ('screen','decision_pass','decision_reject')),
+    status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled')),
+    stage TEXT,
+    progress_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(progress_json)),
+    error_code TEXT,
+    error_message TEXT,
+    idempotency_key TEXT,
+    idempotency_scope TEXT NOT NULL DEFAULT '',
+    request_hash TEXT,
+    request_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(request_json)),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    recovery_count INTEGER NOT NULL DEFAULT 0,
+    cancel_requested_at TEXT,
+    lease_until TEXT,
+    heartbeat_at TEXT,
+    trace_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_active
+  ON screening_jobs(application_id) WHERE status IN ('queued','running');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_idem
+  ON screening_jobs(idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_screening_jobs_status
+  ON screening_jobs(status, updated_at);
 
 -- ---------------------------------------------------------------------------
 -- 冻结数据模型业务表（P0-G1-4）
@@ -372,6 +407,39 @@ class RunVersionConflictError(RuntimeError):
     """并发驳回无法安全创建新版本（版本号被其它运行占用且 parent 不匹配）。"""
 
     code = "RUN_VERSION_CONFLICT"
+
+
+class ScreeningJobActiveError(RuntimeError):
+    """同一 application 已有 queued/running 的筛选任务（活跃唯一索引）。"""
+
+    code = "SCREENING_JOB_ACTIVE"
+
+    def __init__(self, application_id: str, active_job: dict[str, Any] | None = None) -> None:
+        self.application_id = application_id
+        self.active_job = active_job
+        super().__init__(f"申请 {application_id} 已有活跃筛选任务，请等待完成或先取消")
+
+
+class ScreeningJobIdempotencyConflictError(RuntimeError):
+    """同 Idempotency-Key 但请求体 hash 不一致。"""
+
+    code = "IDEMPOTENCY_CONFLICT"
+
+
+def _utc_after(seconds: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=float(seconds))).isoformat(timespec="seconds")
+
+
+def _decode_screening_job_row(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    for src, dst in (("progress_json", "progress"), ("request_json", "request")):
+        raw = out.pop(src, None)
+        try:
+            parsed = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        out[dst] = parsed if isinstance(parsed, dict) else {}
+    return out
 
 
 @dataclass
@@ -1055,6 +1123,329 @@ class BusinessStore:
             await self._conn.commit()
             sent.append(ev["event_id"])
         return sent
+
+    # ------------------------------------------------------------------ #
+    # screening_jobs（A2 异步任务队列；单一真相在队列表，screening_runs 仍是结果读模型）
+    # ------------------------------------------------------------------ #
+    async def get_screening_job(self, job_id: str) -> dict[str, Any] | None:
+        cur = await self._conn.execute("SELECT * FROM screening_jobs WHERE job_id=?", (job_id,))
+        row = await cur.fetchone()
+        return _decode_screening_job_row(dict(row)) if row is not None else None
+
+    async def find_screening_job_by_idempotency(
+        self, application_id: str, action: str, run_version: int, key: str | None
+    ) -> dict[str, Any] | None:
+        if not key:
+            return None
+        scope = f"{application_id}|{action}|{int(run_version)}"
+        cur = await self._conn.execute(
+            "SELECT * FROM screening_jobs WHERE idempotency_scope=? AND idempotency_key=?",
+            (scope, key),
+        )
+        row = await cur.fetchone()
+        return _decode_screening_job_row(dict(row)) if row is not None else None
+
+    async def get_active_screening_job(
+        self, application_id: str, *, action: str | None = None, run_version: int | None = None
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM screening_jobs WHERE application_id=? AND status IN ('queued','running')"
+        args: list[Any] = [application_id]
+        if action:
+            sql += " AND action=?"
+            args.append(action)
+        if run_version is not None:
+            sql += " AND run_version=?"
+            args.append(int(run_version))
+        sql += " ORDER BY created_at DESC, job_id DESC LIMIT 1"
+        cur = await self._conn.execute(sql, tuple(args))
+        row = await cur.fetchone()
+        return _decode_screening_job_row(dict(row)) if row is not None else None
+
+    async def get_latest_screening_job(
+        self, application_id: str, *, run_version: int | None = None, action: str | None = None
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM screening_jobs WHERE application_id=?"
+        args: list[Any] = [application_id]
+        if run_version is not None:
+            sql += " AND run_version=?"
+            args.append(int(run_version))
+        if action:
+            sql += " AND action=?"
+            args.append(action)
+        sql += " ORDER BY created_at DESC, job_id DESC LIMIT 1"
+        cur = await self._conn.execute(sql, tuple(args))
+        row = await cur.fetchone()
+        return _decode_screening_job_row(dict(row)) if row is not None else None
+
+    async def list_screening_jobs(
+        self,
+        *,
+        application_id: str | None = None,
+        statuses: tuple[str, ...] | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM screening_jobs WHERE 1=1"
+        args: list[Any] = []
+        if application_id is not None:
+            sql += " AND application_id=?"
+            args.append(application_id)
+        if active_only:
+            sql += " AND status IN ('queued','running')"
+        elif statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            sql += f" AND status IN ({placeholders})"
+            args.extend(statuses)
+        sql += " ORDER BY updated_at DESC, created_at DESC, job_id DESC"
+        cur = await self._conn.execute(sql, tuple(args))
+        return [_decode_screening_job_row(dict(r)) for r in await cur.fetchall()]
+
+    @_serialized_write
+    async def create_screening_job(
+        self,
+        *,
+        job_id: str,
+        application_id: str,
+        run_version: int,
+        action: str,
+        idempotency_key: str | None = None,
+        request_hash: str | None = None,
+        request: dict[str, Any] | None = None,
+        trace_id: str = "",
+        lease_seconds: float = 30.0,
+    ) -> tuple[dict[str, Any], bool]:
+        """原子创建任务：幂等重放返回原 job；活跃唯一索引冲突抛 ScreeningJobActiveError。"""
+        scope = f"{application_id}|{action}|{int(run_version)}"
+        if idempotency_key:
+            existing = await self.find_screening_job_by_idempotency(
+                application_id, action, int(run_version), idempotency_key
+            )
+            if existing is not None:
+                if existing.get("request_hash") != (request_hash or ""):
+                    raise ScreeningJobIdempotencyConflictError(
+                        "同一 Idempotency-Key 对应的请求体与首次请求不一致"
+                    )
+                return existing, True
+        active = await self.get_active_screening_job(application_id)
+        if active is not None:
+            raise ScreeningJobActiveError(application_id, active)
+        now = utc_now_iso()
+        try:
+            await self._conn.execute(
+                """INSERT INTO screening_jobs
+                (job_id, application_id, run_version, action, status, stage, progress_json,
+                 error_code, error_message, idempotency_key, idempotency_scope, request_hash,
+                 request_json, attempt, recovery_count, cancel_requested_at, lease_until,
+                 heartbeat_at, trace_id, created_at, started_at, finished_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id,
+                    application_id,
+                    int(run_version),
+                    action,
+                    "queued",
+                    None,
+                    "{}",
+                    None,
+                    None,
+                    idempotency_key or None,
+                    scope if idempotency_key else "",
+                    request_hash or None,
+                    json.dumps(request or {}, ensure_ascii=False, sort_keys=True),
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    trace_id or "",
+                    now,
+                    None,
+                    None,
+                    now,
+                ),
+            )
+            await self._conn.commit()
+        except sqlite3.IntegrityError as exc:
+            await self._conn.rollback()
+            # 并发竞争：活跃唯一索引或幂等唯一索引冲突时重新读取真相
+            if idempotency_key:
+                existing = await self.find_screening_job_by_idempotency(
+                    application_id, action, int(run_version), idempotency_key
+                )
+                if existing is not None:
+                    if existing.get("request_hash") != (request_hash or ""):
+                        raise ScreeningJobIdempotencyConflictError(
+                            "同一 Idempotency-Key 对应的请求体与首次请求不一致"
+                        ) from exc
+                    return existing, True
+            active = await self.get_active_screening_job(application_id)
+            if active is not None:
+                raise ScreeningJobActiveError(application_id, active) from exc
+            raise
+        row = await self.get_screening_job(job_id)
+        if row is None:  # pragma: no cover - 刚写入必然可读
+            raise RuntimeError(f"筛选任务 {job_id} 写入后读取失败")
+        return row, False
+
+    @_serialized_write
+    async def claim_screening_job(self, job_id: str, *, lease_seconds: float = 30.0) -> bool:
+        """CAS 认领 queued 任务 → running（同 job 仅一个 worker 成功）。"""
+        now = utc_now_iso()
+        cur = await self._conn.execute(
+            """UPDATE screening_jobs
+            SET status='running', attempt=attempt+1,
+                started_at=COALESCE(started_at, ?), heartbeat_at=?, lease_until=?,
+                stage=COALESCE(stage, 'starting'), updated_at=?
+            WHERE job_id=? AND status='queued'""",
+            (now, now, _utc_after(lease_seconds), now, job_id),
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    @_serialized_write
+    async def claim_stale_screening_job(
+        self, job_id: str, *, expected_attempt: int, lease_seconds: float = 30.0
+    ) -> bool:
+        """恢复用 CAS：按旧 attempt 认领孤儿 running 任务，防止并发重复恢复。"""
+        now = utc_now_iso()
+        cur = await self._conn.execute(
+            """UPDATE screening_jobs
+            SET attempt=attempt+1, recovery_count=recovery_count+1,
+                heartbeat_at=?, lease_until=?, updated_at=?
+            WHERE job_id=? AND status='running' AND attempt=?""",
+            (now, _utc_after(lease_seconds), now, job_id, int(expected_attempt)),
+        )
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    async def list_running_screening_jobs(self) -> list[dict[str, Any]]:
+        cur = await self._conn.execute(
+            "SELECT * FROM screening_jobs WHERE status='running' ORDER BY updated_at, job_id"
+        )
+        return [_decode_screening_job_row(dict(r)) for r in await cur.fetchall()]
+
+    async def list_stale_running_jobs(self, *, now: str | None = None) -> list[dict[str, Any]]:
+        current = now or utc_now_iso()
+        cur = await self._conn.execute(
+            """SELECT * FROM screening_jobs
+            WHERE status='running' AND (lease_until IS NULL OR lease_until < ?)
+            ORDER BY updated_at, job_id""",
+            (current,),
+        )
+        return [_decode_screening_job_row(dict(r)) for r in await cur.fetchall()]
+
+    @_serialized_write
+    async def heartbeat_screening_job(
+        self, job_id: str, *, attempt: int, lease_seconds: float = 30.0, stage: str | None = None
+    ) -> bool:
+        now = utc_now_iso()
+        sql = """UPDATE screening_jobs
+            SET heartbeat_at=?, lease_until=?, updated_at=?"""
+        args: list[Any] = [now, _utc_after(lease_seconds), now]
+        if stage is not None:
+            sql += ", stage=?"
+            args.append(stage)
+        sql += " WHERE job_id=? AND status='running' AND attempt=?"
+        args.extend([job_id, int(attempt)])
+        cur = await self._conn.execute(sql, tuple(args))
+        await self._conn.commit()
+        return cur.rowcount == 1
+
+    @_serialized_write
+    async def update_screening_job_stage(
+        self, job_id: str, stage: str | None, *, progress: dict[str, Any] | None = None
+    ) -> None:
+        now = utc_now_iso()
+        if progress is not None:
+            await self._conn.execute(
+                "UPDATE screening_jobs SET stage=?, progress_json=?, updated_at=? WHERE job_id=?",
+                (stage, json.dumps(progress, ensure_ascii=False, sort_keys=True), now, job_id),
+            )
+        else:
+            await self._conn.execute(
+                "UPDATE screening_jobs SET stage=?, updated_at=? WHERE job_id=?",
+                (stage, now, job_id),
+            )
+        await self._conn.commit()
+
+    async def is_screening_job_cancel_requested(self, job_id: str) -> bool:
+        cur = await self._conn.execute(
+            "SELECT cancel_requested_at FROM screening_jobs WHERE job_id=?", (job_id,)
+        )
+        row = await cur.fetchone()
+        return bool(row is not None and row[0])
+
+    @_serialized_write
+    async def request_cancel_screening_job(self, job_id: str) -> dict[str, Any] | None:
+        """queued 直接 cancelled；running 只写 cancel_requested_at（协作式，不改 status 枚举）。"""
+        row = await self.get_screening_job(job_id)
+        if row is None:
+            return None
+        now = utc_now_iso()
+        if row.get("status") == "queued":
+            await self._conn.execute(
+                """UPDATE screening_jobs
+                SET status='cancelled', cancel_requested_at=COALESCE(cancel_requested_at, ?),
+                    finished_at=?, updated_at=?
+                WHERE job_id=? AND status='queued'""",
+                (now, now, now, job_id),
+            )
+            await self._conn.commit()
+        elif row.get("status") == "running" and not row.get("cancel_requested_at"):
+            await self._conn.execute(
+                "UPDATE screening_jobs SET cancel_requested_at=?, updated_at=? WHERE job_id=? AND status='running'",
+                (now, now, job_id),
+            )
+            await self._conn.commit()
+        return await self.get_screening_job(job_id)
+
+    @_serialized_write
+    async def finish_screening_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        attempt: int | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        stage: str | None = None,
+        progress: dict[str, Any] | None = None,
+        cancel_ignored: bool = False,
+    ) -> dict[str, Any] | None:
+        """终态收尾（CAS：仅在 running 且 attempt 匹配时落终态；同 job 单终态）。"""
+        now = utc_now_iso()
+        row = await self.get_screening_job(job_id)
+        if row is None:
+            return None
+        if row.get("status") not in ("queued", "running"):
+            return row
+        merged_progress = dict(row.get("progress") or {})
+        if progress:
+            merged_progress.update(progress)
+        if cancel_ignored:
+            merged_progress["cancel_ignored"] = "terminal_wins"
+        sql = """UPDATE screening_jobs SET status=?, finished_at=?, updated_at=?,
+                 error_code=?, error_message=?, progress_json=?"""
+        args: list[Any] = [
+            status,
+            now,
+            now,
+            error_code,
+            error_message,
+            json.dumps(merged_progress, ensure_ascii=False, sort_keys=True),
+        ]
+        if stage is not None:
+            sql += ", stage=?"
+            args.append(stage)
+        sql += " WHERE job_id=? AND status IN ('queued','running')"
+        args.append(job_id)
+        if attempt is not None:
+            sql += " AND attempt=?"
+            args.append(int(attempt))
+        cur = await self._conn.execute(sql, tuple(args))
+        await self._conn.commit()
+        if cur.rowcount == 0:
+            return await self.get_screening_job(job_id)
+        return await self.get_screening_job(job_id)
 
     # ------------------------------------------------------------------ #
     # jobs（JD 岗位 CRUD，M1 FastAPI 接入层使用）

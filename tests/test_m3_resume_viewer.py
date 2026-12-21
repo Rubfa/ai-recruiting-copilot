@@ -229,7 +229,10 @@ def test_match_report_resume_doc_id_can_open_original_resume(env):
         "/api/screenings",
         json={"application_id": "app-resume-viewer-1", "job_id": job_id, "resume_doc_id": doc_id},
     )
-    assert created.status_code == 201, created.text
+    assert created.status_code == 202, created.text
+    got_view = client.get("/api/screenings/app-resume-viewer-1?run_version=1")
+    assert got_view.status_code == 200, got_view.text
+    assert got_view.json()["data"]["match_report"] is not None
 
     report_resp = client.get("/api/screenings/app-resume-viewer-1/report")
     assert report_resp.status_code == 200, report_resp.text

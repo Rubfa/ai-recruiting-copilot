@@ -105,8 +105,10 @@ async def _create_screening(client: httpx.AsyncClient, job_id: str, doc_id: str,
         "/api/screenings",
         json={"application_id": app_id, "job_id": job_id, "resume_doc_id": doc_id},
     )
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]
+    assert resp.status_code == 202, resp.text
+    got = await client.get(f"/api/screenings/{app_id}?run_version=1")
+    assert got.status_code == 200, got.text
+    return got.json()["data"]
 
 
 async def _decide(
@@ -158,7 +160,7 @@ async def test_a1_concurrent_reject_20_rounds(tmp_path):
                     _decide(client, app_id, "驳回", rerun_from="match_draft"),
                 )
                 codes = sorted([r1.status_code, r2.status_code])
-                assert codes == [200, 409], (codes, r1.text, r2.text)
+                assert codes == [202, 409], (codes, r1.text, r2.text)
                 for resp in (r1, r2):
                     if resp.status_code == 500:
                         raise AssertionError(resp.text)
@@ -210,7 +212,7 @@ async def test_a2_concurrent_approve_20_rounds(tmp_path):
                     _decide(client, app_id, "通过"),
                 )
                 codes = sorted([r1.status_code, r2.status_code])
-                assert codes == [200, 409], (codes, r1.text, r2.text)
+                assert codes == [202, 409], (codes, r1.text, r2.text)
                 for resp in (r1, r2):
                     assert resp.status_code != 500
                 assert provider.calls_by_purpose.get("draft_questions", 0) - draft_before == 1
@@ -262,8 +264,8 @@ async def test_a3_cross_concurrent_decisions_self_consistent(tmp_path):
                     ),
                     timeout=15.0,
                 )
-                assert r1.status_code in (200, 409) and r2.status_code in (200, 409), (r1.text, r2.text)
-                assert (r1.status_code == 200) or (r2.status_code == 200)
+                assert r1.status_code in (200, 202, 409) and r2.status_code in (200, 202, 409), (r1.text, r2.text)
+                assert (r1.status_code in (200, 202)) or (r2.status_code in (200, 202))
                 _assert_db_self_consistent(db_path, app_id)
 
             # 通过 + 待定 交叉并发
@@ -277,7 +279,7 @@ async def test_a3_cross_concurrent_decisions_self_consistent(tmp_path):
                     ),
                     timeout=15.0,
                 )
-                assert r1.status_code in (200, 409) and r2.status_code in (200, 409), (r1.text, r2.text)
+                assert r1.status_code in (200, 202, 409) and r2.status_code in (200, 202, 409), (r1.text, r2.text)
                 assert r1.status_code != 500 and r2.status_code != 500
                 _assert_db_self_consistent(db_path, app_id)
 
@@ -294,7 +296,7 @@ async def test_a3_cross_concurrent_decisions_self_consistent(tmp_path):
                     timeout=15.0,
                 )
                 codes = sorted([r1.status_code, r2.status_code])
-                assert codes == [200, 409], (codes, r1.text, r2.text)
+                assert codes == [202, 409], (codes, r1.text, r2.text)
                 decisions = _rows(
                     db_path,
                     "SELECT decision_id FROM hr_decisions WHERE decision_id=?",
@@ -365,7 +367,7 @@ async def test_a4_sequential_repeat_and_terminal_conflicts(tmp_path):
             app_id = "app-a4-approved"
             await _create_screening(client, job_id, doc_id, app_id)
             first = await _decide(client, app_id, "通过")
-            assert first.status_code == 200, first.text
+            assert first.status_code == 202, first.text
             calls_after = provider.calls
             for decision in ("通过", "驳回", "待定", "淘汰"):
                 resp = await _decide(
@@ -382,7 +384,7 @@ async def test_a4_sequential_repeat_and_terminal_conflicts(tmp_path):
             app_id2 = "app-a4-rejected"
             await _create_screening(client, job_id, doc_id, app_id2)
             r = await _decide(client, app_id2, "驳回", rerun_from="match_draft")
-            assert r.status_code == 200, r.text
+            assert r.status_code == 202, r.text
             calls_rej = provider.calls
             for decision in ("驳回", "通过", "待定"):
                 resp = await _decide(
@@ -421,8 +423,8 @@ async def test_a6_cross_application_and_long_llm_wait(tmp_path):
                     ),
                     timeout=15.0,
                 )
-                assert ra.status_code == 200, ra.text
-                assert rb.status_code == 200, rb.text
+                assert ra.status_code == 202, ra.text
+                assert rb.status_code == 202, rb.text
                 assert _rows(db_path, "SELECT status FROM screening_runs WHERE application_id=? AND run_version=1", (a,))[0]["status"] == "rejected_by_hr"
                 assert _rows(db_path, "SELECT status FROM screening_runs WHERE application_id=? AND run_version=1", (b,))[0]["status"] == "completed"
 
@@ -436,7 +438,7 @@ async def test_a6_cross_application_and_long_llm_wait(tmp_path):
                 ),
                 timeout=15.0,
             )
-            assert sorted([r1.status_code, r2.status_code]) == [200, 409], (r1.text, r2.text)
+            assert sorted([r1.status_code, r2.status_code]) == [202, 409], (r1.text, r2.text)
 
 
 # --------------------------------------------------------------------------- #

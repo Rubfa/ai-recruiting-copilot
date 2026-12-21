@@ -23,6 +23,7 @@ import type {
   QuestionSetExportData,
   ResumeContentData,
   ResumeUploadData,
+  ScreeningJobData,
   ScreeningListData,
   ScreeningListQuery,
   ScreeningReportData,
@@ -93,8 +94,22 @@ export function listScreenings(
   })
 }
 
-export function createScreening(payload: CreateScreeningPayload): Promise<ScreeningView> {
-  return request<ScreeningView>(`${API_BASE}/screenings`, { json: payload })
+export function createScreening(
+  payload: CreateScreeningPayload,
+  idempotencyKey?: string,
+): Promise<ScreeningJobData> {
+  return request<ScreeningJobData>(`${API_BASE}/screenings`, {
+    json: payload,
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+  })
+}
+
+/** 取消进行中的筛选/决策任务（queued→cancelled；running→cancelling 协作式取消）。 */
+export function cancelScreening(applicationId: string, runVersion?: number): Promise<ScreeningJobData> {
+  return request<ScreeningJobData>(
+    `${API_BASE}/screenings/${encodeURIComponent(applicationId)}/cancel`,
+    { query: { run_version: runVersion } },
+  )
 }
 
 export function getScreening(applicationId: string, runVersion?: number): Promise<ScreeningView> {
@@ -113,8 +128,14 @@ export function getScreeningReport(
   )
 }
 
-export function submitDecision(payload: DecisionPayload): Promise<DecisionSubmitData> {
-  return request<DecisionSubmitData>(`${API_BASE}/decisions`, { json: payload })
+export function submitDecision(
+  payload: DecisionPayload,
+  idempotencyKey?: string,
+): Promise<DecisionSubmitData> {
+  return request<DecisionSubmitData>(`${API_BASE}/decisions`, {
+    json: payload,
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+  })
 }
 
 export function listDecisions(applicationId: string, runVersion?: number): Promise<DecisionListData> {

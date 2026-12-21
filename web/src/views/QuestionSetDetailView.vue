@@ -56,6 +56,23 @@ const router = useRouter()
 const loading = ref(true)
 const error = ref('')
 const notFound = ref(false)
+const generating = ref(false)
+let generatingTimer: number | null = null
+
+function clearGeneratingTimer(): void {
+  if (generatingTimer !== null) {
+    window.clearTimeout(generatingTimer)
+    generatingTimer = null
+  }
+}
+
+function scheduleGeneratingPoll(): void {
+  clearGeneratingTimer()
+  generatingTimer = window.setTimeout(() => {
+    generatingTimer = null
+    if (generating.value) void load(true)
+  }, 1500)
+}
 const allRows = ref<QuestionSetRow[]>([])
 const jobs = ref<JobRecord[]>([])
 const exporting = ref('')
@@ -294,6 +311,7 @@ function onVersionChange(event: Event) {
 async function load(silent = false) {
   if (silent) refreshing.value = true
   else loading.value = true
+  clearGeneratingTimer()
   error.value = ''
   notFound.value = false
   try {
@@ -303,11 +321,22 @@ async function load(silent = false) {
     ])
     jobs.value = jobData.jobs || []
     allRows.value = data.question_sets || []
-    notFound.value = allRows.value.length === 0
+    if (data.status === 'generating' || !allRows.value.length) {
+      const stillGenerating = data.status === 'generating'
+      generating.value = stillGenerating
+      notFound.value = !stillGenerating
+      if (stillGenerating) {
+        scheduleGeneratingPoll()
+      }
+    } else {
+      generating.value = false
+      notFound.value = false
+    }
     resetQuestionFilters()
     highlightedId.value = ''
   } catch (err) {
     if (errorCode(err) === 'QUESTION_SET_NOT_FOUND') {
+      generating.value = false
       notFound.value = true
     } else {
       error.value = errorMessage(err, '题单加载失败，请稍后重试。')
@@ -334,10 +363,15 @@ async function handleExport(format: 'json' | 'md') {
 watch(
   () => [route.params.applicationId, route.query.run_version],
   () => {
+    clearGeneratingTimer()
     if (appId.value) load()
   },
   { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  clearGeneratingTimer()
+})
 
 onBeforeUnmount(() => {
   if (highlightTimer) window.clearTimeout(highlightTimer)
@@ -371,6 +405,15 @@ onBeforeUnmount(() => {
       variant="loading"
       title="正在加载题单详情…"
       :loading-rows="5"
+    />
+
+    <StatePanel
+      v-else-if="generating"
+      variant="loading"
+      title="题单正在后台生成并校验…"
+      description="HR 已通过，后台正在出题、校验并锁版；页面每 1.5 秒自动刷新，完成后会直接显示锁版题单。"
+      :loading-rows="6"
+      data-testid="qs-detail-generating"
     />
 
     <StatePanel

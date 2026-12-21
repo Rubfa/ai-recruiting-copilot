@@ -482,6 +482,8 @@ def wrap_node_with_recorder(
     async def wrapped(state: dict[str, Any]) -> Any:
         from langgraph.errors import GraphInterrupt
 
+        from app.services.job_cancel import ScreeningJobCancelled, check_job_cancelled
+
         app = str(state.get("application_id") or "")
         ver = int(state.get("run_version", 1) or 1)
         interview_id = str(state.get("interview_id") or "")
@@ -505,11 +507,17 @@ def wrap_node_with_recorder(
         stage = node_stage_name(node_name)
         report_stage(stage, phase="start")
         try:
+            check_job_cancelled()
             result = await node_fn(state)
+            check_job_cancelled()
         except GraphInterrupt:
             # interrupt 是 LangGraph 控制流异常：记录后原样抛出，不算业务失败
             interrupted = True
             error_text = "interrupted"
+            raise
+        except ScreeningJobCancelled:
+            cancelled = True
+            error_text = "cancelled"
             raise
         except asyncio.CancelledError:
             cancelled = True

@@ -64,8 +64,19 @@ def _create_screening(client: TestClient, db_job: str, doc_id: str, app_id: str 
     if app_id:
         body["application_id"] = app_id
     resp = client.post("/api/screenings", json=body)
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]
+    assert resp.status_code == 202, resp.text
+    data = resp.json()["data"]
+    assert data["job_id"].startswith("sj:")
+    got = client.get(f"/api/screenings/{data['application_id']}?run_version=1")
+    assert got.status_code == 200, got.text
+    return got.json()["data"]
+
+
+def _wait_screening(client: TestClient, app_id: str, run_version: int = 1) -> dict:
+    """inline 模式下 202 返回时任务已执行完，直接读取最终投影视图。"""
+    got = client.get(f"/api/screenings/{app_id}?run_version={run_version}")
+    assert got.status_code == 200, got.text
+    return got.json()["data"]
 
 
 def test_health_and_trace_envelope(env):
@@ -246,8 +257,9 @@ def test_full_flow_upload_match_decide_questions(env):
             "operator": "hr-test",
         },
     )
-    assert decided.status_code == 200, decided.text
-    d = decided.json()["data"]
+    assert decided.status_code == 202, decided.text
+    assert decided.json()["data"]["job_id"].startswith("sj:app-e2e-001:")
+    d = _wait_screening(client, "app-e2e-001")
     assert d["status"] == "completed"
     assert d["interrupted"] is False
     assert d["question_set"] is not None
@@ -308,9 +320,10 @@ def test_hold_then_pass_flow(env):
         "/api/decisions",
         json={"application_id": "app-hold-001", "decision": "通过", "reason": "材料齐全，通过"},
     )
-    assert passed.status_code == 200, passed.text
-    assert passed.json()["data"]["status"] == "completed"
-    assert passed.json()["data"]["question_set"]["count"] >= 10
+    assert passed.status_code == 202, passed.text
+    pv = _wait_screening(client, "app-hold-001")
+    assert pv["status"] == "completed"
+    assert pv["question_set"]["count"] >= 10
 
 
 def test_hard_gate_reject_has_no_question_set(env):
@@ -369,8 +382,8 @@ def test_old_run_version_after_reject_stays_run_read_only(env):
             "rerun_from": "match_draft",
         },
     )
-    assert rejected.status_code == 200, rejected.text
-    v2 = rejected.json()["data"]
+    assert rejected.status_code == 202, rejected.text
+    v2 = _wait_screening(client, "app-rerun-001", run_version=2)
     assert v2["run_version"] == 2
     assert v2["status"] == "awaiting_hr" and v2["interrupted"] is True
 
@@ -397,9 +410,10 @@ def test_old_run_version_after_reject_stays_run_read_only(env):
             "reason": "新版本复核通过",
         },
     )
-    assert ok.status_code == 200, ok.text
-    assert ok.json()["data"]["status"] == "completed"
-    assert ok.json()["data"]["question_set"]["count"] >= 10
+    assert ok.status_code == 202, ok.text
+    ok_view = _wait_screening(client, "app-rerun-001", run_version=2)
+    assert ok_view["status"] == "completed"
+    assert ok_view["question_set"]["count"] >= 10
 
 
 def test_uploaded_markdown_parse_status_for_empty_file(env):

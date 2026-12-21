@@ -91,8 +91,10 @@ def _prepare_screening(
         "/api/screenings",
         json={"application_id": app_id, "job_id": job["job_id"], "resume_doc_id": doc_id},
     )
-    assert created.status_code == 201, created.text
-    return job, doc_id, created.json()["data"]
+    assert created.status_code == 202, created.text
+    got = client.get(f"/api/screenings/{app_id}?run_version=1")
+    assert got.status_code == 200, got.text
+    return job, doc_id, got.json()["data"]
 
 
 def _db(tmp_path: Path, sql: str, params: tuple = ()) -> list[dict]:
@@ -208,8 +210,10 @@ def test_awaiting_hr_row_visible_before_hr_decision_and_hold_writes_no_feedback(
             "operator": "hr-lead",
         },
     )
-    assert passed.status_code == 200, passed.text
-    passed_data = passed.json()["data"]
+    assert passed.status_code == 202, passed.text
+    passed_view = client.get(f"/api/screenings/{app_id}?run_version=1")
+    assert passed_view.status_code == 200, passed_view.text
+    passed_data = passed_view.json()["data"]
     assert passed_data["status"] == "completed"
     assert passed_data["question_set"] is not None and passed_data["question_set"]["count"] >= 10
 
@@ -278,8 +282,10 @@ def test_reject_writes_v1_feedback_and_v2_run_remains_visible_then_pass_writes_s
             "operator": "hr-rejector",
         },
     )
-    assert rejected.status_code == 200, rejected.text
-    v2 = rejected.json()["data"]
+    assert rejected.status_code == 202, rejected.text
+    v2_view = client.get(f"/api/screenings/{app_id}?run_version=2")
+    assert v2_view.status_code == 200, v2_view.text
+    v2 = v2_view.json()["data"]
     assert v2["run_version"] == 2
     assert v2["status"] == "awaiting_hr" and v2["interrupted"] is True
 
@@ -359,8 +365,10 @@ def test_reject_writes_v1_feedback_and_v2_run_remains_visible_then_pass_writes_s
             "operator": "hr-approver",
         },
     )
-    assert passed.status_code == 200, passed.text
-    assert passed.json()["data"]["status"] == "completed"
+    assert passed.status_code == 202, passed.text
+    passed_v2 = client.get(f"/api/screenings/{app_id}?run_version=2")
+    assert passed_v2.status_code == 200
+    assert passed_v2.json()["data"]["status"] == "completed"
     feedback2 = _db(
         tmp_path,
         "SELECT * FROM decision_feedback WHERE application_id = ? ORDER BY run_version",

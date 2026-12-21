@@ -5,7 +5,7 @@
  * 2) 按总分/状态/岗位/维度/Flag 筛选候选人排行，跳转匹配报告或题单。
  * 页面只呈现后端结果，不计算分数、不推断结论。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -19,11 +19,12 @@ import {
 import PageHeader from '@/components/PageHeader.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import StatusPill from '@/components/StatusPill.vue'
-import { createScreening, getScreeningReport, listJobs, listScreenings, uploadResume } from '@/api'
+import { cancelScreening, createScreening, getScreeningReport, listJobs, listScreenings, uploadResume } from '@/api'
 import { ApiClientError, errorMessage } from '@/api/client'
 import type { JobRecord, MatchReport, ScreeningRow } from '@/api/types'
 import { RUBRIC_DIMENSIONS, flagLabel } from '@/utils/rubric'
 import { rowErrorText } from '@/utils/screeningError'
+import { isActiveJobStatus, jobStageLabel } from '@/utils/screeningJob'
 
 const route = useRoute()
 const router = useRouter()
@@ -224,16 +225,85 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 
-async function refresh(): Promise<void> {
-  loading.value = true
+const rowJobCancelling = ref('')
+let jobPollTimer: number | null = null
+
+function clearJobPoll(): void {
+  if (jobPollTimer !== null) {
+    window.clearTimeout(jobPollTimer)
+    jobPollTimer = null
+  }
+}
+
+function scheduleJobPoll(): void {
+  clearJobPoll()
+  const active = rows.value.some((row) => isActiveJobStatus(row.status))
+  if (!active) return
+  jobPollTimer = window.setTimeout(() => {
+    jobPollTimer = null
+    void refresh(true)
+  }, 2000)
+}
+
+function rowStatusLabel(row: ScreeningRow): string {
+  const labels: Record<string, string> = {
+    queued: '排队中',
+    running: '后台处理中',
+    cancelling: '取消中',
+    cancelled: '已取消',
+  }
+  return labels[String(row.status || '')] || ''
+}
+
+function rowStageText(row: ScreeningRow): string {
+  if (!isActiveJobStatus(row.status)) return ''
+  return jobStageLabel(row.stage)
+}
+
+async function handleCancelJob(row: ScreeningRow): Promise<void> {
+  const key = rowKey(row)
+  if (rowJobCancelling.value) return
+  rowJobCancelling.value = key
+  try {
+    const res = await cancelScreening(row.application_id, row.run_version)
+    ElMessage.success(res.status === 'cancelled' ? '任务已取消。' : '已请求取消，等待当前步骤安全退出…')
+    await refresh(true)
+  } catch (err) {
+    ElMessage.error(errorMessage(err, '取消任务失败，请稍后重试。'))
+  } finally {
+    rowJobCancelling.value = ''
+  }
+}
+
+async function handleRetryScreening(row: ScreeningRow): Promise<void> {
+  if (!row.job_id || !row.resume_doc_id) {
+    ElMessage.error('缺少岗位或简历编号，无法重试，请重新上传简历。')
+    return
+  }
+  try {
+    await createScreening({
+      application_id: row.application_id,
+      job_id: row.job_id,
+      resume_doc_id: row.resume_doc_id,
+    })
+    ElMessage.success('已重新提交后台筛选任务')
+    await refresh(true)
+  } catch (err) {
+    ElMessage.error(errorMessage(err, '重试筛选失败，请稍后重试。'))
+  }
+}
+
+async function refresh(silent = false): Promise<void> {
+  if (!silent) loading.value = true
+  else clearJobPoll()
   error.value = ''
   try {
     const [jobsData, screeningsData] = await Promise.all([listJobs(false), listScreenings()])
     jobs.value = jobsData.jobs || []
     rows.value = screeningsData.screenings || []
     // 列表读模型暂未带 11 维明细；逐条读取报告用于排行榜的维度/Flag 筛选（失败静默降级）。
-    // 硬门槛拦截/运行失败在规则层直接终结，没有匹配报告，跳过后端请求避免控制台无意义的 404。
-    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error'])
+    // 硬门槛拦截/运行失败/异步任务排队或执行中没有匹配报告，跳过后端请求避免无意义 404/409。
+    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error', 'cancelled', 'queued', 'running', 'cancelling'])
     const entries = await Promise.all(
       rows.value.map(async (row) => {
         if (noReportStatuses.has(String(row.status || ''))) {
@@ -256,6 +326,7 @@ async function refresh(): Promise<void> {
     error.value = errorMessage(err, '候选人排行加载失败')
   } finally {
     loading.value = false
+    scheduleJobPoll()
   }
 }
 
@@ -384,6 +455,8 @@ async function handleSingleUpload(file: File): Promise<void> {
       resume_doc_id: doc.doc_id,
       application_id: appId || undefined,
     })
+    const createdAppId = created.application_id || appId
+    if (!createdAppId) throw new Error('创建筛选响应缺少申请编号，请稍后刷新列表查看。')
     progress.value = 100
     uploadStage.value = 'done'
     ElMessage.success('简历已上传并创建筛选，正在打开匹配报告…')
@@ -391,7 +464,7 @@ async function handleSingleUpload(file: File): Promise<void> {
     uploadAppId.value = ''
     await refresh()
     await router.push({
-      path: `/reports/${encodeURIComponent(created.application_id)}`,
+      path: `/reports/${encodeURIComponent(createdAppId)}`,
       query: { run_version: String(created.run_version || 1) },
     })
   } catch (err) {
@@ -493,6 +566,10 @@ onMounted(async () => {
   if (typeof route.query.job_id === 'string') uploadJobId.value = route.query.job_id
   await refresh()
   if (!uploadJobId.value && jobs.value.length === 1) uploadJobId.value = jobs.value[0].job_id
+})
+
+onBeforeUnmount(() => {
+  clearJobPoll()
 })
 </script>
 
@@ -888,7 +965,14 @@ onMounted(async () => {
                 <span v-else class="muted">无</span>
               </td>
               <td class="cell-status">
-                <StatusPill :status="row.status" size="sm" />
+                <StatusPill :status="row.status" :label="rowStatusLabel(row) || undefined" size="sm" />
+                <p
+                  v-if="rowStageText(row)"
+                  class="row-stage-text"
+                  :data-testid="`candidate-stage-${row.application_id}-${row.run_version}`"
+                >
+                  {{ rowStageText(row) }}
+                </p>
                 <p
                   v-if="rowErrorText(row)"
                   class="row-error-text"
@@ -899,9 +983,30 @@ onMounted(async () => {
               </td>
               <td class="cell-actions">
                 <el-button text type="primary" size="small" :icon="DocumentAdd" @click="goReport(row)">
-                  报告
+                  {{ isActiveJobStatus(row.status) ? '进度' : '报告' }}
                 </el-button>
                 <el-button text size="small" :icon="ArrowRight" @click="goQuestionSet(row)">题单</el-button>
+                <el-button
+                  v-if="isActiveJobStatus(row.status)"
+                  text
+                  type="danger"
+                  size="small"
+                  :loading="rowJobCancelling === rowKey(row)"
+                  :data-testid="`candidate-cancel-${row.application_id}-${row.run_version}`"
+                  @click="handleCancelJob(row)"
+                >
+                  取消
+                </el-button>
+                <el-button
+                  v-else-if="row.status === 'error' || row.status === 'cancelled'"
+                  text
+                  type="warning"
+                  size="small"
+                  :data-testid="`candidate-retry-${row.application_id}-${row.run_version}`"
+                  @click="handleRetryScreening(row)"
+                >
+                  重试
+                </el-button>
               </td>
             </tr>
           </tbody>

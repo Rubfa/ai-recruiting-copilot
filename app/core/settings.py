@@ -82,6 +82,12 @@ class Settings:
     bge_m3_model_path: str | None = None
     bge_reranker_path: str | None = None
     embedding_device: str = "cpu"
+    # ---- A2 异步筛选任务队列（单进程 worker；inline 仅供测试同步语义）----
+    screening_jobs_mode: str = "worker"
+    screening_worker_count: int = 2
+    screening_job_heartbeat_seconds: float = 10.0
+    screening_job_lease_seconds: float = 30.0
+    screening_graceful_shutdown_seconds: float = 75.0
 
     @property
     def business_db_path(self) -> Path:
@@ -130,4 +136,11 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         bge_m3_model_path=(os.environ.get("BGE_M3_MODEL_PATH") or "").strip() or None,
         bge_reranker_path=(os.environ.get("BGE_RERANKER_PATH") or "").strip() or None,
         embedding_device=(os.environ.get("EMBEDDING_DEVICE") or "cpu").strip().lower() or "cpu",
+        screening_jobs_mode=(os.environ.get("SCREENING_JOBS_MODE") or "worker").strip().lower() or "worker",
+        screening_worker_count=(
+            max(1, min(8, w)) if (w := _env_int("SCREENING_WORKERS")) is not None else 2
+        ),
+        screening_job_heartbeat_seconds=_env_float("SCREENING_JOB_HEARTBEAT_SECONDS") or 10.0,
+        screening_job_lease_seconds=_env_float("SCREENING_JOB_LEASE_SECONDS") or 30.0,
+        screening_graceful_shutdown_seconds=_env_float("SCREENING_GRACEFUL_SHUTDOWN_SECONDS") or 75.0,
     )

@@ -3,7 +3,7 @@
  * 题单列表页：聚合已通过 HR 的筛选运行对应的锁版题单。
  * 题单由后端生成并锁版，页面只读展示摘要，提供查看详情与 JSON/Markdown 导出，不提供编辑/锁版写操作。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, Download, Refresh, Search, Tickets } from '@element-plus/icons-vue'
@@ -37,6 +37,24 @@ const keyword = ref('')
 const jobFilter = ref('')
 const sortBy = ref<'recent' | 'questions' | 'coverage'>('recent')
 const exporting = ref('')
+const generatingRows = ref<ScreeningRow[]>([])
+let generatingTimer: number | null = null
+
+function clearGeneratingTimer(): void {
+  if (generatingTimer !== null) {
+    window.clearTimeout(generatingTimer)
+    generatingTimer = null
+  }
+}
+
+function scheduleGeneratingPoll(): void {
+  clearGeneratingTimer()
+  if (!generatingRows.value.length) return
+  generatingTimer = window.setTimeout(() => {
+    generatingTimer = null
+    void load(true)
+  }, 2000)
+}
 
 /** 从题单 target_gaps 与 coverage_json.gaps 汇总被题单明确映射的维度。 */
 function collectDimensions(qs: QuestionSet): string[] {
@@ -63,6 +81,7 @@ function collectMustHave(qs: QuestionSet): string[] {
 async function load(silent = false) {
   if (!silent) loading.value = true
   else refreshing.value = true
+  clearGeneratingTimer()
   error.value = ''
   try {
     const [jobData, screeningData] = await Promise.all([listJobs(true), listScreenings()])
@@ -99,6 +118,12 @@ async function load(silent = false) {
       }),
     )
     entries.value = collected
+    generatingRows.value = rows.filter(
+      (row) =>
+        row.action === 'decision_pass' &&
+        (row.status === 'queued' || row.status === 'running' || row.status === 'cancelling'),
+    )
+    scheduleGeneratingPoll()
   } catch (err) {
     error.value = errorMessage(err, '题单列表加载失败，请稍后重试。')
   } finally {
@@ -191,6 +216,10 @@ function isExporting(entry: QuestionSetEntry, format: 'json' | 'md') {
 }
 
 onMounted(() => load())
+
+onBeforeUnmount(() => {
+  clearGeneratingTimer()
+})
 </script>
 
 <template>
@@ -210,6 +239,26 @@ onMounted(() => load())
       </template>
     </PageHeader>
 
+    <div
+      v-if="generatingRows.length"
+      class="notice-banner is-warning"
+      role="status"
+      data-testid="qs-generating-banner"
+    >
+      <span>有 {{ generatingRows.length }} 份题单正在后台生成，完成后会自动出现在列表中。</span>
+      <el-button
+        v-for="row in generatingRows"
+        :key="`${row.application_id}-${row.run_version}`"
+        size="small"
+        type="primary"
+        plain
+        data-testid="qs-generating-open"
+        @click="router.push({ path: `/question-sets/${encodeURIComponent(row.application_id)}`, query: { run_version: String(row.run_version) } })"
+      >
+        查看 {{ row.application_id }} · {{ row.stage || '生成中' }}
+      </el-button>
+    </div>
+
     <StatePanel
       v-if="loading"
       variant="loading"
@@ -228,7 +277,7 @@ onMounted(() => load())
     </StatePanel>
 
     <StatePanel
-      v-else-if="!entries.length"
+      v-else-if="!entries.length && !generatingRows.length"
       variant="empty"
       title="尚无已锁版题单"
       description="题单会在 HR 于匹配报告中提交「通过」后自动生成并锁版。先上传简历完成筛选，再在报告中确认决策。"

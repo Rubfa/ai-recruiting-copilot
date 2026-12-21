@@ -557,6 +557,65 @@ class ScreeningEngine:
         assert self._graph is not None
         return await self._graph.aget_state({"configurable": {"thread_id": thread_id_for(application_id, run_version)}})
 
+    async def is_at_hr_gate(self, application_id: str, run_version: int = 1) -> bool:
+        """当前 checkpoint 是否确实停在 hr_gate interrupt（决策预检/恢复共用）。"""
+        snap = await self.get_snapshot(application_id, run_version)
+        values = getattr(snap, "values", None) if snap is not None else None
+        if not values:
+            return False
+        interrupts = getattr(snap, "interrupts", None) or ()
+        if not interrupts:
+            return False
+        first = interrupts[0]
+        val = getattr(first, "value", first)
+        payload = val if isinstance(val, dict) else {"value": val}
+        return payload.get("gate") == "hr_gate"
+
+    @staticmethod
+    def result_from_snapshot(thread_id: str, snapshot: Any) -> EngineResult | None:
+        """把 checkpoint 快照转换为 EngineResult（恢复/核对在 hr_gate 仅投影时使用）。"""
+        values = getattr(snapshot, "values", None) if snapshot is not None else None
+        if not values:
+            return None
+        interrupts = getattr(snapshot, "interrupts", None) or ()
+        payload: dict[str, Any] | None = None
+        if interrupts:
+            first = interrupts[0]
+            val = getattr(first, "value", first)
+            payload = val if isinstance(val, dict) else {"value": val}
+        state = dict(values)
+        status = state.get("status")
+        if interrupts and payload and payload.get("gate") == "hr_gate":
+            status = RunStatus.AWAITING_HR.value
+            state["status"] = status
+        return EngineResult(
+            thread_id=thread_id,
+            interrupted=bool(interrupts),
+            interrupt_payload=payload,
+            status=status,
+            state=state,
+        )
+
+    async def continue_run(
+        self, application_id: str, *, run_version: int = 1, trace_id: str = ""
+    ) -> EngineResult:
+        """A2 恢复：线程存在、非终态且无 interrupt（中断在节点边界）时 ainvoke(None) 续跑。"""
+        self._require()
+        assert self._graph is not None
+        tid = thread_id_for(application_id, run_version)
+        async with self.run_guard(application_id, run_version):
+            snap = await self._graph.aget_state({"configurable": {"thread_id": tid}})
+            if snap is None or not getattr(snap, "values", None):
+                raise RuntimeError(f"线程 {tid} 不存在运行状态，无法续跑")
+            existing = self.result_from_snapshot(tid, snap)
+            if existing is not None and existing.interrupted:
+                return existing
+            with step_trace_scope(trace_id), stage_scope(application_id, run_version):
+                result = await self._graph.ainvoke(
+                    None, config=self._cfg(application_id, run_version)
+                )
+            return self._to_result(tid, result)
+
     def _to_result(self, tid: str, result: dict[str, Any]) -> EngineResult:
         interrupted, payload = _extract_interrupt(result)
         state = _clean_state(result)

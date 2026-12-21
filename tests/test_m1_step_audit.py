@@ -166,8 +166,10 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
                 json={"application_id": app_id, "job_id": job["job_id"], "resume_doc_id": doc_id},
                 headers={"X-Trace-ID": f"trace-audit-start-{idx}"},
             )
-            assert resp.status_code == 201, resp.text
-            screening_status[app_id] = resp.json()["data"]
+            assert resp.status_code == 202, resp.text
+            got = client.get(f"/api/screenings/{app_id}?run_version=1")
+            assert got.status_code == 200, got.text
+            screening_status[app_id] = got.json()["data"]
 
         for idx in (0, 1):
             app_id = f"app-audit-{idx}"
@@ -183,8 +185,10 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
                 },
                 headers={"X-Trace-ID": f"trace-audit-decide-{idx}"},
             )
-            assert dec.status_code == 200, dec.text
-            assert dec.json()["data"]["status"] == "completed"
+            assert dec.status_code == 202, dec.text
+            got_dec = client.get(f"/api/screenings/{app_id}?run_version=1")
+            assert got_dec.status_code == 200, got_dec.text
+            assert got_dec.json()["data"]["status"] == "completed"
 
         # 09 号大专学历走硬门槛终态，不进入 hr_gate
         assert screening_status["app-audit-2"]["status"] == "rejected_hard_gate"

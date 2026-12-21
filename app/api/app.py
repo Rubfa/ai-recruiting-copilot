@@ -34,6 +34,14 @@ from app.core.db import (
     BusinessStore,
     QuestionSetImmutableError,
     RunVersionConflictError,
+    ScreeningJobActiveError,
+    ScreeningJobIdempotencyConflictError,
+)
+from app.services.screening_jobs import (
+    ACTIVE_JOB_STATUSES,
+    ScreeningJobManager,
+    job_api_status,
+    job_public_view,
 )
 from app.core.personas import PersonaError, load_persona_assets
 from app.core.object_store import (
@@ -647,14 +655,22 @@ def create_app(
             minio_bucket=resolved_settings.minio_bucket,
             minio_secure=resolved_settings.minio_secure,
         )
+        job_manager = ScreeningJobManager(
+            engine,
+            resolved_settings,
+            object_store=object_store,
+        )
         application.state.engine = engine
         application.state.interview_service = interview_service
         application.state.config_cache = config_cache
         application.state.object_store = object_store
         application.state.object_store_info = object_info
+        application.state.job_manager = job_manager
+        await job_manager.start()
         try:
             yield
         finally:
+            await job_manager.stop()
             await interview_service.close()
             await engine.close()
 
@@ -773,6 +789,58 @@ def create_app(
 
     def _engine(request: Request) -> ScreeningEngine:
         return request.app.state.engine
+
+    def _job_manager(request: Request) -> ScreeningJobManager:
+        manager: ScreeningJobManager | None = getattr(request.app.state, "job_manager", None)
+        if manager is None:  # pragma: no cover - lifespan 未执行
+            raise ApiError(503, "JOB_MANAGER_NOT_READY", "任务队列尚未初始化完成")
+        return manager
+
+    def _idempotency_key(request: Request) -> str | None:
+        raw = request.headers.get("Idempotency-Key", "").strip()
+        return raw[:200] if raw else None
+
+    def _request_hash(payload: dict[str, Any]) -> str:
+        """只覆盖业务字段（排序 JSON，不含 trace_id/时间）。"""
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _review_stage_for(
+        view: dict[str, Any] | None, *, active_job: dict[str, Any] | None = None
+    ) -> str:
+        if active_job is not None:
+            return "preliminary"
+        if isinstance(view, dict):
+            if view.get("match_report"):
+                return "final"
+            status = str(view.get("status") or "")
+            if status in (
+                "awaiting_hr",
+                "completed",
+                "rejected_hard_gate",
+                "needs_manual_education",
+                "unqualified",
+                "error",
+            ):
+                return "final"
+        return "preliminary"
+
+    async def _job_for_scope(
+        store: BusinessStore, application_id: str, run_version: int
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """返回 (active_job, latest_job)（同 application/run_version）。"""
+        active = await store.get_active_screening_job(application_id)
+        if active is not None and int(active.get("run_version") or 1) != int(run_version):
+            active = None
+        latest = await store.get_latest_screening_job(application_id, run_version=int(run_version))
+        return active, latest
+
+    async def _handle_job_store_error(exc: Exception) -> None:
+        if isinstance(exc, ScreeningJobActiveError):
+            raise ApiError(409, "SCREENING_JOB_ACTIVE", "该申请已有进行中的任务，请等待完成或先取消")
+        if isinstance(exc, ScreeningJobIdempotencyConflictError):
+            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 对应的请求体不一致")
+        raise exc
 
     def _interview_service(request: Request) -> InterviewService:
         service: InterviewService | None = getattr(
@@ -1061,8 +1129,21 @@ def create_app(
     async def create_screening(request: Request, payload: ScreeningIn) -> JSONResponse:
         store = _store(request)
         engine = _engine(request)
-        obj_store = request.app.state.object_store
+        manager = _job_manager(request)
         app_id = payload.application_id or f"app-{uuid.uuid4().hex[:8]}"
+        trace_id = _trace_id(request)
+        idem_key = _idempotency_key(request)
+        request_payload = {"job_id": payload.job_id, "resume_doc_id": payload.resume_doc_id}
+        req_hash = _request_hash(request_payload)
+        # 幂等重放：同一 (app, action, run_version, key) 直接返回原任务，不重复建任务/不重复预检资源
+        if idem_key:
+            existing = await store.find_screening_job_by_idempotency(app_id, "screen", 1, idem_key)
+            if existing is not None:
+                if str(existing.get("request_hash") or "") != req_hash:
+                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 对应的请求体不一致")
+                data = job_public_view(existing, idempotent=True)
+                data.update({"application_id": app_id, "run_version": 1})
+                return _ok(request, data, status_code=202)
         job = await _get_job_or_404(store, payload.job_id)
         doc = await store.get_document(payload.resume_doc_id)
         if doc is None:
@@ -1077,29 +1158,37 @@ def create_app(
             )
         markdown_ref = str(doc.get("markdown_ref") or "")
         try:
-            text = obj_store.get(markdown_ref).decode("utf-8")
+            request.app.state.object_store.get(markdown_ref).decode("utf-8")
         except (ObjectStoreError, FileNotFoundError, OSError, UnicodeDecodeError) as exc:
             raise ApiError(422, "DOCUMENT_CONTENT_MISSING", f"简历解析内容不可读: {_safe_message(exc)}")
+        snap = await engine.get_snapshot(app_id, 1)
+        if snap is not None and getattr(snap, "values", None):
+            raise ApiError(409, "SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
+        active = await store.get_active_screening_job(app_id)
+        if active is not None:
+            raise ApiError(409, "SCREENING_JOB_ACTIVE", "该申请已有进行中的任务，请等待完成或先取消")
         try:
-            async with engine.run_guard(app_id, 1):
-                result = await engine.start(
-                    app_id,
-                    job,
-                    resume_text=text,
-                    resume_doc_id=str(doc["doc_id"]),
-                    trace_id=_trace_id(request),
-                )
-                # M3 读模型投影：hr_gate 挂起后即可在筛选/候选人列表看到 awaiting_hr 行（图内 interrupt 前仍零写入）。
-                await engine.record_awaiting_hr_run(result)
-        except RunVersionConflictError as exc:
-            raise ApiError(409, "RUN_VERSION_CONFLICT", redact_text(str(exc), max_len=500))
-        except RuntimeError as exc:
-            if "已存在运行状态" in str(exc):
-                raise ApiError(409, "SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
-            raise ApiError(422, "SCREENING_FAILED", f"启动筛选失败: {_safe_message(exc)}")
+            job_row, idempotent = await manager.submit(
+                action="screen",
+                application_id=app_id,
+                run_version=1,
+                request={
+                    "job_id": payload.job_id,
+                    "resume_doc_id": str(doc["doc_id"]),
+                    "trace_id": trace_id,
+                },
+                idempotency_key=idem_key,
+                request_hash=req_hash,
+                trace_id=trace_id,
+            )
+        except (ScreeningJobActiveError, ScreeningJobIdempotencyConflictError) as exc:
+            await _handle_job_store_error(exc)
+            raise  # pragma: no cover
         except ValueError as exc:
             raise ApiError(422, "SCREENING_FAILED", f"启动筛选入参非法: {_safe_message(exc)}")
-        return _ok(request, _screening_view(result), status_code=201)
+        data = job_public_view(job_row, idempotent=idempotent)
+        data.update({"application_id": app_id, "run_version": 1, "job_spec": job.get("job_id")})
+        return _ok(request, data, status_code=202)
 
     @application.get("/api/screenings")
     async def list_screenings(
@@ -1118,16 +1207,10 @@ def create_app(
         }
         doc_name_cache: dict[str, str] = {}
         report_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
-        enriched: list[dict[str, Any]] = []
-        for raw in rows:
-            row = _decode_run_row(dict(raw)) or {}
-            app_key = str(row.get("application_id") or "")
-            try:
-                run_version = int(row.get("run_version") or 1)
-            except (TypeError, ValueError):
-                run_version = 1
-            doc_id = str(row.get("resume_doc_id") or "")
-            job_id_value = str(row.get("job_id") or "")
+
+        async def _derive_doc_job(
+            app_key: str, run_version: int, doc_id: str, job_id_value: str
+        ) -> tuple[str, str]:
             if not doc_id or not job_id_value:
                 cache_key = (app_key, run_version)
                 if cache_key not in report_cache:
@@ -1142,6 +1225,11 @@ def create_app(
                     doc_id = str(report.get("resume_doc_id") or "")
                 if not job_id_value:
                     job_id_value = str(report.get("job_id") or "")
+            return doc_id, job_id_value
+
+        async def _fill_display(
+            row: dict[str, Any], doc_id: str, job_id_value: str
+        ) -> dict[str, Any]:
             row["resume_doc_id"] = doc_id
             row["job_id"] = job_id_value
             job = jobs.get(job_id_value) or {}
@@ -1153,12 +1241,119 @@ def create_app(
                     doc_name_cache[doc_id] = str(doc.get("filename") or "") if doc else ""
                 filename_value = doc_name_cache[doc_id]
             row["filename"] = filename_value
+            return row
+
+        def _job_fields(job: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+            base.update(
+                {
+                    "status": job_api_status(job),
+                    "job_status": str(job.get("status") or ""),
+                    "stage": str(job.get("stage") or ""),
+                    "progress": job.get("progress") or {},
+                    "review_stage": "preliminary",
+                    "total": None,
+                    "decision_suggestion": "",
+                    "screening_job_id": str(job.get("job_id") or ""),
+                    "task_job_id": str(job.get("job_id") or ""),
+                    "action": str(job.get("action") or ""),
+                    "job_created_at": job.get("created_at") or "",
+                    "job_updated_at": job.get("updated_at") or "",
+                    "error_code": job.get("error_code") or "",
+                    "error_message": job.get("error_message") or "",
+                    "cancel_requested": bool(job.get("cancel_requested_at")),
+                }
+            )
+            return base
+
+        all_jobs = await store.list_screening_jobs()
+        active_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        latest_job_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        for job in all_jobs:
+            key = (str(job.get("application_id") or ""), int(job.get("run_version") or 1))
+            latest_job_by_key.setdefault(key, job)
+            if job.get("status") in ("queued", "running"):
+                active_by_key.setdefault(key, job)
+
+        enriched: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, int]] = set()
+        for raw in rows:
+            row = _decode_run_row(dict(raw)) or {}
+            app_key = str(row.get("application_id") or "")
+            try:
+                run_version = int(row.get("run_version") or 1)
+            except (TypeError, ValueError):
+                run_version = 1
+            key = (app_key, run_version)
+            seen_keys.add(key)
+            doc_id, job_id_value = await _derive_doc_job(
+                app_key, run_version, str(row.get("resume_doc_id") or ""), str(row.get("job_id") or "")
+            )
+            active_job = active_by_key.get(key)
+            latest_job = latest_job_by_key.get(key)
+            job_status = str((latest_job or {}).get("status") or "")
+            run_status = str(row.get("status") or "")
+            terminal_run = run_status in (
+                "awaiting_hr",
+                "completed",
+                "rejected_by_hr",
+                "rejected_hard_gate",
+                "needs_manual_education",
+                "unqualified",
+                "error",
+            )
+            overlay_job = active_job or (
+                latest_job
+                if latest_job is not None
+                and job_status in ("failed", "cancelled")
+                and not terminal_run
+                else None
+            )
+            if overlay_job is not None:
+                row = _job_fields(overlay_job, row)
+                # decision 任务的 request 不含 JD/简历，沿用 run 行补齐后仍覆盖任务状态字段
+                row["status"] = job_api_status(overlay_job)
+            else:
+                row["review_stage"] = _review_stage_for(row)
+            await _fill_display(row, doc_id, job_id_value)
+            enriched.append(row)
+
+        # 没有 run 行的任务（排队/运行中的首筛、失败/取消的首筛）也要可见
+        for key, job in {**latest_job_by_key}.items():
+            if key in seen_keys:
+                continue
+            if job.get("status") not in ("queued", "running", "failed", "cancelled"):
+                continue
+            app_key, run_version = key
+            req = job.get("request") or {}
+            doc_id, job_id_value = await _derive_doc_job(
+                app_key,
+                run_version,
+                str(req.get("resume_doc_id") or "" if isinstance(req, dict) else ""),
+                str(req.get("job_id") or "" if isinstance(req, dict) else ""),
+            )
+            row = _job_fields(
+                job,
+                {
+                    "application_id": app_key,
+                    "run_version": run_version,
+                    "created_at": job.get("created_at") or "",
+                    "updated_at": job.get("updated_at") or "",
+                    "final_payload": {},
+                    "run": None,
+                },
+            )
+            await _fill_display(row, doc_id, job_id_value)
             enriched.append(row)
 
         if application_id:
             enriched = [r for r in enriched if r.get("application_id") == application_id]
         if job_id:
-            enriched = [r for r in enriched if str(r.get("job_id") or "") == job_id]
+            enriched = [
+                r
+                for r in enriched
+                if str(r.get("job_id") or "") == job_id
+                or str(r.get("screening_job_id") or "") == job_id
+            ]
         if filename and filename.strip():
             needle = filename.strip().lower()
             enriched = [
@@ -1188,7 +1383,70 @@ def create_app(
         row = await store.get_run(application_id, run_version)
         view = _snapshot_view(application_id, run_version, snap, _decode_run_row(dict(row)) if row else None)
         stage_info = get_stage(application_id, run_version)
+        active, latest = await _job_for_scope(store, application_id, run_version)
+        job = active or latest
+
+        def _job_overlay(data: dict[str, Any], job_row: dict[str, Any]) -> dict[str, Any]:
+            out = dict(data)
+            out.update(
+                {
+                    "status": job_api_status(job_row),
+                    "job_status": str(job_row.get("status") or ""),
+                    "job_id": str(job_row.get("job_id") or ""),
+                    "screening_job_id": str(job_row.get("job_id") or ""),
+                    "action": str(job_row.get("action") or ""),
+                    "stage": str(job_row.get("stage") or ""),
+                    "progress": job_row.get("progress") or {},
+                    "review_stage": "preliminary",
+                    "cancel_requested": bool(job_row.get("cancel_requested_at")),
+                }
+            )
+            if job_row.get("error_code"):
+                out["error"] = {
+                    "code": str(job_row.get("error_code") or ""),
+                    "message": str(job_row.get("error_message") or ""),
+                }
+            return out
+
         if view is None:
+            if active is not None:
+                return _ok(
+                    request,
+                    _job_overlay(
+                        {
+                            "application_id": application_id,
+                            "run_version": int(run_version),
+                            "thread_id": None,
+                            "interrupted": False,
+                            "interrupt": None,
+                            "match_report": None,
+                            "question_set": None,
+                            "rag_status": get_last_rag_status(),
+                            "validation_errors": [],
+                            "run": None,
+                        },
+                        active,
+                    ),
+                )
+            if latest is not None and str(latest.get("status") or "") in ("failed", "cancelled"):
+                return _ok(
+                    request,
+                    _job_overlay(
+                        {
+                            "application_id": application_id,
+                            "run_version": int(run_version),
+                            "thread_id": None,
+                            "interrupted": False,
+                            "interrupt": None,
+                            "match_report": None,
+                            "question_set": None,
+                            "rag_status": get_last_rag_status(),
+                            "validation_errors": [],
+                            "run": None,
+                        },
+                        latest,
+                    ),
+                )
             if is_running_stage(stage_info):
                 return _ok(
                     request,
@@ -1201,15 +1459,57 @@ def create_app(
                         "stage_updated_at": stage_info.get("updated_at") or "",
                         "interrupted": False,
                         "interrupt": None,
+                        "review_stage": "preliminary",
                     },
                 )
             raise ApiError(404, "SCREENING_NOT_FOUND", f"申请 {application_id} v{run_version} 不存在")
-        if is_running_stage(stage_info):
+
+        if active is not None:
+            view = _job_overlay(view, active)
+        elif job is not None and str(job.get("status") or "") == "failed" and not _review_stage_for(view) == "final":
+            view = _job_overlay(view, job)
+        else:
             view = dict(view)
+            view["review_stage"] = _review_stage_for(view)
+            if job is not None and job.get("status") in ("succeeded", "failed", "cancelled"):
+                view["screening_job_id"] = str(job.get("job_id") or "")
+                view["stage"] = str(job.get("stage") or "")
+                view["cancel_requested"] = bool(job.get("cancel_requested_at"))
+        if is_running_stage(stage_info) and not view.get("stage"):
             view["stage"] = stage_info.get("stage") or ""
             view["stage_state"] = stage_info.get("state") or ""
             view["stage_updated_at"] = stage_info.get("updated_at") or ""
+        if isinstance(view.get("run"), dict):
+            view["run"] = _decode_run_row(view["run"])
         return _ok(request, view)
+
+    @application.post("/api/screenings/{application_id}/cancel")
+    async def cancel_screening(
+        request: Request,
+        application_id: str,
+        run_version: int = 1,
+    ) -> JSONResponse:
+        store = _store(request)
+        engine = _engine(request)
+        manager = _job_manager(request)
+        active, latest = await _job_for_scope(store, application_id, run_version)
+        job = active or latest
+        if job is None:
+            run_row = await store.get_run(application_id, run_version)
+            snap = await engine.get_snapshot(application_id, run_version)
+            if run_row is None and not (snap is not None and getattr(snap, "values", None)):
+                raise ApiError(
+                    404, "SCREENING_NOT_FOUND", f"申请 {application_id} v{run_version} 不存在"
+                )
+            raise ApiError(409, "SCREENING_NOT_ACTIONABLE", "该申请当前没有进行中的任务可取消")
+        if str(job.get("status") or "") not in ("queued", "running"):
+            raise ApiError(409, "SCREENING_NOT_ACTIONABLE", "该申请当前没有进行中的任务可取消")
+        updated = await manager.cancel_job(str(job.get("job_id") or ""))
+        if updated is None:
+            raise ApiError(404, "SCREENING_JOB_NOT_FOUND", "任务不存在")
+        data = job_public_view(updated)
+        data.update({"application_id": application_id, "run_version": int(run_version)})
+        return _ok(request, data)
 
     @application.get("/api/screenings/{application_id}/report")
     async def get_screening_report(
@@ -1219,6 +1519,9 @@ def create_app(
     ) -> JSONResponse:
         store = _store(request)
         engine = _engine(request)
+        active, _latest = await _job_for_scope(store, application_id, run_version)
+        if active is not None:
+            raise ApiError(409, "REPORT_NOT_READY", "筛选/题单任务进行中，报告尚未就绪，请稍后重试")
         stored = await store.get_match_report(application_id, run_version)
         report = stored.get("report") if isinstance(stored, dict) else None
         values: dict[str, Any] | None = None
@@ -1254,6 +1557,7 @@ def create_app(
                 "run_version": int(run_version),
                 "report": report,
                 "rag_status": rag_status,
+                "review_stage": "final",
             },
         )
 
@@ -1274,7 +1578,14 @@ def create_app(
         snap = await engine.get_snapshot(application_id, current_ver)
         snap_view = _snapshot_view(application_id, current_ver, snap, None)
         stage_info = get_stage(application_id, current_ver)
-        if not runs and snap_view is None and not is_running_stage(stage_info):
+        active_job, latest_job = await _job_for_scope(store, application_id, current_ver)
+        if (
+            not runs
+            and snap_view is None
+            and not is_running_stage(stage_info)
+            and active_job is None
+            and latest_job is None
+        ):
             raise ApiError(404, "SCREENING_NOT_FOUND", f"申请 {application_id} v{current_ver} 不存在")
 
         events: list[dict[str, Any]] = []
@@ -1350,12 +1661,43 @@ def create_app(
                     "updated_at": stage_info.get("updated_at") or "",
                 }
             )
-        events.sort(key=lambda e: str(e.get("created_at") or ""))
+        if latest_job is not None:
+            job_stage = str(latest_job.get("stage") or "")
+            events.append(
+                {
+                    "type": "job",
+                    "run_version": int(latest_job.get("run_version") or current_ver),
+                    "job_id": str(latest_job.get("job_id") or ""),
+                    "action": str(latest_job.get("action") or ""),
+                    "job_status": str(latest_job.get("status") or ""),
+                    "status": job_api_status(latest_job),
+                    "stage": job_stage,
+                    "progress": latest_job.get("progress") or {},
+                    "created_at": latest_job.get("created_at") or "",
+                    "updated_at": latest_job.get("updated_at") or "",
+                }
+            )
+            if job_stage and job_stage != str((stage_info or {}).get("stage") or ""):
+                events.append(
+                    {
+                        "type": "stage",
+                        "run_version": int(latest_job.get("run_version") or current_ver),
+                        "stage": job_stage,
+                        "state": job_api_status(latest_job),
+                        "created_at": latest_job.get("updated_at") or "",
+                        "updated_at": latest_job.get("updated_at") or "",
+                    }
+                )
+        events.sort(key=lambda e: str(e.get("created_at") or e.get("updated_at") or ""))
         for seq, ev in enumerate(events, start=1):
             ev["seq"] = seq
         latest_status = snap_view.get("status") if snap_view else None
         if latest_status is None and runs:
             latest_status = max(runs, key=lambda r: int(r.get("run_version") or 1)).get("status")
+        if latest_status is None and active_job is not None:
+            latest_status = job_api_status(active_job)
+        if latest_status is None and latest_job is not None:
+            latest_status = job_api_status(latest_job)
         if latest_status is None and is_running_stage(stage_info):
             latest_status = "running"
         return _ok(
@@ -1364,6 +1706,7 @@ def create_app(
                 "application_id": application_id,
                 "run_version": current_ver,
                 "status": latest_status,
+                "latest_status": latest_status,
                 "events": events,
                 "count": len(events),
             },
@@ -1376,7 +1719,39 @@ def create_app(
     async def create_decision(request: Request, payload: DecisionIn) -> JSONResponse:
         store = _store(request)
         engine = _engine(request)
+        manager = _job_manager(request)
+        trace_id = _trace_id(request)
         decision_payload = _parse_decision_payload(payload.model_dump(mode="json"))
+        decision_value = str(decision_payload.get("decision") or "")
+        action: str | None = None
+        if decision_value == HRDecision.PASS.value:
+            action = "decision_pass"
+        elif decision_value == HRDecision.REJECT.value:
+            action = "decision_reject"
+        idem_key = _idempotency_key(request)
+        req_hash = _request_hash(decision_payload)
+
+        # 幂等重放（通过/驳回）：同一 key+body 返回原任务；body 不同 → 409
+        if action is not None and idem_key:
+            existing = await store.find_screening_job_by_idempotency(
+                payload.application_id, action, payload.run_version, idem_key
+            )
+            if existing is not None:
+                if str(existing.get("request_hash") or "") != req_hash:
+                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 对应的请求体不一致")
+                data = job_public_view(existing, idempotent=True)
+                data.update(
+                    {
+                        "application_id": payload.application_id,
+                        "run_version": int(payload.run_version),
+                    }
+                )
+                return _ok(request, data, status_code=202)
+
+        active = await store.get_active_screening_job(payload.application_id)
+        if active is not None:
+            # 预检顺序：活跃任务优先于运行态检查（排队/运行中可能尚无 run 行/快照）
+            raise ApiError(409, "SCREENING_JOB_ACTIVE", "该申请已有进行中的任务，请等待完成或先取消")
         run_row = await store.get_run(payload.application_id, payload.run_version)
         snap = await engine.get_snapshot(payload.application_id, payload.run_version)
         values = getattr(snap, "values", None) if snap is not None else None
@@ -1384,26 +1759,87 @@ def create_app(
             raise ApiError(
                 404, "SCREENING_NOT_FOUND", f"申请 {payload.application_id} v{payload.run_version} 不存在"
             )
+
+        status = str(
+            (run_row or {}).get("status")
+            or (values or {}).get("status")
+            or ""
+        )
+        read_only_statuses = {
+            "rejected_by_hr",
+            "rejected_hard_gate",
+            "needs_manual_education",
+            "unqualified",
+            "completed",
+            "error",
+        }
+        if status in read_only_statuses:
+            if status in _HARD_GATE_READONLY_STATUSES:
+                raise ApiError(
+                    409,
+                    "SCREENING_NOT_ACTIONABLE",
+                    f"线程 screen:{payload.application_id}:v{payload.run_version} 已处于只读终态 {status}，不可再决策",
+                )
+            raise ApiError(
+                409,
+                "RUN_READ_ONLY",
+                f"线程 screen:{payload.application_id}:v{payload.run_version} 已处于只读终态 {status}，不可再决策",
+            )
+        interrupts = getattr(snap, "interrupts", None) or () if snap is not None else ()
+        interrupted, interrupt_payload = _snapshot_interrupt_payload(snap)
+        gate = (interrupt_payload or {}).get("gate") if isinstance(interrupt_payload, dict) else None
+        if not values or not interrupts or not interrupted or gate != "hr_gate":
+            raise ApiError(
+                409,
+                "SCREENING_NOT_ACTIONABLE",
+                "当前筛选未停留在 HR 决策挂起点（hr_gate），无法写入决策",
+            )
+
+        if action is not None:
+            # 通过/驳回：入队异步任务，202 + job_id + 状态
+            try:
+                job_row, idempotent = await manager.submit(
+                    action=action,
+                    application_id=payload.application_id,
+                    run_version=int(payload.run_version),
+                    request={
+                        "decision_payload": decision_payload,
+                        "trace_id": trace_id,
+                    },
+                    idempotency_key=idem_key,
+                    request_hash=req_hash,
+                    trace_id=trace_id,
+                )
+            except (ScreeningJobActiveError, ScreeningJobIdempotencyConflictError) as exc:
+                await _handle_job_store_error(exc)
+                raise  # pragma: no cover
+            data = job_public_view(job_row, idempotent=idempotent)
+            data.update(
+                {
+                    "application_id": payload.application_id,
+                    "run_version": int(payload.run_version),
+                    "decision": decision_value,
+                }
+            )
+            return _ok(request, data, status_code=202)
+
+        # 待定/淘汰：保持同步 200（不创建 screening_jobs 行）
         try:
             async with engine.run_guard(payload.application_id, payload.run_version):
                 result = await engine.resume(
                     payload.application_id,
                     decision_payload,
                     run_version=payload.run_version,
-                    trace_id=_trace_id(request),
+                    trace_id=trace_id,
                 )
-                # 待定保持挂起 / 驳回后新版本再次挂起：投影当前返回版本为 awaiting_hr。
                 await engine.record_awaiting_hr_run(result)
         except ThreadReadOnlyError as exc:
-            # 硬门槛终态没有 HR 决策可执行，API 层返回 SCREENING_NOT_ACTIONABLE；
-            # 旧版本只读（驳回后的 v1 等）保持 M0 冻结码 RUN_READ_ONLY，不弱化只读保护。
             if exc.status in _HARD_GATE_READONLY_STATUSES:
                 raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
             raise ApiError(409, exc.code, str(exc))
         except RunVersionConflictError as exc:
             raise ApiError(409, "RUN_VERSION_CONFLICT", redact_text(str(exc), max_len=500))
         except RuntimeError as exc:
-            # 仅当线程存在但当前不在可恢复 interrupt 点（非只读终态）时使用 SCREENING_NOT_ACTIONABLE。
             raise ApiError(409, "SCREENING_NOT_ACTIONABLE", str(exc))
         return _ok(request, _screening_view(result))
 
@@ -1442,6 +1878,34 @@ def create_app(
             )
         return dict(sets[0])
 
+    async def _question_set_generating(
+        store: BusinessStore, application_id: str, run_version: int | None
+    ) -> dict[str, Any] | None:
+        """题单是否仍在生成：有活跃 decision_pass 任务，或 run 已 completed 但尚无已锁题单。"""
+        active = await store.get_active_screening_job(application_id)
+        if active is not None and str(active.get("action") or "") == "decision_pass":
+            if run_version is None or int(active.get("run_version") or 1) == int(run_version):
+                return active
+        runs = [r for r in await store.list_runs() if r.get("application_id") == application_id]
+        if run_version is not None:
+            runs = [r for r in runs if int(r.get("run_version") or 0) == int(run_version)]
+        for run in sorted(runs, key=lambda r: int(r.get("run_version") or 1), reverse=True):
+            if str(run.get("status") or "") == "completed":
+                run_ver = int(run.get("run_version") or 1)
+                sets = await store.list_question_sets(application_id, run_version=run_ver)
+                if sets and str(sets[0].get("status") or "") == "locked":
+                    continue
+                latest_job = await store.get_latest_screening_job(
+                    application_id, run_version=run_ver, action="decision_pass"
+                )
+                if latest_job is not None and str(latest_job.get("status") or "") in (
+                    "failed",
+                    "cancelled",
+                ):
+                    continue
+                return latest_job or run
+        return None
+
     @application.get("/api/question-sets/{application_id}")
     async def list_question_sets(
         request: Request,
@@ -1451,8 +1915,29 @@ def create_app(
         store = _store(request)
         sets = await store.list_question_sets(application_id, run_version=run_version)
         if not sets:
+            generating = await _question_set_generating(store, application_id, run_version)
+            if generating is not None:
+                ver = run_version if run_version is not None else int(
+                    generating.get("run_version") or 1
+                )
+                return _ok(
+                    request,
+                    {
+                        "application_id": application_id,
+                        "run_version": ver,
+                        "status": "generating",
+                        "question_sets": [],
+                    },
+                )
             raise ApiError(404, "QUESTION_SET_NOT_FOUND", f"申请 {application_id} 尚无题单")
-        return _ok(request, {"application_id": application_id, "question_sets": sets})
+        return _ok(
+            request,
+            {
+                "application_id": application_id,
+                "question_sets": sets,
+                "status": "ready" if str(sets[0].get("status") or "") == "locked" else "generating",
+            },
+        )
 
     @application.get("/api/question-sets/{application_id}/export")
     async def export_question_set(
@@ -1465,7 +1950,16 @@ def create_app(
         fmt = str(format or "json").strip().lower()
         if fmt not in ("json", "md", "markdown"):
             raise ApiError(422, "INVALID_FORMAT", "导出格式仅支持 json 或 md")
-        qs_row = await _latest_question_set(store, application_id, run_version)
+        sets = await store.list_question_sets(application_id, run_version=run_version)
+        if not sets:
+            generating = await _question_set_generating(store, application_id, run_version)
+            if generating is not None:
+                raise ApiError(409, "QUESTION_SET_NOT_READY", "题单仍在生成中，暂不可导出")
+            qs_row = await _latest_question_set(store, application_id, run_version)
+        else:
+            qs_row = dict(sets[0])
+        if str(qs_row.get("status") or "") != "locked":
+            raise ApiError(409, "QUESTION_SET_NOT_READY", "题单尚未锁版，暂不可导出")
         qs_doc = qs_row.get("question_set") or {}
         qs_id = str(qs_row.get("id") or qs_doc.get("id") or "question-set")
         eff_ver = int(qs_row.get("run_version") or 1)
@@ -1661,7 +2155,6 @@ def create_app(
         skip_turn = max(0, int(after_turn_no or 0))
         skip_seq = max(0, int(after_seq or 0))
         resume_turn: int | None = None
-        resume_complete = False
         last_id = request.headers.get("Last-Event-ID", "").strip()
         if last_id and last_id != "snapshot":
             base, _, sub = last_id.partition(".")
@@ -1670,12 +2163,15 @@ def create_app(
             except ValueError:
                 last_turn = 0
             if last_turn > 0:
-                if sub == "complete" or sub == "":
+                if sub in ("", "complete"):
+                    # 该轮已完整送达：整轮跳过（含 turn_start/chunks/turn_complete）
                     skip_turn, skip_seq = last_turn, 0
+                    resume_turn = None
                 else:
+                    # 轮内重连（t.start 或 t.<seq>）：不重发已送达的 turn_start，只补后续 chunk
                     resume_turn = last_turn
                     try:
-                        skip_seq = int(sub)
+                        skip_seq = 0 if sub == "start" else int(sub)
                     except ValueError:
                         skip_seq = 0
                     skip_turn = last_turn - 1
@@ -1738,19 +2234,21 @@ def create_app(
                 if t <= skip_turn:
                     continue
                 slot = turns[t]
-                if resume_complete and resume_turn == t:
-                    continue
-                yield _sse_event(
-                    "turn_start",
-                    {
-                        "turn_no": t,
-                        "question_id": slot.get("question_id") or "",
-                        "question": slot.get("question") or "",
-                        "action": slot.get("action") or "",
-                        "plan_source": slot.get("plan_source") or "",
-                    },
-                    f"{t}.start",
-                )
+                if resume_turn == t:
+                    # 断线发生在该轮中途：turn_start 已送达，不再用同一 id 重发
+                    pass
+                else:
+                    yield _sse_event(
+                        "turn_start",
+                        {
+                            "turn_no": t,
+                            "question_id": slot.get("question_id") or "",
+                            "question": slot.get("question") or "",
+                            "action": slot.get("action") or "",
+                            "plan_source": slot.get("plan_source") or "",
+                        },
+                        f"{t}.start",
+                    )
                 await asyncio.sleep(0)
                 reply = str(slot.get("reply") or "")
                 chunks = [reply[i : i + chunk_size] for i in range(0, len(reply), chunk_size)] or [""]

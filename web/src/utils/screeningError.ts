@@ -33,17 +33,26 @@ export function extractErrorCode(raw?: string | null): string {
   return code in ERROR_HINTS ? code : ''
 }
 
+export type ScreeningErrorPayload = string | { code?: string; message?: string } | null | undefined
+
+function errorPayloadToText(raw: ScreeningErrorPayload): string {
+  if (raw && typeof raw === 'object') {
+    return [raw.code, raw.message].filter(Boolean).join(':')
+  }
+  return String(raw ?? '').trim()
+}
+
 /** 把后端脱敏错误摘要格式化为「错误码 CODE：短中文提示」；无法识别时只给通用提示。 */
-export function formatScreeningError(raw?: string | null): string {
-  const code = extractErrorCode(raw)
+export function formatScreeningError(raw?: ScreeningErrorPayload): string {
+  const code = extractErrorCode(errorPayloadToText(raw))
   if (!code) return ERROR_HINTS.RUN_FAILED
   return `错误码 ${code}：${ERROR_HINTS[code]}`
 }
 
 export interface ScreeningErrorSource {
   status?: string
-  error?: string | null
-  final_payload?: { error?: string | null } | null
+  error?: ScreeningErrorPayload
+  final_payload?: { error?: ScreeningErrorPayload } | null
 }
 
 /** 仅对 status=error 的运行行返回脱敏错误文案（列表行/报告卡片共用）。 */

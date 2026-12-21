@@ -402,7 +402,11 @@ class SkillRegistry:
         report_stage(stage, phase="start")
         handler_phase = "end"
         try:
+            from app.services.job_cancel import check_job_cancelled
+
+            check_job_cancelled()
             outcome = await spec.handler(payload, ctx)
+            check_job_cancelled()
         except SkillExecutionError as exc:
             handler_phase = "error"
             return _fail(

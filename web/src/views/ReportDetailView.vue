@@ -9,7 +9,7 @@
  * - 硬门槛终态、历史只读版本只展示原因，不提供可执行决策按钮；
  * - 四种 HR 决策均要求非空理由；驳回可触发新版本重跑。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -26,6 +26,7 @@ import ScoreRing from '@/components/ScoreRing.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import {
+  cancelScreening,
   getResumeContent,
   getScreening,
   getScreeningReport,
@@ -48,6 +49,12 @@ import type {
 } from '@/api/types'
 import { degreeLabel, flagLabel, runStatusLabel } from '@/utils/rubric'
 import { formatScreeningError } from '@/utils/screeningError'
+import {
+  isActiveJobStatus,
+  jobErrorText,
+  jobStageLabel,
+  waitForScreeningJob,
+} from '@/utils/screeningJob'
 
 type DecisionKind = '通过' | '待定' | '驳回' | '淘汰'
 
@@ -104,8 +111,42 @@ const router = useRouter()
 const loading = ref(true)
 const error = ref('')
 const notFound = ref(false)
-
 const view = ref<ScreeningView | null>(null)
+const jobCancelling = ref(false)
+let jobPollTimer: number | null = null
+
+function clearJobPoll(): void {
+  if (jobPollTimer !== null) {
+    window.clearTimeout(jobPollTimer)
+    jobPollTimer = null
+  }
+}
+
+const isJobActive = computed(() => {
+  const v = view.value
+  if (!v) return false
+  return isActiveJobStatus(v.status) || v.job_status === 'queued' || v.job_status === 'running'
+})
+
+const isJobCancelled = computed(() => String(view.value?.status || '') === 'cancelled')
+
+const jobStageText = computed(() => {
+  const stage = view.value?.stage
+  if (isJobActive.value && view.value?.status === 'queued' && !stage) return '已进入排队，等待 worker 接单'
+  if (isJobActive.value && view.value?.status === 'cancelling') return '已请求取消，等待当前节点安全退出'
+  return jobStageLabel(stage)
+})
+
+const jobErrorSummary = computed(() => jobErrorText(view.value))
+
+const jobProgressPercent = computed<number | null>(() => {
+  const progress = view.value?.progress
+  if (!progress || typeof progress !== 'object') return null
+  const raw = Number((progress as Record<string, unknown>).percent)
+  if (!Number.isFinite(raw)) return null
+  return Math.min(100, Math.max(0, Math.round(raw)))
+})
+
 const report = ref<MatchReport | null>(null)
 const decisions = ref<DecisionRecord[]>([])
 const runs = ref<ScreeningRow[]>([])
@@ -226,7 +267,14 @@ const latestCurrentDecision = computed(() => {
 
 const statusText = computed(() => {
   const status = view.value?.status || ''
-  let label = runStatusLabel(status)
+  const jobLabels: Record<string, string> = {
+    queued: '排队中',
+    running: '后台处理中',
+    cancelling: '取消中',
+    cancelled: '已取消',
+    succeeded: '已完成',
+  }
+  let label = jobLabels[status] || runStatusLabel(status)
   if (status === 'rejected_by_hr' && latestCurrentDecision.value === '淘汰') {
     label = 'HR 已淘汰'
   }
@@ -238,6 +286,12 @@ const nonActionableReason = computed(() => {
   if (isActionable.value) return ''
   const status = String(view.value?.status || '')
   const gate = report.value?.hard_gate
+  if (isJobActive.value) {
+    return `后台任务正在执行（${statusText.value} · ${jobStageText.value}），完成后会自动刷新报告，期间不可重复提交决策。`
+  }
+  if (status === 'cancelled') {
+    return '本次任务已取消，未写入 HR 决策；如需继续请重新发起筛选。'
+  }
   if (status === 'rejected_hard_gate') {
     return '硬门槛未通过：该运行在 HR 决策前已终止，不产生 HR 决策与终局反馈，仅可查看报告与证据。'
   }
@@ -603,6 +657,7 @@ function parseVersion(value: unknown): number | null {
 
 async function load(version?: number): Promise<void> {
   if (!applicationId.value) return
+  clearJobPoll()
   loading.value = true
   error.value = ''
   notFound.value = false
@@ -640,6 +695,7 @@ async function load(version?: number): Promise<void> {
       view.value = null
       report.value = null
       decisions.value = []
+      clearJobPoll()
       return
     }
     runs.value = appRuns
@@ -655,16 +711,25 @@ async function load(version?: number): Promise<void> {
       fallbackView && Number(fallbackView.run_version) === target
         ? fallbackView
         : await getScreening(applicationId.value, target)
-    // 硬门槛环节/运行失败直接终结的运行没有匹配报告：跳过报告请求，避免无意义的 404 控制台噪音。
+    // 硬门槛环节/运行失败/异步任务排队或执行中：没有可读匹配报告，跳过报告请求，避免无意义 404/409 噪音。
     const skipReport =
       viewData.status === 'rejected_hard_gate' ||
       viewData.status === 'needs_manual_education' ||
-      viewData.status === 'error'
+      viewData.status === 'error' ||
+      viewData.status === 'cancelled' ||
+      isActiveJobStatus(viewData.status) ||
+      viewData.job_status === 'queued' ||
+      viewData.job_status === 'running'
     const [reportData, decisionData] = await Promise.all([
       skipReport
         ? Promise.resolve(null)
         : getScreeningReport(applicationId.value, target).catch((err) => {
-            if (err instanceof ApiClientError && (err.status === 404 || err.code === 'REPORT_NOT_FOUND')) {
+            if (
+              err instanceof ApiClientError &&
+              (err.status === 404 ||
+                err.code === 'REPORT_NOT_FOUND' ||
+                err.code === 'REPORT_NOT_READY')
+            ) {
               return null
             }
             throw err
@@ -692,11 +757,21 @@ async function load(version?: number): Promise<void> {
     report.value = reportData?.report || viewData.match_report || null
     decisions.value = decisionData.decisions || []
     if (!report.value) {
-      // status=error 时展示后端脱敏错误摘要（错误码 + 固定短中文提示），其余状态保留原提示。
-      error.value =
-        viewData.status === 'error'
-          ? `运行失败：${formatScreeningError(viewData.error)}`
-          : '匹配报告尚未生成，请稍后刷新或检查筛选运行状态。'
+      const activeOrCancelled =
+        isActiveJobStatus(viewData.status) ||
+        viewData.job_status === 'queued' ||
+        viewData.job_status === 'running' ||
+        viewData.status === 'cancelled'
+      if (activeOrCancelled) {
+        // 排队/执行中/已取消由专用任务状态面板展示，不当作加载失败
+        error.value = ''
+      } else {
+        // status=error 时展示后端脱敏错误摘要（错误码 + 固定短中文提示），其余状态保留原提示。
+        error.value =
+          viewData.status === 'error'
+            ? `运行失败：${formatScreeningError(viewData.error)}`
+            : '匹配报告尚未生成，请稍后刷新或检查筛选运行状态。'
+      }
     }
     activeDecision.value = ''
     decisionReason.value = ''
@@ -710,6 +785,30 @@ async function load(version?: number): Promise<void> {
     }
   } finally {
     loading.value = false
+    if (isJobActive.value && !notFound.value) scheduleJobPoll()
+  }
+}
+
+function scheduleJobPoll(): void {
+  clearJobPoll()
+  jobPollTimer = window.setTimeout(() => {
+    jobPollTimer = null
+    if (isJobActive.value) void load(currentVersion.value)
+  }, 1500)
+}
+
+async function handleCancelJob(): Promise<void> {
+  if (!isJobActive.value || jobCancelling.value) return
+  jobCancelling.value = true
+  try {
+    const res = await cancelScreening(applicationId.value, currentVersion.value)
+    decisionNotice.value =
+      res.status === 'cancelled' ? '任务已取消。' : '已请求取消，等待当前步骤安全退出…'
+    await load(currentVersion.value)
+  } catch (err) {
+    decisionError.value = errorMessage(err, '取消任务失败，请稍后重试。')
+  } finally {
+    jobCancelling.value = false
   }
 }
 
@@ -754,7 +853,7 @@ async function handleSubmitDecision(): Promise<void> {
   decisionError.value = ''
   decisionNotice.value = ''
   try {
-    const res = await submitDecision({
+    await submitDecision({
       application_id: applicationId.value,
       run_version: currentVersion.value,
       decision,
@@ -770,15 +869,24 @@ async function handleSubmitDecision(): Promise<void> {
       decisionNotice.value = '已记录待定，流程保持挂起；可在同一版本再次提交决策。'
       await load(currentV)
     } else if (decision === '驳回') {
-      const nextVersion = Number(res.run_version || currentV + 1)
+      const nextVersion = currentV + 1
+      ElMessage.success(`已提交驳回 v${currentV}，正在后台重跑并生成新版本 v${nextVersion}…`)
+      decisionNotice.value = `已提交驳回 v${currentV}；后台任务处理中，完成后将自动切换到新版本 v${nextVersion}。`
+      await load(currentV)
+      const finished = await waitForScreeningJob(applicationId.value, currentV, { intervalMs: 800 })
+      if (finished && (finished.status === 'error' || finished.status === 'cancelled')) {
+        ElMessage.error('驳回后台任务未成功完成，请查看任务状态后重试。')
+        await load(currentV)
+        return
+      }
       ElMessage.success(`已驳回 v${currentV}，已生成新版本 v${nextVersion} 并等待复核。`)
       decisionNotice.value = `已驳回 v${currentV} 并生成新版本 v${nextVersion}；当前查看新版本，原版本保留为只读历史。`
       currentVersion.value = nextVersion
       await router.replace({ path: route.path, query: { ...route.query, run_version: String(nextVersion) } })
       await load(nextVersion)
     } else {
-      ElMessage.success(`已提交 HR 决策「${decision}」，流程已完成。`)
-      decisionNotice.value = `已提交终局决策「${decision}」并写入反馈记录。`
+      ElMessage.success(`已提交 HR 决策「${decision}」，后台正在生成题单并完成收尾…`)
+      decisionNotice.value = `已提交终局决策「${decision}」，后台任务处理中；完成后页面会自动刷新。`
       await load(currentV)
     }
   } catch (err) {
@@ -839,6 +947,10 @@ watch(
 onMounted(() => {
   void load()
 })
+
+onBeforeUnmount(() => {
+  clearJobPoll()
+})
 </script>
 
 <template>
@@ -871,6 +983,47 @@ onMounted(() => {
         也不提供通过 / 待定 / 驳回 / 淘汰按钮；如需人工复核学历等门槛条件，请查看筛选运行详情或重新配置岗位要求后再发起筛选。
       </p>
       <el-button type="primary" @click="goReports">返回匹配报告列表</el-button>
+    </section>
+
+    <section
+      v-else-if="!report && view && (isJobActive || isJobCancelled)"
+      class="card job-status-card"
+      data-testid="report-job-status"
+      role="status"
+    >
+      <p class="eyebrow">{{ isJobActive ? '异步任务进行中' : '任务已取消' }}</p>
+      <h2 class="blocked-title">
+        {{ isJobActive ? 'AI 正在后台处理本次申请' : '本次后台任务已取消' }}
+      </h2>
+      <p class="blocked-desc" data-testid="report-job-stage">
+        状态：{{ statusText }} · 阶段：{{ jobStageText }}
+        <template v-if="jobErrorSummary"> · {{ jobErrorSummary }}</template>
+      </p>
+      <el-progress
+        v-if="jobProgressPercent !== null && isJobActive"
+        :percentage="jobProgressPercent"
+        data-testid="report-job-progress"
+      />
+      <p v-if="isJobActive" class="blocked-desc">
+        页面每 1.5 秒自动刷新阶段与结果；关闭或刷新页面不会丢失任务，重新打开会继续显示真实进度。
+      </p>
+      <p v-else class="blocked-desc">
+        取消后未写入新的 HR 决策；如需继续，请在候选人列表重新发起筛选。
+      </p>
+      <div class="job-status-actions">
+        <el-button
+          v-if="isJobActive"
+          type="danger"
+          plain
+          :loading="jobCancelling"
+          data-testid="cancel-screening-job"
+          @click="handleCancelJob"
+        >
+          取消任务
+        </el-button>
+        <el-button :icon="Refresh" data-testid="refresh-job-status" @click="refresh">刷新状态</el-button>
+        <el-button data-testid="job-status-back" @click="goReports">返回匹配报告列表</el-button>
+      </div>
     </section>
 
     <StatePanel v-else-if="error" variant="error" title="匹配报告加载失败" :description="error">
@@ -908,6 +1061,26 @@ onMounted(() => {
           </el-button>
         </template>
       </PageHeader>
+
+      <div
+        v-if="isJobActive"
+        class="notice-banner is-warning"
+        role="status"
+        data-testid="report-job-running-banner"
+      >
+        <el-icon><Refresh /></el-icon>
+        <span>后台任务处理中（{{ statusText }} · {{ jobStageText }}），完成后自动刷新；期间不可重复提交决策。</span>
+        <el-button
+          size="small"
+          type="danger"
+          plain
+          :loading="jobCancelling"
+          data-testid="cancel-screening-job-inline"
+          @click="handleCancelJob"
+        >
+          取消任务
+        </el-button>
+      </div>
 
       <div v-if="decisionNotice" class="notice-banner is-success" role="status" data-testid="decision-notice">
         <el-icon><CircleCheck /></el-icon>

@@ -1249,8 +1249,10 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
             "/api/screenings",
             json={"job_id": job["job_id"], "resume_doc_id": doc_id, "application_id": app_id},
         )
-        assert created.status_code == 201, created.text
-        screen_data = created.json()["data"]
+        assert created.status_code == 202, created.text
+        got_screen = client.get(f"/api/screenings/{app_id}?run_version=1")
+        assert got_screen.status_code == 200, got_screen.text
+        screen_data = got_screen.json()["data"]
         assert screen_data["status"] == "awaiting_hr"
         assert (screen_data["interrupt"] or {}).get("gate") == "hr_gate"
 
@@ -1310,8 +1312,10 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
                 "operator": "hr-s2",
             },
         )
-        assert decided.status_code == 200, decided.text
-        assert decided.json()["data"]["status"] == "completed"
+        assert decided.status_code == 202, decided.text
+        got_decided = client.get(f"/api/screenings/{app_id}?run_version=1")
+        assert got_decided.status_code == 200, got_decided.text
+        assert got_decided.json()["data"]["status"] == "completed"
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row

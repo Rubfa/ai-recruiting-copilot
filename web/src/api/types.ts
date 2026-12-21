@@ -119,6 +119,19 @@ export interface ScreeningRow {
   error?: string | null
   /** 已落库最终载荷（含脱敏后的 error 摘要） */
   final_payload?: { error?: string | null; [key: string]: unknown }
+  /** A2 异步任务态：任务 id/阶段/进度/错误码 */
+  screening_job_id?: string
+  task_job_id?: string
+  job_status?: string
+  stage?: string
+  progress?: Record<string, unknown>
+  review_stage?: string
+  action?: string
+  error_code?: string
+  error_message?: string
+  cancel_requested?: boolean
+  job_created_at?: string
+  job_updated_at?: string
 }
 
 export interface ScreeningListQuery {
@@ -212,8 +225,49 @@ export interface ScreeningView {
   next_action: string | null
   match_report: MatchReport | null
   question_set: QuestionSetSummary | null
-  error: string | null
+  error: string | { code?: string; message?: string } | null
   validation_errors: string[]
+  /** A2 异步任务投影 */
+  job_id?: string
+  screening_job_id?: string
+  job_status?: string
+  action?: string
+  stage?: string
+  stage_state?: string
+  stage_updated_at?: string
+  progress?: Record<string, unknown>
+  review_stage?: string
+  cancel_requested?: boolean
+  cancel_requested_at?: string | null
+  error_code?: string
+  error_message?: string
+  run?: Record<string, unknown> | null
+}
+
+/** A2 任务接口（POST /api/screenings、POST /api/decisions、/cancel）返回体 */
+export interface ScreeningJobData {
+  job_id: string
+  application_id?: string
+  run_version?: number
+  action?: string
+  status: string
+  job_status?: string
+  stage?: string
+  review_stage?: string
+  progress?: Record<string, unknown>
+  cancel_requested_at?: string | null
+  attempt?: number
+  recovery_count?: number
+  error_code?: string
+  error_message?: string
+  error?: string | { code?: string; message?: string } | null
+  idempotent?: boolean
+  decision?: string
+  created_at?: string
+  started_at?: string
+  finished_at?: string
+  updated_at?: string
+  [key: string]: unknown
 }
 
 export interface QuestionAnchors {
@@ -292,6 +346,7 @@ export interface QuestionSetRow {
 export interface QuestionSetData {
   application_id?: string
   run_version?: number
+  status?: string
   question_set?: QuestionSet | null
   question_sets?: QuestionSetRow[]
   [key: string]: unknown
@@ -571,6 +626,9 @@ export interface DecisionSubmitData {
   application_id?: string
   run_version?: number
   status?: string
+  job_id?: string
+  job_status?: string
+  stage?: string
   interrupted?: boolean
   interrupt?: Record<string, unknown> | null
   [key: string]: unknown

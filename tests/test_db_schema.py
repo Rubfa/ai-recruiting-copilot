@@ -109,8 +109,9 @@ def test_all_17_tables_present_and_pragmas_effective(tmp_path):
             "config_snapshots",
             "outbox",
             "question_stats",
+            "screening_jobs",
         }
-        assert len(BUSINESS_TABLES) == 17
+        assert len(BUSINESS_TABLES) == 18
         assert expected == set(BUSINESS_TABLES)
         assert expected <= names
         assert set(LEGACY_TABLES) <= names

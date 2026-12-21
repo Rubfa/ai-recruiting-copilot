@@ -186,7 +186,7 @@ async function refresh(): Promise<void> {
     rows.value = screeningData.screenings || []
     let failed = 0
     // 硬门槛拦截/运行失败在规则层直接终结，不会生成匹配报告；不为它们发请求，避免浏览器控制台出现无意义的 404。
-    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error'])
+    const noReportStatuses = new Set(['rejected_hard_gate', 'needs_manual_education', 'error', 'cancelled', 'queued', 'running', 'cancelling'])
     const entries = await Promise.all(
       rows.value.map(async (row) => {
         if (noReportStatuses.has(String(row.status || ''))) {

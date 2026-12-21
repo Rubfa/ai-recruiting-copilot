@@ -34,6 +34,8 @@ export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined | null>
   json?: unknown
   formData?: FormData
+  /** 附加请求头（如 Idempotency-Key） */
+  headers?: Record<string, string>
   signal?: AbortSignal
   /** 预期非 JSON 的响应（例如导出文件）时绕开信封解析 */
   raw?: boolean
@@ -74,7 +76,7 @@ function envelopeError(body: Partial<ApiEnvelope<unknown>> | null, status: numbe
 
 /** 发起请求并解包统一响应信封；失败抛出 ApiClientError。 */
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' }
+  const headers: Record<string, string> = { Accept: 'application/json', ...(options.headers || {}) }
   let body: BodyInit | undefined
   if (options.formData) {
     body = options.formData

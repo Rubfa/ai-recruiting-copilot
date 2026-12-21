@@ -214,6 +214,23 @@ def test_interview_api_full_flow_sse_hr_and_report(env):
     names2 = [e["event"] for e in ev2]
     assert "awaiting_hr" in names2 and names2[-1] == "done"
 
+    # A2：从第 2 轮 turn_start id 重连时不得用同 id 重发 turn_start，只补该轮后续 chunk
+    with client.stream(
+        "GET", f"/api/interviews/{iid}/events", headers={"Last-Event-ID": "2.start"}
+    ) as sresp:
+        body_start = "".join(sresp.iter_text())
+    ev_start = _parse_sse(body_start)
+    assert all(e["id"] != "2.start" for e in ev_start)
+    assert all(
+        not (e["event"] == "turn_start" and int(e["data"].get("turn_no", 0)) == 2)
+        for e in ev_start
+    )
+    assert [
+        e["id"]
+        for e in ev_start
+        if e["event"] == "reply_chunk" and int(e["data"].get("turn_no", 0)) == 2
+    ] == turn2_chunks
+
     # 从第 1 轮 complete 重连：跳整轮 1
     with client.stream(
         "GET", f"/api/interviews/{iid}/events", headers={"Last-Event-ID": "1.complete"}
