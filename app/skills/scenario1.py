@@ -397,13 +397,14 @@ _US_STATE_MA_AFTER = re.compile(
     re.IGNORECASE,
 )
 # 新契约（docs/reviews/evidence-v2-real-schema-degree-contract-decision-001.md §3）：
-# 裸 MA 仅保留明确学位结构；以下分别匹配人物名词、引文末尾大写 MA.、纯标点尾界、
+# 裸 MA 仅保留明确学位结构；以下分别匹配人物名词、纯标点尾界、
 # 领域词后的单 token 城市地址尾（保留既有 "MA Linguistics, Boston, MA" / "2018-2020 MA Economics, Boston, MA" 正例）。
+# 说明：句末 `MA.` 与州名/缩写/句点歧义无法稳定消解（`Boston MA.`、`Bachelor of Science MA.`），
+# 按 decision-001 修订不自动判硕士，归 fail-closed 转人工；带句点的 `M.A.` 仍由既有模式识别。
 _US_STATE_MA_PERSON_AFTER_RE = re.compile(
     r"^[ \t]*(?:candidate|student|graduate|holder|scholar)s?\b",
     re.IGNORECASE,
 )
-_US_STATE_MA_END_PERIOD_RE = re.compile(r"(?<![A-Za-z])MA\.[ \t]*$")
 _US_STATE_MA_TAIL_OK_RE = re.compile(r"^[\s.,;:!?()\[\]{}\"'”’…\-–—/|\\]*$")
 _US_STATE_MA_ADDRESS_TAIL_RE = re.compile(
     r"^[ \t]*,[ \t]*[A-Za-z][A-Za-z'-]*,[ \t]*MA\b\.?(?:[ \t]+\d{5})?[ \t]*$",
@@ -571,8 +572,9 @@ def _ma_has_left_degree_context(left: str, right: str = "") -> bool:
     """判断 `MA` 左侧是否为冠词/动词引导的学位语境（`I hold an MA`、`studied MA`）。
 
     新契约删除 `the` 自由白名单：`the MA`、`the MA from MIT`、`the MA Economics` 不再自动放行；
-    `the MA in/degree/program...` 由显式续接词覆盖，`the MA candidate` 由人物名词覆盖，
-    `the MA.` 由句末大写 `MA.` 规则覆盖。`right` 参数仅为调用兼容保留，不参与判断。
+    `the MA in/degree/program...` 由显式续接词覆盖，`the MA candidate` 由人物名词覆盖；
+    `the MA.` 按 decision-001 修订不自动判硕士（句点与州名/缩写歧义），fail-closed 转人工。
+    `right` 参数仅为调用兼容保留，不参与判断。
     """
     left_word = re.search(r"([A-Za-z]+)[ \t]+$", left)
     if not left_word:
@@ -688,11 +690,8 @@ def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
     # 不会被抬成硕士导致等级不匹配；学位语境（"MA in Economics" 等）保留。
     en_quote = _strip_us_state_ma(quote)
     ranks.extend(rank for pattern, rank in _DEGREE_EN_PATTERNS if pattern.search(en_quote))
-    # 新契约：引文末尾的大写 `MA.`（句末句点）视为硕士缩写；仅认大写、仅认句末；
-    # 地址语境（如 `Bachelor of Science, MA.`）仍 fail-closed，避免州名缩写被抬成硕士。
-    end_period = _US_STATE_MA_END_PERIOD_RE.search(quote)
-    if end_period and not _ma_left_is_address(quote[: end_period.start()]):
-        ranks.append(4)
+    # decision-001 修订：句末 `MA.` 不再自动判硕士（`Boston MA.`、`Bachelor of Science MA.` 等
+    # 与州名/缩写/句点歧义无法稳定消解），统一 fail-closed 转人工核实；`M.A.` 仍由英文模式识别。
     return bool(ranks) and max(ranks) == expected
 
 

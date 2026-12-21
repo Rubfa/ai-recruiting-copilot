@@ -19,7 +19,7 @@
 - 约束：`hard_filter` 已有第三态——学历 `unknown` 时返回 `needs_manual_education`（转人工核实，**不自动淘汰**，不进入评分）。这是安全兜底，不是错误。
 - 原则：**宁可少自动确认、转人工，也不做没有把握的自动放行**（fail-closed）；不能为了消灭所有边界而无限扩张词法规则。
 
-## 3. 新校验契约（自候选-9起生效）
+## 3. 新校验契约（自候选-10 修订起生效）
 
 仅以下“明确学位信号”允许确定性验证为对应等级：
 
@@ -29,8 +29,8 @@
    - `MA` 后接显式学位续接词：`in`、`degree`、`program(me)`、`major`、`thesis`、`dissertation`、`studies`、`of`；
    - `MA` 后接明确学位人物名词：`candidate`、`student`、`graduate`、`holder`、`scholar`；
    - 引文以 `MA` 开头（仅允许纯 ASCII 空格前缀，不允许 tab/换行），后接一个学位领域词且该领域词之后到引文结束只剩标点/空白（如 `MA Economics`、`2018, MA Economics`、`MA Computer Science.`）；
-   - 作为明确并列学位的一部分：`BA, MA`、`B.A./M.A.`、`BA & MA`、`BA MA`、`MA/MA` 链等既有规则（已证明的地址链 `Bachelor of Science, MA/MA` 仍只判本科）；
-   - 引文末尾的大写 `MA.`（句末句点）视为硕士缩写。
+   - 作为明确并列学位的一部分：`BA, MA`、`BA/MA`、`B.A./M.A.`、`BA & MA`、`BA MA`、`MA/MA` 链等既有规则（`BA/MA Economics` 属明确并列学位，判硕士；已证明的地址链 `Bachelor of Science, MA/MA` 仍只判本科）。
+   - **候选-10 修订：删除“引文末尾大写 `MA.` 视为硕士”规则。** 句末 `MA.` 与州名/缩写/句点歧义无法稳定消解（独立复评 review-008 实测 `Boston MA.` 被抬成硕士、`Bachelor of Science MA.` 由仅本科回归为仅硕士）；`MA.`、`the MA.`、`Boston MA.`、`Bachelor of Science MA.` 一律按本契约 fail-closed 转人工，其中 `Bachelor of Science MA.` 仅保留本科命中；带双句点的 `M.A.` 仍由英文全称/缩写模式识别。
 4. 其余 `MA` 一律按不确定处理，不产生硕士/本科判定：
    - `the MA`、`the MA from MIT`、`the MA at Harvard`、`the MA with distinction`、`the MA is ...` 等裸冠词散文语境→ `unknown` 转人工；
    - `the MA <Field>`（无 `in/degree/...`）→ 不自动放行；
@@ -42,19 +42,20 @@
 
 ## 4. 验收口径调整
 
-- 取消上一轮“`the MA` / `the MA <领域词>` / `the MA from MIT` 必须直接判硕士”的冻结正例；“`the MA.`”改为句末大写 `MA.` 允许。
+- 取消上一轮“`the MA` / `the MA <领域词>` / `the MA from MIT` 必须直接判硕士”的冻结正例；候选-10 进一步取消“`the MA.` 句末大写 `MA.` 判硕士”，`MA.`/`the MA.`/`Boston MA.`/`Bachelor of Science MA.` 均 fail-closed（后者仅保留本科）。
 - 保留并继续验收：年份/日期逗号 + `MA <领域词>` 结尾、`MA in/degree/program`、并列学位、括号补充、前导纯空格、中文/英文全称/带句点缩写。
 - 新增/修订测试断言：
   - `the MA`、`the MA from MIT`、`the MA at Harvard`、`the MA is in Economics`、`the MA Economics`、`the MA with distinction`、`the MA candidate`（未带显式续接词时按第 3 条人物名词处理，可保留；裸散文不保留）→ 以新契约列表逐条固化；
   - `the MA Health Department`、`the MA Arts Council`、`the MA Science Center`、`the MA Public Health Department`、`the MA Law School`、`2018, MA Health Department`、`MA Health Department` → 全部 fail-closed；
-  - `the MA.` → 硕士（直接+profile 两级）；
+  - `MA.`、`the MA.`、`the MA. `、` MA.`、`Boston MA.`、`Boston, MA.`、`MA. Economics` → 直接/profile 均 fail-closed（`unknown` + `unverified=["degree_level"]`）；
+  - `Bachelor of Science MA.`、`Bachelor of Science, MA.` → 仅本科 True；硕士 False，profile 声称硕士时 `unknown`；`BA/MA Economics` → 硕士 True（明确并列学位）；
   - `\tMA Economics`、`"\tMA Economics"` → 直接/profile 均 False；
   - 不删除既有未受影响的明确正例/负例，不降低任何既有硬门槛。
 - 更新测试预期属于契约变更而非弱化断言，必须在测试注释中引用本决定文件；评审者按新契约独立复核并保留全部旧边界探针。
 
 ## 5. 变更范围
 
-- 只允许改 `app/skills/scenario1.py`（收敛 `MA` 语境判定，移除 `the` 自由白名单，改为明确续接词/尾界约束，补 `MA.` 句末支持与 tab 边界）、`tests/test_evidence_v2_p0.py`、`README.md`（测试计数）。
+- 只允许改 `app/skills/scenario1.py`（收敛 `MA` 语境判定，移除 `the` 自由白名单与 `MA.` 句末自动硕士规则，改为明确续接词/尾界约束）、`tests/test_evidence_v2_p0.py`、`README.md`（测试计数）及本决定文件（口径修订）。
 - 不改模板、prompt、manifest、schema、评分公式、hard_filter、UI、配置、契约冻结结构。
 - 候选提交以本决定文件所在 commit 为父，提交后由独立评估者按新契约复评，通过前不签收。
 

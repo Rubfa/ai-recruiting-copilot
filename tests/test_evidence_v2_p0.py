@@ -1524,10 +1524,16 @@ _CANDIDATE9_FAIL_CLOSED_MA_QUOTES = (
     "\nMA Economics",
     "\nMA in Economics",
     "MA Economics and Finance",
+    "MA.",
+    "the MA.",
+    "the MA. ",
+    " MA.",
+    "Boston MA.",
+    "Boston, MA.",
 )
 
 _CANDIDATE9_EXPLICIT_MA_POSITIVE_QUOTES = (
-    "the MA.",
+    "BA/MA Economics",
     "the MA in Economics",
     "the MA degree",
     "the MA program",
@@ -1575,7 +1581,7 @@ def test_candidate9_naked_ma_fail_closed_direct_and_profile(quote: str) -> None:
 
 @pytest.mark.parametrize("quote", _CANDIDATE9_EXPLICIT_MA_POSITIVE_QUOTES)
 def test_candidate9_explicit_ma_structures_direct_and_profile(quote: str) -> None:
-    """decision-001 §3/§4：显式学位结构、人物名词、领域词尾界、并列学位与 `MA.` 保持硕士命中。"""
+    """decision-001 §3/§4：显式学位结构、人物名词、领域词尾界与并列学位保持硕士命中；句末 `MA.` 不再自动判硕士。"""
     from app.skills import scenario1 as s1
 
     assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
@@ -1593,18 +1599,49 @@ def test_candidate9_explicit_ma_structures_direct_and_profile(quote: str) -> Non
         assert unverified == expected_unverified, (claimed, quote, unverified)
 
 
-def test_candidate9_terminal_period_ma_is_uppercase_only() -> None:
-    """decision-001 §3/§4：句末大写 `MA.` 视为硕士缩写；`MA. Economics` 与地址语境不认。"""
+def test_candidate10_terminal_period_ma_fails_closed() -> None:
+    """decision-001 修订：句末 `MA.` 与州名/缩写歧义，直接与 profile 均 fail-closed 转人工。
+
+    覆盖 review-008 P0-1 `Boston MA.`、P0-2 `Bachelor of Science MA.` 及 `the MA.` 等；
+    `Bachelor of Science MA.` / `Bachelor of Science, MA.` 仅保留本科命中，`BA/MA Economics`
+    属于明确并列学位仍判硕士。
+    """
     from app.skills import scenario1 as s1
 
-    for quote in ("MA.", "the MA.", "the MA. ", " MA."):
-        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
-        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
-        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
-    for quote in ("MA. Economics", "the ma.", "ma.", "Bachelor of Science, MA."):
+    for quote in ("MA.", "the MA.", "the MA. ", " MA.", "Boston MA.", "Boston, MA.",
+                  "MA. Economics", "the ma.", "ma."):
+        for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+            assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c10-period", "mock", []
+        )
+        assert profile.degree_level == DegreeLevel.UNKNOWN, quote
+        assert unverified == ["degree_level"], (quote, unverified)
+
+    for quote in ("Bachelor of Science MA.", "Bachelor of Science, MA."):
         assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
-    # 地址语境 `Boston, MA.` 不得因句末大写点抬成硕士
-    assert _degree_quote_matches(DegreeLevel.MASTER, "Boston, MA.") is False
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile("本科", quote), f"教育背景\n{quote}\n", "doc-c10-bachelor", "mock", []
+        )
+        assert profile.degree_level == DegreeLevel.BACHELOR, quote
+        assert unverified == [], (quote, unverified)
+        profile_m, unverified_m, _rejected_m = s1._build_verified_profile(
+            _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c10-master", "mock", []
+        )
+        assert profile_m.degree_level == DegreeLevel.UNKNOWN, quote
+        assert unverified_m == ["degree_level"], (quote, unverified_m)
+
+    # `BA/MA Economics` 属明确的 BA/MA 并列学位，不是裸 MA 歧义，保留硕士命中。
+    quote = "BA/MA Economics"
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c10-dual", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.MASTER
+    assert unverified == []
 
 
 def test_candidate9_bare_ma_domain_phrase_with_extra_ordinary_words_fails_closed() -> None:
