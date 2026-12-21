@@ -85,10 +85,7 @@ def _extract_interrupt(result: dict[str, Any]) -> tuple[bool, dict[str, Any] | N
     return True, {"value": value}
 
 
-def _clean_state(result: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(result, dict):
-        return {}
-    return {k: v for k, v in result.items() if k != "__interrupt__"}
+from app.engine.state_utils import clean_interrupt_state as _clean_state
 
 
 class _RunGuard:

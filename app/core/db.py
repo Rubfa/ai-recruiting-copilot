@@ -299,6 +299,23 @@ CREATE TABLE IF NOT EXISTS interview_reports (
         OR (hr_reason IS NOT NULL AND length(trim(hr_reason)) > 0)
     )
 );
+CREATE TABLE IF NOT EXISTS interview_evaluations (
+    interview_id TEXT NOT NULL REFERENCES interviews(interview_id) ON DELETE CASCADE,
+    turn_no INTEGER NOT NULL CHECK (turn_no >= 1),
+    question_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed')),
+    attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    input_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(input_json)),
+    result_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(result_json)),
+    error_code TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    trace_id TEXT NOT NULL DEFAULT '',
+    applied INTEGER NOT NULL DEFAULT 0 CHECK (applied IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    PRIMARY KEY (interview_id, turn_no)
+);
 CREATE TABLE IF NOT EXISTS decision_feedback (
     feedback_id TEXT PRIMARY KEY,
     decision_id TEXT NOT NULL,
@@ -607,6 +624,15 @@ def _decode_interview_report_row(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _decode_interview_evaluation_row(row: dict[str, Any]) -> dict[str, Any]:
+    """解码面试后台评估行：解析 input/result JSON。"""
+    for src, dst in (("input_json", "input"), ("result_json", "result")):
+        try:
+            parsed = json.loads(row.get(src) or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        row[dst] = parsed if isinstance(parsed, dict) else {}
+    return row
 
 
 def _serialized_write(method):
@@ -1905,6 +1931,181 @@ class BusinessStore:
         )
         row = await cur.fetchone()
         return _decode_interview_report_row(dict(row)) if row is not None else None
+
+    # ---------------------- 面试后台单轮评估（A3b） ---------------------- #
+    async def get_interview_evaluation(
+        self, interview_id: str, turn_no: int
+    ) -> dict[str, Any] | None:
+        """读取指定轮次后台评估行（解析 input/result）。"""
+        cur = await self._conn.execute(
+            "SELECT * FROM interview_evaluations WHERE interview_id=? AND turn_no=?",
+            (str(interview_id), int(turn_no)),
+        )
+        row = await cur.fetchone()
+        return _decode_interview_evaluation_row(dict(row)) if row is not None else None
+
+    @_serialized_write
+    async def create_interview_evaluation(
+        self,
+        interview_id: str,
+        turn_no: int,
+        *,
+        question_id: str = "",
+        input_data: dict[str, Any] | None = None,
+        trace_id: str = "",
+    ) -> dict[str, Any]:
+        """幂等创建评估行：同一 (interview_id, turn_no) 已存在时原样返回，不重置状态。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            INSERT OR IGNORE INTO interview_evaluations (
+                interview_id, turn_no, question_id, status, attempt,
+                input_json, result_json, error_code, error_message, trace_id,
+                applied, created_at, updated_at, finished_at
+            ) VALUES (?, ?, ?, 'pending', 0, ?, '{}', '', '', ?, 0, ?, ?, NULL)
+            """,
+            (
+                str(interview_id),
+                int(turn_no),
+                str(question_id or ""),
+                json.dumps(input_data or {}, ensure_ascii=False),
+                str(trace_id or ""),
+                now,
+                now,
+            ),
+        )
+        await self._conn.commit()
+        row = await self.get_interview_evaluation(interview_id, turn_no)
+        if row is None:  # pragma: no cover
+            raise RuntimeError(f"面试评估行 {interview_id}#{turn_no} 写入后读取失败")
+        return row
+
+    @_serialized_write
+    async def mark_interview_evaluation_running(
+        self, interview_id: str, turn_no: int, *, attempt: int
+    ) -> dict[str, Any] | None:
+        """标记评估运行中（记录第几次尝试）。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            UPDATE interview_evaluations
+            SET status='running', attempt=?, error_code='', error_message='',
+                applied=0, updated_at=?, finished_at=NULL
+            WHERE interview_id=? AND turn_no=?
+            """,
+            (int(attempt), now, str(interview_id), int(turn_no)),
+        )
+        await self._conn.commit()
+        return await self.get_interview_evaluation(interview_id, turn_no)
+
+    @_serialized_write
+    async def mark_interview_evaluation_done(
+        self,
+        interview_id: str,
+        turn_no: int,
+        result: dict[str, Any],
+        *,
+        attempt: int,
+    ) -> dict[str, Any] | None:
+        """标记评估成功并保存结果（待下一轮/终局注入 checkpoint）。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            UPDATE interview_evaluations
+            SET status='done', attempt=?, result_json=?, error_code='', error_message='',
+                updated_at=?, finished_at=?
+            WHERE interview_id=? AND turn_no=?
+            """,
+            (
+                int(attempt),
+                json.dumps(result or {}, ensure_ascii=False),
+                now,
+                now,
+                str(interview_id),
+                int(turn_no),
+            ),
+        )
+        await self._conn.commit()
+        return await self.get_interview_evaluation(interview_id, turn_no)
+
+    @_serialized_write
+    async def mark_interview_evaluation_failed(
+        self,
+        interview_id: str,
+        turn_no: int,
+        *,
+        code: str,
+        message: str,
+        attempt: int,
+    ) -> dict[str, Any] | None:
+        """标记评估失败（保留错误信息，等待方按有界重试策略处理）。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            UPDATE interview_evaluations
+            SET status='failed', attempt=?, error_code=?, error_message=?,
+                updated_at=?, finished_at=?
+            WHERE interview_id=? AND turn_no=?
+            """,
+            (
+                int(attempt),
+                str(code or "INTERVIEW_EVAL_FAILED")[:80],
+                str(message or "")[:300],
+                now,
+                now,
+                str(interview_id),
+                int(turn_no),
+            ),
+        )
+        await self._conn.commit()
+        return await self.get_interview_evaluation(interview_id, turn_no)
+
+    @_serialized_write
+    async def reset_interview_evaluation_for_retry(
+        self, interview_id: str, turn_no: int
+    ) -> dict[str, Any] | None:
+        """失败行重置为 pending 以便有界重试（仅 failed 可重置）。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            UPDATE interview_evaluations
+            SET status='pending', error_code='', error_message='', applied=0,
+                updated_at=?, finished_at=NULL
+            WHERE interview_id=? AND turn_no=? AND status='failed'
+            """,
+            (now, str(interview_id), int(turn_no)),
+        )
+        await self._conn.commit()
+        return await self.get_interview_evaluation(interview_id, turn_no)
+
+    async def list_pending_interview_evaluations(
+        self, interview_id: str
+    ) -> list[dict[str, Any]]:
+        """列出未注入 checkpoint 的评估行（pending/running/failed 或 done 但未 applied）。"""
+        cur = await self._conn.execute(
+            """
+            SELECT * FROM interview_evaluations
+            WHERE interview_id=?
+              AND (status IN ('pending','running','failed') OR (status='done' AND applied=0))
+            ORDER BY turn_no ASC
+            """,
+            (str(interview_id),),
+        )
+        return [_decode_interview_evaluation_row(dict(r)) for r in await cur.fetchall()]
+
+    @_serialized_write
+    async def mark_interview_evaluations_applied(self, interview_id: str) -> None:
+        """标记该场已注入 checkpoint 的 done 评估行（避免跨请求重复注入）。"""
+        now = utc_now_iso()
+        await self._conn.execute(
+            """
+            UPDATE interview_evaluations
+            SET applied=1, updated_at=?
+            WHERE interview_id=? AND status='done' AND applied=0
+            """,
+            (now, str(interview_id)),
+        )
+        await self._conn.commit()
 
     async def list_interview_reports(self, application_id: str | None = None) -> list[dict[str, Any]]:
         """列出终评报告（可按 application_id 关联过滤）。"""

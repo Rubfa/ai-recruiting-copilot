@@ -236,14 +236,16 @@ async def test_six_llm_skills_report_prompt_loader_versions(bundle):
         assert res.ok, res.error
         assert res.meta.mode == "mock"
         assert res.meta.prompt_version == loader.prompt_version(template), skill
-        if template in {
+        if template == "resume-extract":
+            expected_version = "v0.3"
+        elif template in {
+            "question-gen",
             "question-supplement",
             "match-score",
             "match-evidence-repair",
-            "resume-extract",
             "extract-profile",
         }:
-            # resume-extract 自 P0 起升版 v0.2；extract-profile 自候选-2 起升版 v0.2（英文/缩写学历引文）
+            # question-gen 自 A3a 起升版 v0.2；resume-extract 自 A3c 起升版 v0.3
             expected_version = "v0.2"
         else:
             expected_version = "v0.1"

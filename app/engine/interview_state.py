@@ -78,6 +78,7 @@ class InterviewState(TypedDict, total=False):
     turn_evaluations: list[dict[str, Any]]  # 每轮评估明细（quote 原文回验后结果）
     evidence_refs: list[str]               # 报告证据引用（与逐题评分一致）
     evaluate_meta: dict[str, Any]          # 最近一次 evaluate Skill 的 prompt 元数据
+    pending_evaluation: dict[str, Any] | None  # A3b：非终局轮次后台评估占位标记（完成后清空）
     compose_meta: dict[str, Any]           # 最近一次 compose Skill 的 prompt 元数据
     dimensions: dict[str, float | None]
     unexamined_items: list[str]

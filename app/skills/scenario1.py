@@ -10,13 +10,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import os
 import re
 from typing import Any
 
 from app.core.error_summary import sanitize_schema_feedback
-from app.core.prompts import PromptError, PromptLoader, RenderedPrompt
+from app.core.prompts import PromptLoader, RenderedPrompt
+from app.core.prompting import PromptRenderer
 from app.domain.enums import (
     DegreeLevel,
     DimensionStatus,
@@ -81,27 +84,8 @@ logger = logging.getLogger(__name__)
 RESUME_EXTRACTOR_VERSION = "resume-extract@1.0.1"
 
 
-def _render_prompt(
-    name: str, context: dict[str, Any], ctx: SkillContext | None = None
-) -> RenderedPrompt:
-    """渲染 ``prompts/<name>.jinja2``。
-
-    模板缺失/渲染失败/版本与 manifest 期望不一致时 fail-closed 转为 SkillExecutionError。
-    """
-    try:
-        rendered = _PROMPT_LOADER.render(name, context)
-    except PromptError as exc:
-        raise SkillExecutionError(
-            "PROMPT_ERROR", f"prompt 渲染失败 {name}: {exc.message}", retryable=False
-        ) from exc
-    expected = ctx.expected_prompt_version if ctx is not None else ""
-    if expected and rendered.prompt_version != expected:
-        raise SkillExecutionError(
-            "PROMPT_VERSION_MISMATCH",
-            f"prompt 版本不匹配 {name}: 渲染得到 {rendered.prompt_version}，manifest 期望 {expected}",
-            retryable=False,
-        )
-    return rendered
+# B1：共享 Prompt 渲染器（保留本模块 loader 缓存与测试 monkeypatch 能力）
+_render_prompt = PromptRenderer(lambda: _PROMPT_LOADER)
 
 
 def _llm_redacted_view(payload: dict[str, Any], parsed_text: str) -> str:
@@ -1604,6 +1588,237 @@ def _sanitize_question_references(
     return out
 
 
+def _question_gen_batch_count(ctx: SkillContext, round_no: int) -> int:
+    """A3a：首轮真实 Provider 默认 3 批并行；Mock 默认 1 批保持契约测试稳定；环境变量可强制 1/2/3。"""
+    raw = str(os.environ.get("QUESTION_GEN_BATCHES", "") or "").strip()
+    if raw in ("1", "2", "3"):
+        count = int(raw)
+    elif round_no > 0:
+        count = 1  # 补题契约保持整卷重出、单次调用
+    else:
+        mode = getattr(getattr(ctx.provider, "mode", None), "value", getattr(ctx.provider, "mode", ""))
+        count = 1 if str(mode).strip().lower() == "mock" else 3
+    return count if 1 <= count <= 3 else 1
+
+
+def _split_quota(quota: dict[str, Any], count: int) -> list[dict[str, int]]:
+    """按难度配额精确拆分到 count 批：各批同难度之和严格等于总配额，且尽量让每批题量均衡。"""
+    levels = ("基础", "进阶", "挑战")
+    out: list[dict[str, int]] = [{lv: 0 for lv in levels} for _ in range(count)]
+    cursor = 0
+    for lv in levels:
+        n = max(0, int(quota.get(lv, 0) or 0))
+        for _ in range(n):
+            out[cursor % count][lv] += 1
+            cursor += 1
+    return out
+
+
+def _split_items(items: list[str], count: int) -> list[list[str]]:
+    """把 must-have / gap 列表尽量均衡分配到各批（保持原顺序，不丢项不重复）。"""
+    out: list[list[str]] = [[] for _ in range(count)]
+    if not items:
+        return out
+    base, extra = divmod(len(items), count)
+    idx = 0
+    for i in range(count):
+        size = base + (1 if i < extra else 0)
+        out[i] = items[idx : idx + size]
+        idx += size
+    return out
+
+
+def _parse_question_items(raw: dict[str, Any], reference_hits: list[dict[str, Any]]) -> list[Question]:
+    """把 LLM 返回的 questions 数组解析为 Question 列表；schema 错误统一可重试码。"""
+    items = raw.get("questions") if isinstance(raw, dict) else None
+    if not isinstance(items, list) or not items:
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "question-gen 输出缺少非空 questions 数组", retryable=True)
+    questions: list[Question] = []
+    try:
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("题目元素必须是对象")
+            questions.append(Question.model_validate(item))
+    except Exception as exc:  # noqa: BLE001 - Pydantic ValidationError → 可重试 schema 错误
+        raise SkillExecutionError("LLM_BAD_SCHEMA", f"题目字段不合法: {str(exc)[:240]}", retryable=True) from exc
+    return _sanitize_question_references(questions, reference_hits)
+
+
+async def _question_gen_one_batch(
+    ctx: SkillContext,
+    *,
+    template_name: str,
+    render_ctx: dict[str, Any],
+    input_data: dict[str, Any],
+    purpose: str,
+    reference_hits: list[dict[str, Any]],
+    max_attempts: int,
+) -> tuple[list[Question], int, str, Any, int]:
+    """单批出题：仅对本批 schema 失败做有界重试，返回 (题目, tokens 合计, model, rendered, 调用次数)。"""
+    total_tokens = 0
+    last_err: SkillExecutionError | None = None
+    attempts = 0
+    for attempt in range(max_attempts):
+        attempts += 1
+        attempt_ctx = dict(render_ctx)
+        if attempt > 0 and last_err is not None:
+            prev = list(attempt_ctx.get("previous_errors") or [])
+            prev.append(f"第{attempt}次尝试失败：{last_err.message}")
+            attempt_ctx["previous_errors"] = prev[-3:]
+        rendered = _render_prompt(template_name, attempt_ctx, ctx)
+        raw, tokens, model = await call_llm_json(
+            ctx,
+            purpose=purpose,
+            system_prompt=rendered.system,
+            user_prompt=rendered.user,
+            input_data=input_data,
+        )
+        total_tokens += int(tokens or 0)
+        try:
+            return _parse_question_items(raw, reference_hits), total_tokens, model, rendered, attempts
+        except SkillExecutionError as exc:
+            last_err = exc
+            if exc.code != "LLM_BAD_SCHEMA" or not exc.retryable or attempt + 1 >= max_attempts:
+                raise
+    raise last_err or SkillExecutionError("LLM_BAD_SCHEMA", "question-gen 单批生成失败", retryable=True)
+
+
+async def _question_gen_batched(
+    ctx: SkillContext,
+    *,
+    job: dict[str, Any],
+    round_no: int,
+    set_id: str,
+    version: int,
+    snapshot: dict[str, Any],
+    previous_errors: list[str],
+    reference_hits: list[dict[str, Any]],
+    redacted_text: str,
+    min_questions: int,
+    quota: dict[str, Any],
+    must_have: list[str],
+    required_gaps: list[str],
+    gap_texts: dict[str, str],
+    evidence_ids: list[str],
+    rubric_dims: list[dict[str, Any]],
+    batch_count: int,
+) -> SkillOutcome:
+    """A3a：题量/难度/must-have/gap 切 3 批并行；单批 schema 失败只重试该批；任一批失败不产出半成品。"""
+    quotas = _split_quota(quota, batch_count)
+    mh_parts = _split_items(must_have, batch_count)
+    gap_parts = _split_items(required_gaps, batch_count)
+    try:
+        max_attempts = max(1, min(3, int(os.environ.get("QUESTION_GEN_BATCH_MAX_ATTEMPTS", "2") or 2)))
+    except ValueError:
+        max_attempts = 2
+
+    async def run_batch(i: int) -> tuple[list[Question], int, str, Any, int]:
+        batch_quota = quotas[i]
+        batch_min = max(1, sum(batch_quota.values()))
+        batch_gaps = gap_parts[i]
+        batch_gap_texts = {k: str(v) for k, v in gap_texts.items() if k in set(batch_gaps)}
+        # 传给 LLM 的岗位视图只保留本批次 must-have，避免跨批重复命题；合并后仍按完整岗位校验覆盖
+        job_batch = {**job, "must_have": list(mh_parts[i])}
+        render_ctx: dict[str, Any] = {
+            "job": job_batch,
+            "rubric_dims": rubric_dims,
+            "min_questions": batch_min,
+            "difficulty_quota": batch_quota,
+            "must_have": mh_parts[i],
+            "required_gaps": batch_gaps,
+            "gap_texts": batch_gap_texts,
+            "evidence_ids": evidence_ids,
+            "question_round": round_no,
+            "previous_errors": previous_errors,
+            "reference_hits": reference_hits,
+            "llm_redacted_text": redacted_text,
+            "batch_split": True,
+            "batch_index": i + 1,
+            "batch_total": batch_count,
+        }
+        input_data = {
+            "job": job_batch,
+            "llm_redacted_text": redacted_text,
+            "required_gaps": batch_gaps,
+            "gap_texts": batch_gap_texts,
+            "evidence_ids": evidence_ids,
+            "difficulty_quota": batch_quota,
+            "round": round_no,
+            "reference_hits": reference_hits,
+            "batch_index": i + 1,
+            "batch_total": batch_count,
+        }
+        return await _question_gen_one_batch(
+            ctx,
+            template_name="question-gen",
+            render_ctx=render_ctx,
+            input_data=input_data,
+            purpose="draft_questions",
+            reference_hits=reference_hits,
+            max_attempts=max_attempts,
+        )
+
+    # 并发执行全部批次；gather 默认任一异常即抛出，不构造半成品 QuestionSet
+    results = await asyncio.gather(*(run_batch(i) for i in range(batch_count)))
+    merged: list[Question] = []
+    seen_texts: set[str] = set()
+    total_tokens = 0
+    model = ""
+    first_rendered: Any = None
+    total_calls = 0
+    for questions, tokens, batch_model, rendered, calls in results:
+        total_tokens += int(tokens or 0)
+        total_calls += int(calls or 0)
+        model = batch_model or model
+        first_rendered = first_rendered or rendered
+        for q in questions:
+            key = re.sub(r"\s+", "", q.question.strip())
+            if key in seen_texts:
+                continue
+            seen_texts.add(key)
+            merged.append(q)
+    # 跨批题号去重：统一重排 q1..qN（题目内容与覆盖引用不变）
+    for idx, q in enumerate(merged, start=1):
+        q.id = f"q{idx}"
+    if not merged:
+        raise SkillExecutionError("LLM_BAD_SCHEMA", "question-gen 合并后题目为空", retryable=True)
+    coverage = compute_coverage(merged, JobSpec.model_validate(job), required_gaps)
+    qs = QuestionSet(
+        id=set_id,
+        job_id=str(job.get("job_id") or ""),
+        version=version,
+        status=QuestionSetStatus.DRAFT,
+        questions=merged,
+        coverage_json=coverage,
+        config_snapshot=snapshot,
+        prompt_version=first_rendered.prompt_version if first_rendered is not None else "",
+        prompt_hash=first_rendered.prompt_hash if first_rendered is not None else "",
+        model=model,
+        mode=ctx.provider.mode.value,
+    )
+    qs.hash = compute_question_set_hash(qs)
+    ev_refs: list[str] = []
+    for q in qs.questions:
+        for e in q.evidence_refs:
+            if e not in ev_refs:
+                ev_refs.append(e)
+    logger.info(
+        "question-gen batched: batches=%d calls=%d merged=%d tokens=%d",
+        batch_count,
+        total_calls,
+        len(merged),
+        total_tokens,
+    )
+    return SkillOutcome(
+        data={"question_set": qs.model_dump(mode="json", by_alias=True), "coverage": coverage},
+        evidence_refs=ev_refs,
+        tokens=total_tokens,
+        model=model,
+        prompt_version=first_rendered.prompt_version if first_rendered is not None else "",
+        prompt_hash=first_rendered.prompt_hash if first_rendered is not None else "",
+    )
+
+
 async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutcome:
     job = payload.get("job")
     parsed_text = payload.get("parsed_text")
@@ -1641,6 +1856,29 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
     redacted_text = _llm_redacted_view(payload, parsed_text)
     min_questions = int(ctx.bundle.questions.get("min_questions", 10))
     must_have = [str(m) for m in (job.get("must_have") or []) if str(m).strip()]
+    batch_count = _question_gen_batch_count(ctx, round_no)
+    if batch_count > 1:
+        quota_total = sum(max(0, int(quota.get(k, 0) or 0)) for k in ("基础", "进阶", "挑战"))
+        if quota_total >= batch_count:
+            return await _question_gen_batched(
+                ctx,
+                job=job,
+                round_no=round_no,
+                set_id=set_id,
+                version=version,
+                snapshot=snapshot,
+                previous_errors=previous_errors,
+                reference_hits=reference_hits,
+                redacted_text=redacted_text,
+                min_questions=min_questions,
+                quota=quota,
+                must_have=must_have,
+                required_gaps=required_gaps,
+                gap_texts=gap_texts,
+                evidence_ids=evidence_ids,
+                rubric_dims=rubric_public_dims(ctx.bundle),
+                batch_count=batch_count,
+            )
     template_name = "question-gen" if round_no == 0 else "question-supplement"
     render_ctx: dict[str, Any] = {
         "job": job,
@@ -1655,6 +1893,7 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
         "previous_errors": previous_errors,
         "reference_hits": reference_hits,
         "llm_redacted_text": redacted_text,
+        "batch_split": False,
     }
     if round_no > 0:
         render_ctx["previous_questions"] = previous_questions
@@ -1679,21 +1918,7 @@ async def _question_gen(payload: dict[str, Any], ctx: SkillContext) -> SkillOutc
         user_prompt=rendered.user,
         input_data=input_data,
     )
-    items = raw.get("questions")
-    if not isinstance(items, list) or not items:
-        raise SkillExecutionError("LLM_BAD_SCHEMA", "question-gen 输出缺少非空 questions 数组", retryable=True)
-    questions: list[Question] = []
-    try:
-        for item in items:
-            if not isinstance(item, dict):
-                raise ValueError("题目元素必须是对象")
-            q = Question.model_validate(item)
-            # 归一枚举（非法题型/难度交由 validator 记录 errors，不在此抛异常）
-            questions.append(q)
-    except Exception as exc:  # noqa: BLE001 - Pydantic ValidationError → 可重试 schema 错误
-        raise SkillExecutionError("LLM_BAD_SCHEMA", f"题目字段不合法: {str(exc)[:240]}", retryable=True) from exc
-
-    questions = _sanitize_question_references(questions, reference_hits)
+    questions = _parse_question_items(raw, reference_hits)
     coverage = compute_coverage(questions, JobSpec.model_validate(job), required_gaps)
     qs = QuestionSet(
         id=set_id,

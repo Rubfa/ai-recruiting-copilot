@@ -6,7 +6,7 @@
   "scenario": "scenario1",
   "description": "结构化面试题单草稿（LLM 出题，coverage/hash 由代码计算）",
   "handler": "_question_gen",
-  "prompt_version": "question-gen@v0.1",
+  "prompt_version": "question-gen@v0.2",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 4096,

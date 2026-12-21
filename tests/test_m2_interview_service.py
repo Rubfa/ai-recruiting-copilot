@@ -391,7 +391,8 @@ def test_full_flow_report_step_runs_and_idempotency(tmp_path):
                 tpl_hash = loader.load(tpl).sha256
                 for r in node_rows:
                     assert r["prompt_hash"] == tpl_hash, (node, r["prompt_version"])
-                    assert r["prompt_version"] == f"{tpl}@v0.1"
+                    expected_version = "v0.2" if tpl == "interview_answer_analyze" else "v0.1"
+                    assert r["prompt_version"] == f"{tpl}@{expected_version}"
                     assert r["skill"], node
             # 中断标记如实写入 output_json（interrupted 字段存在，不伪造业务失败）
             assert all("interrupted" in json.loads(r["output_json"]) for r in audit_rows)

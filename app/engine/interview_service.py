@@ -28,10 +28,12 @@ from app.core.redaction import redact_text
 from app.core.runtime_cache import RuntimeConfigCache, resolve_runtime_bundle
 from app.core.settings import Settings
 from app.domain.models import utc_now_iso
+from app.engine.interview_eval import InterviewEvalManager, InterviewEvaluationError
 from app.engine.interview_graph import (
     InterviewGraphError,
     InterviewRuntime,
     build_interview_graph,
+    evaluate_state_for_background,
     thread_id_for_interview,
 )
 from app.engine.step_recorder import step_trace_scope
@@ -127,10 +129,7 @@ def _extract_interrupt(result: dict[str, Any]) -> tuple[bool, dict[str, Any] | N
     return True, {"value": value}
 
 
-def _clean_state(result: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(result, dict):
-        return {}
-    return {k: v for k, v in result.items() if k != "__interrupt__"}
+from app.engine.state_utils import clean_interrupt_state as _clean_state
 
 
 def _stable_hash(obj: Any) -> str:
@@ -203,6 +202,7 @@ class InterviewService:
             memory_scope="session_only",
         )
         self._locks: dict[str, asyncio.Lock] = {}
+        self._eval_manager: InterviewEvalManager | None = None
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -225,6 +225,18 @@ class InterviewService:
             runtime=self._runtime,
             store=self.store,
         )
+        self._eval_manager = None
+        if self._async_eval_enabled():
+            try:
+                timeout = float(os.environ.get("INTERVIEW_EVAL_WAIT_TIMEOUT_S", "30") or 30)
+            except ValueError:
+                timeout = 30.0
+            self._eval_manager = InterviewEvalManager(
+                store=self.store,
+                run_eval=self._run_background_evaluation,
+                wait_timeout_s=timeout,
+            )
+            self._runtime.eval_manager = self._eval_manager
         return self
 
     async def __aenter__(self) -> "InterviewService":
@@ -233,7 +245,49 @@ class InterviewService:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
+    def _async_eval_enabled(self) -> bool:
+        """A3b 开关：真实 Provider 默认开启；Mock 默认保持同步以兼容契约测试；可用环境变量强制开关。"""
+        raw = str(os.environ.get("INTERVIEW_ASYNC_EVAL", "") or "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        mode = getattr(getattr(self.provider, "mode", None), "value", getattr(self.provider, "mode", ""))
+        return str(mode).strip().lower() != "mock"
+
+    async def _run_background_evaluation(self, snapshot: dict[str, Any], trace_id: str) -> dict[str, Any]:
+        """后台执行单轮 evaluate-answer（独立 runtime，不依赖请求级可变的 trace/人设状态）。"""
+        iid = str(snapshot.get("interview_id") or "")
+        runtime = InterviewRuntime(
+            registry=self.registry,
+            provider=self.provider,
+            trace_id=str(trace_id or f"interview:{iid}:evaluate_answer"),
+            memory_scope="session_only",
+        )
+        with step_trace_scope(str(trace_id or "")):
+            return await evaluate_state_for_background(dict(snapshot), self.bundle, runtime)
+
+    async def _await_pending_evaluations(self, interview_id: str) -> bool:
+        """A3b 等待闸门：下一轮/终局/提前结束前等待后台评估并注入 checkpoint；失败/超时显式报错。"""
+        if self._eval_manager is None or self._graph is None:
+            return False
+        try:
+            return await self._eval_manager.wait_and_apply(interview_id, self._graph, self._cfg(interview_id))
+        except InterviewEvaluationError as exc:
+            raise InterviewUpstreamError(
+                redact_text(exc.message, max_len=300),
+                code=exc.code,
+                http_status=502,
+                retryable=exc.retryable,
+            ) from exc
+
     async def close(self) -> None:
+        if self._eval_manager is not None:
+            self._runtime.eval_manager = None
+            try:
+                await self._eval_manager.aclose()
+            finally:
+                self._eval_manager = None
         if self._conn is not None:
             try:
                 await self._conn.close()
@@ -1052,6 +1106,8 @@ class InterviewService:
                         http_status=409,
                     )
 
+            # A3b 等待闸门：上一轮后台评估必须完成/注入后才能推进下一轮或进入终局
+            await self._await_pending_evaluations(iid)
             before_turn = int(values.get("turn_no") or 0)
             resume_value: Any = {"answer": text, "early_end": True} if early_end else text
             try:

@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import uuid
@@ -103,8 +102,7 @@ def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+from app.core.hashing import sha256_text as _sha256_text
 
 
 def compute_bundle_hash(items_hash: Mapping[str, str]) -> str:

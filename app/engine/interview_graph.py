@@ -238,6 +238,8 @@ class InterviewRuntime:
     persona_snapshot: dict[str, Any] = field(default_factory=dict)
     config_snapshot: dict[str, Any] = field(default_factory=dict)
     persona_prompt: str = ""
+    # A3b：非终局轮次后台评估管理器；None 时保持同步评估（可一键回退）
+    eval_manager: Any = None
 
 
 # 题单类别 → 默认考察维度（题单未显式给出 dimension_id 时使用；确定性、风格无关）
@@ -767,6 +769,7 @@ async def init_interview_node(
         "turn_evaluations": [],
         "evidence_refs": [],
         "evaluate_meta": {},
+        "pending_evaluation": None,
         "compose_meta": {},
     }
     if engine_rt is not None:
@@ -1132,8 +1135,16 @@ async def update_state_node(
 async def evaluate_answer_node(
     state: InterviewState, bundle: ConfigBundle, *, engine_rt: InterviewRuntime | None = None
 ) -> dict[str, Any]:
-    """判断类节点：对本轮答案确定性评分（风格无关）。"""
+    """判断类节点：对本轮答案评分（风格无关）。
+
+    A3b：配置了后台评估管理器且本轮非终局时，仅登记 pending 并立即返回，
+    让下一句回复先送达；下一轮/终局前由 InterviewEvalManager 等待并注入结果。
+    """
     if engine_rt is not None:
+        manager = getattr(engine_rt, "eval_manager", None)
+        if manager is not None and not _evaluation_is_final_turn(state):
+            trace = current_step_trace_id() or engine_rt.trace_id or f"interview:{state.get('interview_id') or ''}:evaluate_answer"
+            return await manager.schedule(state, trace_id=trace)
         return await _evaluate_with_runtime(state, bundle, engine_rt)
     answer = str(state.get("answer") or "")
     qid = state.get("answered_question_id") or state.get("current_question_id") or ""
@@ -1141,6 +1152,25 @@ async def evaluate_answer_node(
     record = {"question_id": qid, "score": score, "answer": answer}
     question_scores = list(state.get("question_scores") or []) + [record]
     return {"question_scores": question_scores, "scores": list(question_scores)}
+
+
+def _evaluation_is_final_turn(state: InterviewState) -> bool:
+    """与 should_end 同口径：终局/提前结束/达到总轮次上限时必须同步评估。"""
+    total_max = int(state.get("total_turns_max") or 0)
+    turn_no = int(state.get("turn_no") or 0)
+    return bool(
+        state.get("ending")
+        or state.get("early_end")
+        or state.get("next_action") == "end_interview"
+        or (total_max > 0 and turn_no >= total_max)
+    )
+
+
+async def evaluate_state_for_background(
+    state: InterviewState, bundle: ConfigBundle, runtime: InterviewRuntime
+) -> dict[str, Any]:
+    """后台评估入口：复用同一 evaluate-answer Skill 与证据回验逻辑（无独立副本）。"""
+    return await _evaluate_with_runtime(state, bundle, runtime)
 
 
 def should_end(state: InterviewState) -> bool:
