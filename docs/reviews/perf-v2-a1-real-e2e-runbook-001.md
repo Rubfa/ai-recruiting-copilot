@@ -6,34 +6,32 @@
 
 ## 0. 前置
 
-1. 进入 A1 分支（worktree 或已切到 `feature/perf-v2-a1`）：
-
-```powershell
-Set-Location "D:\PythonProject\AI_ meeting"   # 或 worktree：Set-Location "D:\PythonProject\AI_meeting_perf_v2_a1"
-git status --short                     # 期望：无未提交改动
-```
-
+1. **在主仓库目录启动，用 `--app-dir` 指向 A1 worktree**（当前环境 worktree 目录内新建 SQLite 可能 `unable to open database file`；数据目录统一放主仓库 `data/` 下）：
+   - 确认 worktree 状态：`git -C "D:\PythonProject\AI_meeting_perf_v2_a1" status --short`（期望无未提交改动）与 `git -C "D:\PythonProject\AI_meeting_perf_v2_a1" log --oneline -1`。
 2. 本机已配置真实 `.env`（`LLM_MODE=real`、真实 `LLM_API_KEY` 等；**不要打开/打印它**）。
-3. 创建隔离数据目录（示例名）：
+3. 创建隔离数据目录（示例名，位于主仓库 `data/` 下，已 ignored）：
 
 ```powershell
-New-Item -ItemType Directory -Force data\_a1_real_20261221 | Out-Null
+Set-Location "D:\PythonProject\AI_ meeting"
+New-Item -ItemType Directory -Force "D:\PythonProject\AI_ meeting\data\_a1_real_20261221" | Out-Null
 ```
 
 4. 用环境变量把业务库/checkpoint/对象目录隔离到该目录（环境变量优先于 `.env` 中的同名项；不修改 `.env`）：
 
 ```powershell
-$env:DATABASE_URL = "sqlite+aiosqlite:///data/_a1_real_20261221/recruit.sqlite"
-$env:CHECKPOINT_DB_PATH = "data/_a1_real_20261221/checkpoints.sqlite"
-$env:LOCAL_OBJECT_DIR = "data/_a1_real_20261221/objects"
+$env:DATABASE_URL = "sqlite+aiosqlite:///D:/PythonProject/AI_ meeting/data/_a1_real_20261221/recruit.sqlite"
+$env:CHECKPOINT_DB_PATH = "D:/PythonProject/AI_ meeting/data/_a1_real_20261221/checkpoints.sqlite"
+$env:LOCAL_OBJECT_DIR = "D:/PythonProject/AI_ meeting/data/_a1_real_20261221/objects"
+$env:MINIO_ENDPOINT = ""
 ```
 
-> 若 `.env` 里配置了 `MINIO_*`，对象仍会写入 MinIO（隔离对象目录只对本地回退生效）；为避免污染真实 MinIO，可临时设置 `MINIO_ENDPOINT=`（空）走本地对象存储；不打印/修改 `.env` 文件本身。
+> 若 `.env` 里配置了 `MINIO_*`，对象仍会写入 MinIO（隔离对象目录只对本地回退生效）；上面 `MINIO_ENDPOINT=` 置空走本地对象存储；不打印/修改 `.env` 文件本身。
 
 ## 1. 启动服务（网页真实端到端）
 
 ```powershell
-& "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --timeout-graceful-shutdown 75
+Set-Location "D:\PythonProject\AI_ meeting"
+& "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" -m uvicorn app.main:app --app-dir "D:\PythonProject\AI_meeting_perf_v2_a1" --host 127.0.0.1 --port 8001 --timeout-graceful-shutdown 75
 ```
 
 - 另开终端访问 `http://127.0.0.1:8001`（不要触碰/重启现有 8000 服务）。
