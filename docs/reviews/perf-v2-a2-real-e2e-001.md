@@ -22,7 +22,8 @@
 
 - 首轮在运行期间（约 07:49:41）请求取消，07:49:47 在节点边界落 `cancelled`，**没有** `screening_runs` 行、没有 `match_reports` 行、没有 `hr_decisions` 行；job 行保留了旧任务 `cancelled`。
 - 同 app 再次 `POST /api/screenings` 返回 **202** 并生成**新 job** `...4abb0930`（与旧 job 不同），最终 `succeeded`/`done`。
-- 说明：首次创建/取消的 HTTP 响应码与毫秒数在第一个驱动脚本中因脚本自身的列表索引缺陷未落盘（脚本在记录取消后退出）；上表状态来自数据库持久化行，取消 API 的响应码/耗时与详情/列表一致性由 `app-a2e2e-002` 的实测补齐（见 §2）。
+- 说明：app-001 首轮创建/取消的 HTTP 响应码与毫秒数、以及重试 POST 的 202 响应与耗时，在驱动脚本中因列表索引缺陷未完整落盘；上表状态来自数据库持久化行，取消 API 的响应码/耗时与详情/列表一致性由 `app-a2e2e-002` 的实测补齐（见 §2）。
+- 本地落盘说明：`e2e_result.json` 中 `report_total=null`、`report_dimensions_count=0`、`app2_list_item=null` 系驱动脚本取错嵌套层/列表键；正确报告值取自 `summary.json`（`data.report` 嵌套层）与数据库/接口响应，不构成行为缺口。
 
 ### 1.2 重试运行阶段观测（`GET /api/screenings/app-a2e2e-001?run_version=1` 轮询）
 
@@ -33,7 +34,7 @@
 - 终态：`GET /api/screenings/app-a2e2e-001` → `200`，`status=awaiting_hr`、`stage=done`、`review_stage=final`；`screening_runs` 1 行：`status=awaiting_hr`、`total=57.9`、`decision_suggestion=待定`。
 - 报告：`GET /api/screenings/app-a2e2e-001/report?run_version=1` → `200`，响应 `data.report` 内 `total=57.9`、`decision_suggestion=待定`、`dimensions` 11 维（9 个 `scored`，含降级后仍为 `scored` 的 d10；d08/d09 为 `optional_missing`）、`hard_gate.status=passed`（学历等级 master ≥ 岗位 bachelor），`flags` 含 `reflection_triggered`/`reflection_unresolved`/`evidence_repair_started:d03,d10`/`evidence_downgraded:d10` 等。
 - `match_reports` 表为 0 行、`hr_decisions` 为 0 行符合当前设计（落表在 HR 决策后的持久化节点；报告内容由创建结果/图快照及 `/report` 返回）。
-- `step_runs`：**11 行，全部 `mode=real`**；7 次 LLM skill 调用（5 个带 token 的 step 行，match_draft 与首次 blue_team_reflect 各合并 2 次 skill 调用），累计 **84,177 tokens**：
+- `step_runs`：**app-001 共 11 行，全部 `mode=real`**（本库合计 13 行 = app-001 11 行 + app-002 2 行）；app-001 为 7 次 LLM skill 调用（5 个带 token 的 step 行，match_draft 与首次 blue_team_reflect 各合并 2 次 skill 调用），累计 **84,177 tokens**。注：本地 `summary.json` 字段 `app1_llm_step_count=5` 实为“带 token 的 step 行数”，LLM 调用次数以 7 为准；
 
 | step 行 | skill（实际调用） | prompt_version | tokens | latency_ms | error |
 | --- | --- | --- | --- | --- | --- |
@@ -65,8 +66,8 @@
 ## 3. 脱敏与写入边界
 
 - `screening_jobs.request_json` 仅含 `job_id`/`resume_doc_id`/`trace_id` 三个键（117 字符），不含简历正文。
-- 本记录与落盘的 `e2e_result.json`/`summary.json` 中未出现简历姓名、简历文件名、简历路径或 `LLM_API_KEY` 键名；未读取/打印 `.env` 值；真实 PDF 与隔离 SQLite/MinIO 回退对象仅留本机 `data/_a2_real_20261221/`（gitignored），未入库。
-- 未检查项：未对全部服务访问日志做逐行 PII 扫描（仅核对了本次落盘结果与 `request_json`）；未打开/打印 `.env`。
+- 本记录与落盘的 `e2e_result.json`/`summary.json` 中未出现简历姓名、简历文件名、简历路径或 `LLM_API_KEY` 键名；但本地 `summary.json` 的 `report_hard_gate.span.quote` 保留了 48 字符的简历证据引文及 `doc_id`（属于简历片段，仅存在本机 gitignored 的 `data/_a2_real_20261221/`，未入库、未在复评文档中输出），且未对全部服务访问日志/全部本地 JSON 字段做逐项 PII 扫描。未读取/打印 `.env` 值；真实 PDF 与隔离 SQLite/MinIO 回退对象仅留本机 `data/_a2_real_20261221/`（gitignored）。
+- 未检查项：未对全部服务访问日志做逐行 PII 扫描（仅核对了本次落盘结果、`request_json` 与已披露的本地引文边界）；未打开/打印 `.env`；未对本地 `summary.json` 做全字段敏感信息扫描。
 
 ## 4. 覆盖矩阵
 
@@ -80,10 +81,12 @@
 | 真实 LLM 完成至报告 | `awaiting_hr`/`review_stage=final`、`/report` 200、11 维、total 57.9、hard_gate passed；仅 `hr_gate interrupted` | 通过 |
 | 重复 POST 409 | `app-001` → 409 `SCREENING_EXISTS` | 通过 |
 | 取消无半成品报告/决策 | `app-002` runs/reports/decisions 均 0 行 | 通过 |
-| 脱敏 | request_json 三键；落盘结果无姓名/文件名/路径/Key 名 | 通过（范围见 §3） |
+| 脱敏 | request_json 三键；结果 JSON 无姓名/文件名/路径/Key 名，但本地 `summary.json` 含证据引文与 `doc_id`（已披露、未入库）；未做全字段/全日志 PII 扫描 | 通过（范围见 §3） |
 | 阶段 1 SLO（P50/P95、端到端 P50≤基线+10%） | 仅 1 个入队样本 7.2ms、1 次完整重试 120s；无多样本统计 | **未验收** |
 | 多 worker 并发/启动恢复/强杀租约恢复实跑 | 未运行（单进程真实运行） | **未验收** |
 | 真实浏览器 UI 取消/重试走查 | 未运行（接口级真实链路；浏览器 E2E 为 Mock 后端） | **未验收** |
+| 失败任务（error）后真实重试链路 | 本次重试来自 `cancelled` 任务，未真实触发失败任务后再重试 | **未验收** |
+| LLM 调用进行中取消 | 本次取消在 `extract_profile` LLM 调用前生效；未实测调用中途收到取消请求的边界行为 | **未验收** |
 | MinIO 真实对象写入、BGE-M3/Milvus 真实 RAG | 本次启动器置空 MinIO、RAG 为 hash 显式降级 | **未验收** |
 | HR 决策/题单生成/面试真实链路 | 本次停在 `awaiting_hr` | **未验收** |
 
