@@ -1042,6 +1042,270 @@ def test_build_verified_profile_candidate6_residual_ma_fail_closed(
         assert bool(profile.education) is (expected_degree != DegreeLevel.UNKNOWN), (claimed, quote)
 
 
+# --------------------------------------------------------------------------- #
+# 候选-7：review-005 P0-1 地址语境优先 / P1-1 并列学位 / P1-2 冠词动词语境 / P1-3 多 MA 链
+# --------------------------------------------------------------------------- #
+_CANDIDATE7_ADDRESS_BACHELOR_QUOTES = (
+    "Bachelor of Science, Boston, MA Arts and Sciences",
+    "Bachelor of Science, Boston, MA Economics",
+    "Bachelor of Science, Boston, MA Arts",
+    "BS, Boston, MA Economics",
+    "BS Computer Science, Boston, MA Data Science",
+    "BS Computer Science, Boston, MA",
+)
+
+_CANDIDATE7_ADDRESS_PURE_QUOTES = (
+    "Boston, MA Economics",
+    "Boston, MA Arts",
+    "Boston, MA History",
+    "Boston, MA Health",
+    "Boston, MA Science",
+    "Cambridge, MA Computer Science",
+)
+
+_CANDIDATE7_DOUBLE_DEGREE_QUOTES = (
+    "BA/MA",
+    "BS/MA",
+    "BSc/MA",
+    "BA / MA",
+    "BA & MA",
+    "BA + MA",
+    "BA; MA",
+    "BA - MA",
+    "BA-MA",
+    "BA (MA)",
+    "BA，MA",
+    "BA MA",
+    "BS MA",
+    "BSc MA",
+    "Bachelor of Science/MA",
+)
+
+_CANDIDATE7_FROZEN_BACHELOR_QUOTES = _BACHELOR_MA_RESIDUAL_QUOTES + (
+    "Bachelor of Science MA",
+    "Bachelor of Science / MA",
+    "Bachelor of Science; MA",
+    "Bachelor of Science (MA)",
+    "Bachelor of Science - MA",
+    "Bachelor of Science — MA",
+    "Bachelor of Science. MA",
+    "BS Computer Science (MA)",
+)
+
+_CANDIDATE7_ARTICLE_VERB_QUOTES = (
+    "I hold an MA",
+    "I earned an MA",
+    "awarded an MA",
+    "with an MA",
+    "has an MA",
+    "completed an MA",
+    "received an MA",
+    "obtained an MA",
+    "the MA",
+    "studied MA",
+    "graduated MA",
+    "graduated with an MA",
+    "and an MA",
+    "or an MA",
+)
+
+_CANDIDATE7_MULTI_MA_BACHELOR_QUOTES = (
+    "BS Computer Science, MA, MA",
+    "Bachelor of Science, Boston, MA, MA",
+    "Bachelor of Science, MA, MA",
+)
+
+_CANDIDATE7_MULTI_MA_PURE_QUOTES = (
+    "Boston, MA, MA",
+    "Cambridge, MA, MA 02139",
+)
+
+_CANDIDATE7_MULTI_MA_MASTER_QUOTES = (
+    "MA, MA",
+    "MA/MA",
+    "MA; MA",
+    "MA & MA",
+    "M.A. MA",
+)
+
+_CANDIDATE7_P2_01_EXTRA_QUOTES = (
+    "2018. MA Linguistics",
+    "2018. MA History",
+    "2018-2020 MA Economics, Boston, MA",
+)
+
+
+def test_candidate7_address_context_priority_direct_and_profile():
+    """P0-1：`City, MA <field>` 地址语境必须优先 fail-closed，不得被右邻领域词抬成硕士。"""
+    from app.skills import scenario1 as s1
+
+    # 本科/地址混合引文：本科声明保持命中，硕士声明降 unknown。
+    for quote in _CANDIDATE7_ADDRESS_BACHELOR_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        # profile 级双声称路径：硕士不得 fail-open，本科不得误降 unknown。
+        for claimed, expected_degree, expected_unverified in (
+            ("本科", DegreeLevel.BACHELOR, []),
+            ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-address", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    # 纯地址（无任何学历词）：所有等级都不得命中。
+    for quote in _CANDIDATE7_ADDRESS_PURE_QUOTES:
+        for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+            assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+        for claimed in ("本科", "硕士"):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-address-pure", "mock", []
+            )
+            assert profile.degree_level == DegreeLevel.UNKNOWN, (claimed, quote)
+            assert unverified == ["degree_level"], (claimed, quote, unverified)
+    # 保留 P2-01 的年份/领域词前缀召回（左侧不是地址语境）。
+    for quote in _CANDIDATE7_P2_01_EXTRA_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("硕士", DegreeLevel.MASTER, []),
+            ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-p201", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+
+
+def test_candidate7_non_comma_double_degree_direct_and_profile():
+    """P1-1：非逗号并列学位恢复硕士命中；冻结负例/残余州名变体继续 fail-closed。"""
+    from app.skills import scenario1 as s1
+
+    for quote in _CANDIDATE7_DOUBLE_DEGREE_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("硕士", DegreeLevel.MASTER, []),
+            ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-double", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    # 冻结边界：本科/州名类引文必须保持本科=True、硕士=False，不得为提召回重新引入 fail-open。
+    for quote in _CANDIDATE7_FROZEN_BACHELOR_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("本科", DegreeLevel.BACHELOR, []),
+            ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-frozen", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    for quote in ("BA (Hons), MA", "B.A. (Hons), MA"):
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("本科", DegreeLevel.BACHELOR, []),
+            ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-frozen", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "B.E., MA") is False
+    assert _degree_quote_matches(DegreeLevel.MASTER, "B.E., MA") is False
+    text = "教育背景\nB.E., MA\n"
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", "B.E., MA"), text, "doc-c7-frozen", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.UNKNOWN
+    assert unverified == ["degree_level"]
+
+
+def test_candidate7_article_and_verb_ma_context_direct_and_profile():
+    """P1-2：冠词/动词后的学位 MA 恢复硕士命中；地址语境不得被误保留。"""
+    from app.skills import scenario1 as s1
+
+    for quote in _CANDIDATE7_ARTICLE_VERB_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("硕士", DegreeLevel.MASTER, []),
+            ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-article", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    for quote in ("Boston, MA", "Cambridge, MA 02139"):
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c7-article-addr", "mock", []
+        )
+        assert profile.degree_level == DegreeLevel.UNKNOWN
+        assert unverified == ["degree_level"]
+
+
+def test_candidate7_multi_ma_chain_direct_and_profile():
+    """P1-3：多 MA 链按剥离后顺序语境判定，地址/本科链不得 fail-open；纯多 MA 学位保持硕士。"""
+    from app.skills import scenario1 as s1
+
+    for quote in _CANDIDATE7_MULTI_MA_BACHELOR_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        for claimed, expected_degree, expected_unverified in (
+            ("本科", DegreeLevel.BACHELOR, []),
+            ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-multi", "mock", []
+            )
+            assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+            assert unverified == expected_unverified, (claimed, quote, unverified)
+    for quote in _CANDIDATE7_MULTI_MA_PURE_QUOTES:
+        for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+            assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+        for claimed in ("本科", "硕士"):
+            text = f"教育背景\n{quote}\n"
+            profile, unverified, _rejected = s1._build_verified_profile(
+                _raw_degree_profile(claimed, quote), text, "doc-c7-multi-pure", "mock", []
+            )
+            assert profile.degree_level == DegreeLevel.UNKNOWN, (claimed, quote)
+            assert unverified == ["degree_level"], (claimed, quote, unverified)
+    for quote in _CANDIDATE7_MULTI_MA_MASTER_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile("硕士", quote), text, "doc-c7-multi-master", "mock", []
+        )
+        assert profile.degree_level == DegreeLevel.MASTER, quote
+        assert unverified == [], (quote, unverified)
+
+
 def test_sanitize_schema_feedback_strips_quoted_values_pii_and_truncates():
     raw = (
         "work_experience.items.0.responsibilities: Input should be a valid list "
