@@ -54,6 +54,7 @@ class InterviewState(TypedDict, total=False):
     rolling_summary: str                   # 有界滚动摘要（最近 N 条事实）
     recent_history: list[dict[str, Any]]   # 最近窗口（脱敏视图）：[{turn_no, question_id, action, answer}]
     early_end: bool                        # 候选人主动提前结束标记
+    skip_evaluation: bool                  # 仅提前结束、未附带真实回答的收尾轮不评分
 
     # ---- plan_turn / validate_turn_plan / fallback_plan 回合规划、校验与兜底 ----
     turn_plan: dict[str, Any] | None       # plan_turn 原始提案
@@ -78,6 +79,7 @@ class InterviewState(TypedDict, total=False):
     turn_evaluations: list[dict[str, Any]]  # 每轮评估明细（quote 原文回验后结果）
     evidence_refs: list[str]               # 报告证据引用（与逐题评分一致）
     evaluate_meta: dict[str, Any]          # 最近一次 evaluate Skill 的 prompt 元数据
+    pending_evaluation: dict[str, Any] | None  # A3b：非终局轮次后台评估占位标记（完成后清空）
     compose_meta: dict[str, Any]           # 最近一次 compose Skill 的 prompt 元数据
     dimensions: dict[str, float | None]
     unexamined_items: list[str]

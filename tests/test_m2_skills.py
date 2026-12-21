@@ -155,7 +155,8 @@ def test_scenario2_manifests_and_skill_docs_complete():
     ]
     for m in manifests:
         assert m.scenario == "scenario2"
-        assert m.prompt_version == f"{SKILL_TEMPLATE[m.name]}@v0.1"
+        expected = f"{SKILL_TEMPLATE[m.name]}@v0.2" if m.name == "analyze-answer" else f"{SKILL_TEMPLATE[m.name]}@v0.1"
+        assert m.prompt_version == expected
         raw = json.loads((directory / m.name / "manifest.json").read_text(encoding="utf-8"))
         assert raw["manifest_version"] == 1
         doc = (directory / m.name / "SKILL.md").read_text(encoding="utf-8")
@@ -211,7 +212,8 @@ async def test_four_skills_run_with_mock_and_real_prompt_hash():
         (r_eval, "evaluate-answer"),
     ):
         template = SKILL_TEMPLATE[skill]
-        assert res.meta.prompt_version == f"{template}@v0.1"
+        expected_v = "v0.2" if skill == "analyze-answer" else "v0.1"
+        assert res.meta.prompt_version == f"{template}@{expected_v}"
         assert res.meta.prompt_hash == loader.load(template).sha256
         assert len(res.meta.prompt_hash) == 64
         assert res.meta.mode == "mock"

@@ -186,12 +186,12 @@ def test_frozen_template_bytes_and_list_field_declarations_in_prompt():
     manifests = {m.name: m for m in load_manifests_dir(default_manifest_dir())}
     m = manifests["resume-extract"]
     assert m.version == "1.0.1"
-    assert m.prompt_version == "resume-extract@v0.2"
+    assert m.prompt_version == "resume-extract@v0.3"
     assert m.asset_sha256 == FROZEN_TEMPLATE_SHA256
 
     prompt_path = REPO_ROOT / "prompts" / "resume-extract.jinja2"
     prompt = prompt_path.read_text(encoding="utf-8")
-    assert 'version: "v0.2"' in prompt
+    assert 'version: "v0.3"' in prompt
     assert "resume-extract@v0.1" not in prompt
     assert "field_types" not in prompt and "array_field_rules" not in prompt
     assert "list[str]" in prompt
@@ -422,7 +422,7 @@ async def test_handler_retry_once_on_schema_invalid_then_success(bundle):
     # tokens 跨两次调用累加，模型/Prompt 版本如实记录
     assert res.meta.tokens == 333
     assert res.meta.model == "scripted-p0"
-    assert res.meta.prompt_version == "resume-extract@v0.2"
+    assert res.meta.prompt_version == "resume-extract@v0.3"
     assert len(res.meta.prompt_hash) == 64
     # 归一化后的字段正确
     work = res.data["bundle"]["work_experience"]["items"][0]
@@ -471,7 +471,7 @@ async def test_handler_second_schema_failure_raises_with_accumulated_tokens(bund
     assert len(provider.requests) == 2
     assert res.meta.tokens == 333
     assert res.meta.model == "scripted-p0"
-    assert res.meta.prompt_version == "resume-extract@v0.2"
+    assert res.meta.prompt_version == "resume-extract@v0.3"
     assert len(res.meta.prompt_hash) == 64
     # 第二次错误摘要包含第二轮的 loc+reason，且不包含第一轮对象值/PII
     second_user = provider.requests[1].messages[1]["content"]

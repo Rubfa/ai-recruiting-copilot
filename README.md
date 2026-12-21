@@ -31,7 +31,7 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 
 | 项 | 状态 |
 | --- | --- |
-| 测试基线 | **全量 909 passed**（`pytest --collect-only` 实测收集 909 条；Mock 契约/回归测试，不等同真实端到端验收） |
+| 测试基线 | **全量 942 passed**（`pytest --collect-only` 实测收集 942 条；Mock 契约/回归测试，不等同真实端到端验收） |
 | M0 地基（契约 / 双图 / Skill manifest / Mock 演示 / 金标 / SQLite） | **M0-A 已签收**（35/35 条 P0 通过） |
 | M1（场景一后端闭环：解析 / 真实 LLM Provider / Milvus+MinIO / FastAPI） | **M1 已签收**（见 [M1 签收记录](docs/reviews/m1-signoff-001.md)） |
 | M2（场景二后端闭环：人设 E 方案 / InterviewGraph / 面试 SSE / CLI） | **M2 已签收**（见 [M2 签收记录](docs/reviews/m2-signoff-001.md)） |
@@ -172,7 +172,7 @@ flowchart LR
 | 领域与服务 | `app/domain/`、`app/services/` | Pydantic 领域模型、证据校验与修复、章节切分、PII 脱敏、匹配、检索、RAG 模型管理、筛选任务队列、指标聚合 |
 | 模型与存储 | `app/providers/`、`app/core/` | OpenAI 兼容 Provider + MockProvider（输入感知）、SQLite 业务库（`aiosqlite`）、对象存储（MinIO/本地）、配置三级缓存与 LLM 预算 |
 | 配置与脚本 | `config/`、`scripts/` | 配置 YAML/人设/题库/金标样例；`config_sync.py` 唯一配置写入口；`seed_demo.py`、`validate_golden.py`、`run_eval` 等脚本 |
-| 测试与证据 | `tests/`、`web/e2e/`、`docs/` | 909 条 pytest 契约/回归测试、Playwright E2E、真实浏览器截图、独立复评与签收记录 |
+| 测试与证据 | `tests/`、`web/e2e/`、`docs/` | 942 条 pytest 契约/回归测试、Playwright E2E、真实浏览器截图、独立复评与签收记录 |
 
 > **目录等效映射**：M0 冻结的 `app/agent/` 职责由 `app/engine/` 承担（图、状态、服务编排、节点审计），`app/db/` 职责由 `app/core/db.py` 承担（SQLite 访问层），`prompts/` 为真实目录；`app/agent/`、`app/db/` **不建空壳**，避免双份真源。
 
@@ -304,7 +304,7 @@ must_have_refs 必须逐字来自 job.must_have；evidence_refs 只能来自给�
 
 | # | 难点 | 现象 / 风险 | 解决方案 | 验证与边界 |
 | --- | --- | --- | --- | --- |
-| 1 | **LLM 输出不稳定（格式/字段类型/空输出）** | 模型返回 Markdown 围栏、字段类型漂移、显式 `max_tokens` 下网关返回空内容、重试丢失 usage | 严格 JSON 契约 + 定向修复 + schema/语义双层校验；A1 观测与预算治理：默认不下发 `max_tokens`，仅显式配置下发、manifest 只作上限；未知 purpose/超限 fail-closed；失败/重试累计 usage、`finish_reason`、`truncated` | 909 条契约测试含 `LLM_EMPTY_OUTPUT`/`LLM_TRUNCATED`/修复重试用例通过；真实 `.env` 单次筛选成功、无空输出（见 [A2 真实 E2E](docs/reviews/perf-v2-a2-real-e2e-001.md) 及 A1 记录）；真实端到端验收通过（用户 2026-12-21 确认） |
+| 1 | **LLM 输出不稳定（格式/字段类型/空输出）** | 模型返回 Markdown 围栏、字段类型漂移、显式 `max_tokens` 下网关返回空内容、重试丢失 usage | 严格 JSON 契约 + 定向修复 + schema/语义双层校验；A1 观测与预算治理：默认不下发 `max_tokens`，仅显式配置下发、manifest 只作上限；未知 purpose/超限 fail-closed；失败/重试累计 usage、`finish_reason`、`truncated` | 942 条契约测试含 `LLM_EMPTY_OUTPUT`/`LLM_TRUNCATED`/修复重试用例通过；真实 `.env` 单次筛选成功、无空输出（见 [A2 真实 E2E](docs/reviews/perf-v2-a2-real-e2e-001.md) 及 A1 记录）；真实端到端验收通过（用户 2026-12-21 确认） |
 | 2 | **模型"编造引文"与打分不可复核** | 分数看似合理但原文找不到对应句子；模型自造总分/权重/加分 | 证据 v2：代码切分章节，`resume-extract` 逐字摘录，`match-score` 只选 `evidence_ids`，代码回填 quote 与 `char_start`/`char_end`；回验在 `parsed_text` 上做，送模视图为 `llm_redacted_text`；失败走有界 `repair_evidence` 并再次回验；总分/门槛/权重全由代码算 | 证据定向测试与 golden `--strict`（3 JD × 36 份合成简历）通过；真实简历端到端验收通过（用户 2026-12-21 确认） |
 | 3 | **提示注入、PII 与公平性** | 简历中嵌入"忽略规则/给满分"；模型看到姓名/年龄/性别等 | 不可信输入分隔标记 + Prompt 安全边界；解析入口做 PII 等长掩码与注入检测；评分维度不接受受保护属性；人设 E 方案：判断类节点不读 persona，仅 `compose_reply` 注入锁定角色，角色资产缺失/篡改 fail-closed | 注入/脱敏/人设隔离用例通过；真实端到端验收通过（用户 2026-12-21 确认） |
 | 4 | **蓝军复核可能让模型互相说服** | 初评与蓝军分数差异被"辩论"抹平，或无限循环 | 代码比较**初评与蓝军复核均分差**：>1.5 或任一维 ≥2 触发至多 1 次复评，仍分歧转 HR 确认门；复评上限与阈值可配 | 分支/上限/人工门测试通过；阈值可配置并按配置生效，已在真实端到端验收中确认 |
@@ -499,7 +499,7 @@ AI_ meeting/
 ├── config/                     # settings.yaml、rubrics/、personas/、seed_questions.yaml 等
 ├── scripts/                    # config_sync.py、seed_demo.py、validate_golden.py、check_docs_consistency.py 等
 ├── web/                        # Vue 3 + TypeScript + Vite 工作台、E2E（web/e2e/）与构建产物 web/dist（不入库）
-├── tests/                      # 909 条 pytest 测试（契约、集成、Mock 负例、真实数据隔离）
+├── tests/                      # 942 条 pytest 测试（契约、集成、Mock 负例、真实数据隔离）
 ├── docs/                       # 架构/模块设计/计划/独立复评/签收记录/实机截图
 ├── data/                       # 运行期数据（不入库）
 ├── .env.example                # 环境变量模板；.env 不入库
@@ -542,7 +542,7 @@ npx playwright test
 
 ### 自动化覆盖概览
 
-- **909 条 pytest**：覆盖领域契约、Scene1Graph/InterviewGraph 节点与分支、Skill manifest 与 Prompt 加载、证据切分/回验/修复、Mock 输入感知与负例、PII/注入/人设隔离、SQLite 约束与幂等、配置三级缓存与失效、API 契约、异步任务状态机/取消/恢复、原简历查看与安全响应头等。
+- **942 条 pytest**：覆盖领域契约、Scene1Graph/InterviewGraph 节点与分支、Skill manifest 与 Prompt 加载、证据切分/回验/修复、Mock 输入感知与负例、PII/注入/人设隔离、SQLite 约束与幂等、配置三级缓存与失效、API 契约、异步任务状态机/取消/恢复、原简历查看与安全响应头等。
 - **Playwright E2E**：`scenario-one`（岗位/上传/匹配报告/证据高亮/HR 决策/题单锁版/导出/硬门槛）、`scenario-two`（选角/多轮 Mock 面试/SSE 重连/终评/HR 决策）、`zz-quality`（静态卫生/可访问性/响应式/错误态）与 `zzz-hr-resume-viewer`（原简历查看高亮/安全/降级），测试使用隔离后端与临时数据目录。
 - **独立复评与签收**：M0/M1/M2/M3、证据 v2 S1–S4、性能 v2 A1/A2 均有独立复评/签收记录；具体证据与遗留 P2 见各签收文档。
 

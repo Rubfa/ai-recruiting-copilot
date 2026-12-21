@@ -40,6 +40,8 @@ TEMPLATE_VERSION = {
     "extract-profile": "v0.2",
     "match-score": "v0.2",
     "match-evidence-repair": "v0.2",
+    "question-gen": "v0.2",
+    "resume-extract": "v0.3",
 }
 
 JOB = {
@@ -265,7 +267,7 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
             qs_resp = client.get(f"/api/question-sets/{app_id}")
             assert qs_resp.status_code == 200, qs_resp.text
             qs = qs_resp.json()["data"]["question_sets"][0]["question_set"]
-            assert qs["prompt_version"] == "question-gen@v0.1"
+            assert qs["prompt_version"] == "question-gen@v0.2"
             assert qs["prompt_hash"] == hashes["question-gen"]
             assert qs["model"] == "mock-deterministic-v1"
             assert qs["mode"] == "mock"
@@ -280,7 +282,7 @@ def test_api_screenings_write_step_runs_prompt_hash_and_report_metadata(tmp_path
                 conn.close()
             assert raw_qs is not None
             stored_qs = json.loads(raw_qs[0])
-            assert stored_qs["prompt_version"] == "question-gen@v0.1"
+            assert stored_qs["prompt_version"] == "question-gen@v0.2"
             assert stored_qs["prompt_hash"] == hashes["question-gen"]
             assert stored_qs["model"] == "mock-deterministic-v1"
             assert stored_qs["mode"] == "mock"
@@ -370,7 +372,7 @@ async def test_hold_resume_and_cross_process_resume_are_idempotent_without_pii(t
         assert hr_rows3[0]["error"] == ""
 
         qgen_rows = [r for r in rows3 if r["node"] == "question_gen"]
-        first_round = [r for r in qgen_rows if r["prompt_version"] == "question-gen@v0.1"]
+        first_round = [r for r in qgen_rows if r["prompt_version"] == "question-gen@v0.2"]
         assert len(first_round) == 1
         assert first_round[0]["trace_id"] == "trace-hold-pass"
         assert first_round[0]["prompt_hash"] == hashes["question-gen"]

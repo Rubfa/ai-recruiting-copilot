@@ -92,8 +92,7 @@ def _resolve_root(root: str | Path | None) -> Path:
     return Path(root) if root is not None else DEFAULT_CONFIG_DIR
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+from app.core.hashing import sha256_text as _sha256_text
 
 
 def assemble_interview_prompt(core_md: str, persona_md: str, methodology_md: str, label: str) -> str:

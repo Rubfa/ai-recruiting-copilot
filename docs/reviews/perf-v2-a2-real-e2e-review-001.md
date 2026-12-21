@@ -51,7 +51,7 @@
 ## 非阻塞发现（P2，共 4 条）
 
 1. **P2-1 证据落盘不一致/缺失（非阻塞）**：`e2e_result.json` 的 `report_total=null`、`report_dimensions_count=0`、`app2_list_item=null` 为驱动脚本取错嵌套层/列表键所致，正确值见 `summary.json` 与 DB；app-001 重试 202/耗时也未落盘。建议标注/重生成或修正文档表述。
-2. **P2-2 PII 检查与表述范围（非阻塞）**：落盘本地 `summary.json` 的 `report_hard_gate.span.quote` 保留 48 字符简历证据引用及 `doc_id`（未提交、未出现在复评文档与提交中）；脚本 PII 检查只覆盖姓名/文件名/路径/`LLM_API_KEY` 字面（未扫描正文片段与密钥值）。文档 §3 写“本记录…未出现…`LLM_API_KEY` 键名”但文档正文自身含该字面，建议改为“未出现 API Key 值；落盘 JSON 不含密钥键名字符串”，并明确本地证据文件中的引用片段仅限本机保存、分享前需脱敏。
+2. **P2-2 PII 检查与表述范围（非阻塞，W2 已清尾）**：落盘本地 `summary.json` 的 `report_hard_gate.span.quote` 曾保留 48 字符简历证据引用及 `doc_id`（未提交、未出现在复评文档与提交中）；脚本 PII 检查已扩展为姓名/文件名/路径/正文片段/邮箱/电话/证件号/API Key 值/常见 Key 前缀，并对负样例报错；W2 已移除本地 `summary.json` 的 `quote`/`doc_id` 并改为只保留定位元数据与哈希。文档措辞统一为“未出现 API Key 值或 API Key 环境变量键名字符串”。
 3. **P2-3 边界清单与作用域（非阻塞）**：`step_runs` 11 行应写明“app-001”；未验收边界建议补充“失败任务重试真实链路”“LLM 调用进行中取消”。
 4. **P2-4 收尾记录（非阻塞）**：`summary.json` 的 `app1_llm_step_count=5` 实际是“带 token 的 step 行数”（LLM skill 调用为 7 次），文档已正确写成 7 次调用/5 个 step 行；建议字段名或注释对齐，避免误读。
 

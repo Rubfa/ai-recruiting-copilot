@@ -373,6 +373,61 @@ def test_interview_api_early_end_and_answer_idempotency(tmp_path):
         assert any("未充分考察" in x for x in rep["report"]["unexamined_items"])
 
 
+def test_interview_api_early_end_skip_and_real_answer_semantics(env):
+    """API 级回归：/end 不把结束提示当答案；真实回答 + early_end 仍评分；空答案入参 422。"""
+    client, _, _ = env
+    # 1) 答 1 题后 /end：只保留真实回答的 1 条评分，轮次显示 1，结论待定
+    iid = "iv-api-end-skip"
+    created = client.post(
+        "/api/interviews",
+        json={"application_id": APP_ID, "persona_id": "structured_hiring_manager", "interview_id": iid},
+    )
+    assert created.status_code == 201, created.text
+    answered = client.post(f"/api/interviews/{iid}/answers", json={"answer": ANSWERS[0]})
+    assert answered.status_code == 200, answered.text
+    ended = client.post(f"/api/interviews/{iid}/end")
+    assert ended.status_code == 200, ended.text
+    data = ended.json()["data"]
+    assert data["status"] == "awaiting_hr"
+    assert data["turn_no"] == 1
+    report = client.get(f"/api/interviews/{iid}/report").json()["data"]["report"]
+    assert report["recommendation"] == "待定"
+    assert report["score_status"] == "early_end"
+    assert report["turn_count"] == 1
+    assert report["question_scores"]
+    assert {int(r.get("turn_no") or 0) for r in report["question_scores"]} == {1}
+    assert report["score_coverage"]["sufficient_for_recommendation"] is False
+    assert report["score_coverage"]["scored_dimensions"] < report["score_coverage"]["total_dimensions"]
+
+    # 2) /answers 带真实回答 + early_end=True：真实回答仍被评分
+    iid2 = "iv-api-real-early"
+    created2 = client.post(
+        "/api/interviews",
+        json={"application_id": APP_ID, "persona_id": "friendly_hr", "interview_id": iid2},
+    )
+    assert created2.status_code == 201, created2.text
+    real_end = client.post(
+        f"/api/interviews/{iid2}/answers",
+        json={"answer": ANSWERS[1], "early_end": True},
+    )
+    assert real_end.status_code == 200, real_end.text
+    report2 = client.get(f"/api/interviews/{iid2}/report").json()["data"]["report"]
+    assert report2["question_scores"]
+    assert {int(r.get("turn_no") or 0) for r in report2["question_scores"]} == {1}
+    assert report2["score_status"] == "early_end"
+    assert report2["recommendation"] == "待定"
+
+    # 3) 空回答 + early_end=True：仍按输入错误 422
+    iid3 = "iv-api-empty-early"
+    created3 = client.post(
+        "/api/interviews",
+        json={"application_id": APP_ID, "persona_id": "friendly_hr", "interview_id": iid3},
+    )
+    assert created3.status_code == 201, created3.text
+    bad = client.post(f"/api/interviews/{iid3}/answers", json={"answer": "", "early_end": True})
+    assert bad.status_code == 422
+
+
 def _assert_error_envelope(resp, *, status: int, code: str, trace_id: str | None = None) -> dict:
     """统一错误信封：ok/data/error{code,message,retryable}/evidence_refs/meta/trace_id + X-Trace-ID。"""
     assert resp.status_code == status, resp.text

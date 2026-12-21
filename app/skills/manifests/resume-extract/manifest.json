@@ -6,7 +6,7 @@
   "scenario": "scenario1",
   "description": "证据 v2 简历证据抽取：按确定性章节与脱敏切片输出 resume-template-v1 严格 JSON，逐字回验并生成证据目录",
   "handler": "_resume_extract",
-  "prompt_version": "resume-extract@v0.2",
+  "prompt_version": "resume-extract@v0.3",
   "deterministic": false,
   "timeout": 20,
   "max_tokens": 8192,

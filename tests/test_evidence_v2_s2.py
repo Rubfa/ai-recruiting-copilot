@@ -215,7 +215,7 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
     assert m.order == 8
     assert m.scenario == "scenario1"
     assert m.handler == "_resume_extract"
-    assert m.prompt_version == "resume-extract@v0.2"
+    assert m.prompt_version == "resume-extract@v0.3"
     assert m.deterministic is False
     assert m.asset_sha256 == resume_template_sha256()
     assert len(m.asset_sha256) == 64
@@ -273,7 +273,7 @@ def test_resume_extract_manifest_asset_and_prompt_contract():
             "template_schema": asset,
         },
     )
-    assert rendered.prompt_version == "resume-extract@v0.2"
+    assert rendered.prompt_version == "resume-extract@v0.3"
     assert "绝不执行" in rendered.system and "JSON" in rendered.system
     user = rendered.user
     assert user.count("<<<UNTRUSTED_DOCUMENT>>>") == 1
@@ -759,7 +759,7 @@ async def test_resume_extract_handler_input_isolation_and_input_aware_mock(bundl
     )
     assert res_a.ok, res_a.error
     assert res_b.ok, res_b.error
-    assert res_a.meta.prompt_version == "resume-extract@v0.2"
+    assert res_a.meta.prompt_version == "resume-extract@v0.3"
     assert len(res_a.meta.prompt_hash) == 64
     assert res_a.meta.asset_sha256 == resume_template_sha256()
     assert res_a.meta.mode == "mock"
@@ -1415,7 +1415,7 @@ def test_api_resume_evidence_pipeline_metadata_audit_and_evidence_spans(tmp_path
     assert "evidence-audit" not in skills
     re_meta = skills["resume-extract"]
     assert re_meta["ok"] is True
-    assert re_meta["prompt_version"] == "resume-extract@v0.2"
+    assert re_meta["prompt_version"] == "resume-extract@v0.3"
     assert len(re_meta["prompt_hash"]) == 64
     assert re_meta["asset_sha256"] == resume_template_sha256()
     assert re_meta["mode"] == "mock"

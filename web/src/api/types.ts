@@ -589,6 +589,20 @@ export interface FinalReport {
   recommendation?: string
   recommendation_reason?: string
   average_score?: number | null
+  average_score_label?: string
+  score_status?: string
+  score_confidence?: string
+  score_coverage?: {
+    scored_dimensions?: number
+    total_dimensions?: number
+    coverage_ratio?: number
+    min_coverage_ratio?: number
+    full_coverage?: boolean
+    sufficient_for_recommendation?: boolean
+    status?: string
+    confidence?: string
+    [key: string]: unknown
+  }
   turn_count?: number
   action_history?: string[]
   evidence_refs?: string[]

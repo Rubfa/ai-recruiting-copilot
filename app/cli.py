@@ -499,15 +499,17 @@ def _load_interview_answers(args: argparse.Namespace) -> list[dict[str, Any]]:
         if isinstance(item, str):
             if not item.strip():
                 raise ValueError(f"回答脚本第 {idx} 条为空")
-            out.append({"answer": item, "early_end": False})
+            out.append({"answer": item, "early_end": False, "skip_evaluation": False})
         elif isinstance(item, dict):
             answer = item.get("answer")
             early_end = bool(item.get("early_end", False))
+            skip_evaluation = False
             if not isinstance(answer, str) or (not answer.strip() and not early_end):
                 raise ValueError(f"回答脚本第 {idx} 条缺少非空 answer")
             if early_end and not answer.strip():
                 answer = "候选人主动提前结束面试"
-            out.append({"answer": answer, "early_end": early_end})
+                skip_evaluation = True
+            out.append({"answer": answer, "early_end": early_end, "skip_evaluation": skip_evaluation})
         else:
             raise ValueError(f"回答脚本第 {idx} 条必须是字符串或对象")
     return out
@@ -651,6 +653,7 @@ async def _run_interview(args: argparse.Namespace) -> tuple[int, dict[str, Any]]
                 interview_id,
                 entry["answer"],
                 early_end=bool(entry.get("early_end", False)),
+                skip_evaluation=bool(entry.get("skip_evaluation", False)),
                 trace_id=f"{trace_base}:turn{idx}",
             )
             view = svc.result_view(res)

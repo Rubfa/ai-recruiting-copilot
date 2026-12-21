@@ -2111,6 +2111,7 @@ def create_app(
                 "候选人主动提前结束面试",
                 trace_id=_trace_id(request),
                 early_end=True,
+                skip_evaluation=True,
             )
         except Exception as exc:  # noqa: BLE001
             _raise_api_from_interview(exc)

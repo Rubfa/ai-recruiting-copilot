@@ -13,7 +13,8 @@ import re
 from typing import Any
 
 from app.core.personas import INTERVIEW_PROMPT_NAMES
-from app.core.prompts import PromptError, PromptLoader, RenderedPrompt
+from app.core.prompts import PromptLoader, RenderedPrompt
+from app.core.prompting import PromptRenderer
 from app.services.pii import build_llm_redacted_text
 from app.skills.base import (
     SkillContext,
@@ -61,24 +62,8 @@ def scenario2_manifest_dir():
     return default_manifest_dir().parent / "manifests_scenario2"
 
 
-def _render_prompt(
-    name: str, context: dict[str, Any], ctx: SkillContext | None = None
-) -> RenderedPrompt:
-    """渲染场景二 Prompt 模板；缺失/版本不一致 fail-closed。"""
-    try:
-        rendered = _PROMPT_LOADER.render(name, context)
-    except PromptError as exc:
-        raise SkillExecutionError(
-            "PROMPT_ERROR", f"prompt 渲染失败 {name}: {exc.message}", retryable=False
-        ) from exc
-    expected = ctx.expected_prompt_version if ctx is not None else ""
-    if expected and rendered.prompt_version != expected:
-        raise SkillExecutionError(
-            "PROMPT_VERSION_MISMATCH",
-            f"prompt 版本不匹配 {name}: 渲染得到 {rendered.prompt_version}，manifest 期望 {expected}",
-            retryable=False,
-        )
-    return rendered
+# B1：共享 Prompt 渲染器（保留本模块 loader 缓存与测试 monkeypatch 能力）
+_render_prompt = PromptRenderer(lambda: _PROMPT_LOADER)
 
 
 def _reject_persona(payload: dict[str, Any], skill: str) -> None:

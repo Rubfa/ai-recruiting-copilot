@@ -114,6 +114,7 @@ const applicationId = computed(() => String(report.value?.application_id || inte
 const displayInterviewId = computed(() => String(report.value?.interview_id || interviewId.value))
 const recommendation = computed(() => String(report.value?.recommendation || reportData.value?.recommendation || '—'))
 const averageScore = computed(() => normalizeScore(report.value?.average_score ?? reportData.value?.average_score))
+const averageScoreLabel = computed(() => String(report.value?.average_score_label || '维度均分'))
 const recommendationReason = computed(() => String(report.value?.recommendation_reason || ''))
 const turnCount = computed(() => Number(report.value?.turn_count ?? interview.value?.turn_no ?? 0))
 const reportMode = computed(() => String(report.value?.mode || reportData.value?.persona_snapshot?.mode || ''))
@@ -892,7 +893,7 @@ onBeforeUnmount(() => {
             :max="10"
             :size="132"
             :stroke="11"
-            label="维度均分"
+            :label="averageScoreLabel"
             sublabel="满分 10"
             :tone="recommendationTone"
           />
@@ -903,7 +904,7 @@ onBeforeUnmount(() => {
               <StatusPill :status="recommendation" size="sm" />
               <span v-if="finalDecision" class="mini-tag">HR：{{ finalDecision }}</span>
               <span v-else-if="isAwaitingHr" class="mini-tag is-warn">待 HR 决策</span>
-              <span class="mini-tag" data-testid="report-average-chip">均分 {{ averageScore === null ? '未充分考察' : averageScore.toFixed(1) }}</span>
+              <span class="mini-tag" data-testid="report-average-chip">{{ averageScoreLabel }} {{ averageScore === null ? '未充分考察' : averageScore.toFixed(1) }}</span>
               <span class="mini-tag">{{ turnCount }} 轮提问</span>
             </div>
             <h1 class="hero-title">{{ displayInterviewId }} 终评报告</h1>
@@ -921,7 +922,7 @@ onBeforeUnmount(() => {
               </div>
               <p class="rec-reason">{{ recommendationReason || '后端未返回建议理由。' }}</p>
               <p class="threshold-note">
-                后端确定性阈值：维度均分 ≥ 8.0 强烈推荐 · ≥ 6.5 推荐 · ≥ 4.5 待定 · 否则不推荐；均分仅聚合已得分维度，未充分考察维度不计入分母，也不补造分数。
+                后端确定性阈值：已考察维度均分 ≥ 8.0 强烈推荐 · ≥ 6.5 推荐 · ≥ 4.5 待定 · 否则不推荐；未覆盖全部维度时强烈推荐降级为推荐；候选人提前结束或已评分维度覆盖不足 50% 时只给“待定（证据不足）”；未充分考察维度不计入分母，也不补造分数。
               </p>
             </div>
           </div>

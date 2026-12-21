@@ -6,7 +6,7 @@
   "scenario": "scenario2",
   "description": "分析候选人本轮回答：摘要要点、量化指标、矛盾点与记忆事实；所有 quote 由代码逐字回验（判断类不读人设）",
   "handler": "_analyze_answer",
-  "prompt_version": "interview_answer_analyze@v0.1",
+  "prompt_version": "interview_answer_analyze@v0.2",
   "deterministic": false,
   "timeout": 10,
   "max_tokens": 2048,
