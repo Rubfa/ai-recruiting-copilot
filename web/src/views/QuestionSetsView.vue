@@ -49,7 +49,7 @@ function collectDimensions(qs: QuestionSet): string[] {
   return [...dims]
 }
 
-/** 必答项：coverage_json.must_have 的键 + 题目 must_have_refs 去重。 */
+/** JD 必答项：coverage_json.must_have 的键 + 题目 must_have_refs 去重（岗位要求覆盖标签，非面试题）。 */
 function collectMustHave(qs: QuestionSet): string[] {
   const items = new Set<string>()
   const must = (qs.coverage_json?.must_have as Record<string, unknown> | undefined) || {}
@@ -358,7 +358,7 @@ onMounted(() => load())
                 <strong>{{ entry.gapCount }}</strong>
               </div>
               <div class="qs-metric">
-                <span class="qs-metric-label">必答项</span>
+                <span class="qs-metric-label" title="岗位 JD 的 must-have 原文条目覆盖数（不是必答面试题）">JD 必答项</span>
                 <strong>{{ entry.mustHaveCount }}</strong>
               </div>
             </div>

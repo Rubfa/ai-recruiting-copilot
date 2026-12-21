@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 题单详情页：锁版题单只读快照。
- * 展示覆盖矩阵、类别×难度分布、必答项覆盖与逐题题卡（考察点 / 5·3·1 锚点 / 追问方向 / 参考要点），
+ * 展示覆盖矩阵、类别×难度分布、JD 必答项覆盖与逐题题卡（考察点 / 5·3·1 锚点 / 追问方向 / 参考要点），
  * 支持关键词、类别、难度筛选与 JSON/Markdown 导出；不提供编辑或重新锁版入口。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
@@ -461,7 +461,7 @@ onBeforeUnmount(() => {
             <strong>{{ gapMappedCount }}</strong>
           </div>
           <div class="hero-stat">
-            <span class="hero-stat-label">必答项</span>
+            <span class="hero-stat-label">JD 必答项</span>
             <strong>{{ mustHaveRows.length }}</strong>
           </div>
         </div>
@@ -627,8 +627,8 @@ onBeforeUnmount(() => {
           <div class="card matrix-card">
             <div class="section-head">
               <div>
-                <h2 class="card-title">必答项覆盖</h2>
-                <p class="card-subtitle">来自 coverage_json.must_have；未覆盖的必答项应在面试中重点核验。</p>
+                <h2 class="card-title">JD 必答项覆盖</h2>
+                <p class="card-subtitle">来自 coverage_json.must_have，是岗位 JD 的 must-have 原文条目（题目需覆盖的岗位要求，不是必答面试题）；学历、年限等硬条件由 hard_filter 核验。未覆盖的条目应在面试中重点核验。</p>
               </div>
             </div>
             <ul v-if="mustHaveRows.length" class="must-list" data-testid="must-have-list">
@@ -650,7 +650,7 @@ onBeforeUnmount(() => {
                 <span v-else class="muted">未映射题目</span>
               </li>
             </ul>
-            <p v-else class="muted empty-must">该题单未生成必答项覆盖映射。</p>
+            <p v-else class="muted empty-must">该题单未生成 JD 必答项覆盖映射。</p>
           </div>
         </div>
       </section>
@@ -676,7 +676,7 @@ onBeforeUnmount(() => {
               v-model="keyword"
               :prefix-icon="Search"
               clearable
-              placeholder="题号 / 题干 / 考察点 / 必答项"
+              placeholder="题号 / 题干 / 考察点 / JD 必答项"
               data-testid="question-search"
             />
           </div>
@@ -805,7 +805,7 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <div v-if="q.must_have_refs?.length" class="q-tag-row">
-                <span class="q-tag-label">必答项</span>
+                <span class="q-tag-label" title="岗位 JD 的 must-have 原文条目（该题覆盖的岗位要求，不是必答面试题）">JD 必答项</span>
                 <span class="qid-list">
                   <span v-for="ref in q.must_have_refs" :key="ref" class="tag-chip is-must">
                     {{ ref }}

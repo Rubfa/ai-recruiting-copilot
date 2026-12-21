@@ -304,7 +304,7 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     # 排除 "Master data"、"master branch" 等非学历用法；MSc/MSc./MA/MBA/MPhil/MEng 等缩写
     (
         re.compile(
-            r"(?<![A-Za-z])master(?:['’]s)?(?:\s+(?:degree|in)\b|\s+of\s+(?:science|arts|engineering|business\s+administration|laws|education|public\s+health|public\s+policy|public\s+administration|finance|accounting|computer\s+science|data\s+science|information\s+technology|fine\s+arts|music|architecture|nursing|social\s+work|research|philosophy|mathematics|economics|statistics|management|marketing)\b|\s*(?:,|，|$))",
+            r"(?<![A-Za-z])master(?:['’]s)?(?:\s+(?:degree|in)\b|\s+of\s+(?:science|arts|engineering|business\s+administration|laws|education|public\s+health|public\s+policy|public\s+administration|finance|accounting|computer\s+science|data\s+science|information\s+systems|information\s+technology|fine\s+arts|music|architecture|nursing|social\s+work|research|philosophy|mathematics|economics|statistics|management|marketing|teaching|computing|cybersecurity|artificial\s+intelligence|data\s+analytics|business\s+analytics)\b|\s*(?:,|，|$))",
             re.IGNORECASE,
         ),
         4,
@@ -321,6 +321,15 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     # 无句点的 "MS" 仅在学历语境（MS in / MS degree）命中，避免误伤 "MS Office" 等
     (re.compile(r"(?<![A-Za-z])m\.\s?s\.?(?![A-Za-z])", re.IGNORECASE), 4),
     (re.compile(r"(?<![A-Za-z])ms\s+(?:in|degree)\b", re.IGNORECASE), 4),
+    # 带句点缩写 "MS."（如 "MS. Computer Science"）：仅当后接学科词时命中，
+    # 避免把英文敬称 "Ms. Zhang" / "Ms. Smith" 误判为硕士
+    (
+        re.compile(
+            r"(?<![A-Za-z])ms\.\s+(?:in\s+)?(?:computer|science|engineering|mathematics|statistics|data|information|business|economics|finance|accounting|education|biomedical|electrical|mechanical|civil|chemical|physics|chemistry|biology|psychology|nursing|public|health|law|arts|music|architecture|management|marketing|cybersecurity|artificial|analytics|technology|teaching|computing)\b",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
     # 本科：Bachelor/Bachelor's/Bachelors、Baccalaureate、BSc/B.Sc.、BS/B.S.、BA/B.A.、BEng/B.Eng.、BBA
     (re.compile(r"(?<![A-Za-z])bachelor(?:['’]?s)?(?![A-Za-z])", re.IGNORECASE), 3),
     (re.compile(r"(?<![A-Za-z])baccalaureate(?![A-Za-z])", re.IGNORECASE), 3),
@@ -329,6 +338,14 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"(?<![A-Za-z])bba(?![A-Za-z])", re.IGNORECASE), 3),
     (re.compile(r"(?<![A-Za-z])b\.\s?a\.?(?![A-Za-z])", re.IGNORECASE), 3),
     (re.compile(r"(?<![A-Za-z])b\.\s?s\.?(?![A-Za-z])", re.IGNORECASE), 3),
+    # 带句点缩写 "BS."（如 "BS. Computer Science"）：仅当后接学科词时命中
+    (
+        re.compile(
+            r"(?<![A-Za-z])bs\.\s+(?:in\s+)?(?:computer|science|engineering|mathematics|statistics|data|information|business|economics|finance|accounting|education|biomedical|electrical|mechanical|civil|chemical|physics|chemistry|biology|psychology|nursing|public|health|law|arts|music|architecture|management|marketing|cybersecurity|artificial|analytics|technology|teaching|computing)\b",
+            re.IGNORECASE,
+        ),
+        3,
+    ),
     (re.compile(r"(?<![A-Za-z])(?:bs|ba)(?![A-Za-z])(?!\.)", re.IGNORECASE), 3),
     # 大专：Associate 仅在学历语境命中（Associate('s) degree / Associate of/in），排除 "associate professor"
     (re.compile(r"(?<![A-Za-z])associate(?:['’]?s)?\s+(?:degree|of|in)\b", re.IGNORECASE), 2),
@@ -337,9 +354,45 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 )
 
 
-# 美式简历里 ", MA" 常表示马萨诸塞州（如 "Boston, MA"、"Cambridge, MA 02139"），不是学位 MA；
-# 仅匹配大写 MA 紧跟英文逗号的形式（"M.A." 带句点、", ma" 小写均不受影响）。
-_US_STATE_MA_RE = re.compile(r",\s*MA\b")
+# 美式简历里州名缩写 MA（马萨诸塞州）不是学位 MA：常见写法包括 "Boston, MA"、"Cambridge, MA 02139"、
+# "Boston, ma"、"boston ma"、"Boston,ma"（逗号可带/不带空格、大小写不敏感）。
+# 剔除时保留城市名，只去掉州名缩写，并排除学位语境（如 "MA in Economics"、"I hold MA"、两学位并列 "BA, MA"）。
+_US_STATE_MA_RE = re.compile(
+    r"(?P<city>[A-Za-z]{2,})(?P<sep>[ \t]*,[ \t]*|[ \t]+)(?P<state>ma\b)",
+    re.IGNORECASE,
+)
+# 城市位置出现这些词时，MA 更可能是学位而非州名（不剔除）。
+_US_STATE_MA_EXCLUDE_BEFORE = frozenset(
+    {
+        "ba", "bs", "bsc", "bba", "beng", "ma", "ms", "msc", "mba", "meng", "mphil", "phd", "dphil",
+        "bachelor", "master", "doctor", "doctorate", "degree", "diploma", "arts", "science", "sciences",
+        "engineering", "business", "education", "economics", "computer", "technology", "studies",
+        "honors", "honours", "gpa", "university", "college", "institute", "school", "major", "minor",
+        "concentration", "thesis", "dissertation", "graduated", "graduation", "studied", "study",
+        "hold", "holds", "holding", "held", "earned", "earn", "received", "receive", "completed",
+        "complete", "obtained", "obtain", "awarded", "award", "has", "have", "with", "and", "or",
+        "the", "in", "of", "at", "from", "for", "is", "as", "an", "a",
+    }
+)
+# MA 后紧跟这些词时是学位语境（如 "MA in Economics"、"MA degree"），不按州名剔除。
+_US_STATE_MA_AFTER = re.compile(
+    r"^[ \t]*(?:in\b|degree\b|of\b|program(?:me)?\b|major\b|thesis\b|dissertation\b|studies\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_us_state_ma(quote: str) -> str:
+    """剔除美式州名缩写 MA（马萨诸塞州），保留城市名；学位语境下的 MA 不剔除。"""
+
+    def _replace(m: re.Match[str]) -> str:
+        city = m.group("city")
+        if city.lower() in _US_STATE_MA_EXCLUDE_BEFORE:
+            return m.group(0)
+        if _US_STATE_MA_AFTER.match(quote[m.end():]):
+            return m.group(0)
+        return city
+
+    return _US_STATE_MA_RE.sub(_replace, quote)
 
 
 def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
@@ -353,9 +406,10 @@ def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
     if expected is None or not isinstance(quote, str) or not quote:
         return False
     ranks = [r for kw, r in _DEGREE_KW_RANKS if kw in quote]
-    # 英文引文先剔除 ", MA" 形式的美式州名缩写（马萨诸塞州），防止州名被当成 MA（硕士）：
-    # 例如 "BS Computer Science, Boston, MA" 仍按本科判定，而不会被抬成硕士导致等级不匹配。
-    en_quote = _US_STATE_MA_RE.sub("", quote)
+    # 英文引文先剔除美式州名缩写 MA（马萨诸塞州），防止州名被当成 MA（硕士）：
+    # 例如 "BS Computer Science, Boston, MA"、"BS Computer Science, Boston MA" 仍按本科判定，
+    # 不会被抬成硕士导致等级不匹配；学位语境（"MA in Economics" 等）保留。
+    en_quote = _strip_us_state_ma(quote)
     ranks.extend(rank for pattern, rank in _DEGREE_EN_PATTERNS if pattern.search(en_quote))
     return bool(ranks) and max(ranks) == expected
 

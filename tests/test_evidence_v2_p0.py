@@ -692,6 +692,97 @@ def test_degree_quote_matches_english_abbreviations_and_rejects_false_positives(
         assert _degree_quote_matches(degree, quote) is expected, (degree, quote)
 
 
+def test_degree_quote_matches_us_state_ma_boundaries_and_extra_recall():
+    """P2 州名 MA 边界（大小写/无逗号形式）与 P3 英语学历召回缺口回归。"""
+    cases = [
+        # 州名 MA：本科引文必须按本科判定，不得被抬成硕士或降为 unknown
+        (DegreeLevel.BACHELOR, "BS in Computer Science, Boston MA", True),
+        (DegreeLevel.MASTER, "BS in Computer Science, Boston MA", False),
+        (DegreeLevel.BACHELOR, "BS in Computer Science, Boston, ma", True),
+        (DegreeLevel.MASTER, "BS in Computer Science, Boston, ma", False),
+        (DegreeLevel.BACHELOR, "BS in Computer Science, boston ma", True),
+        (DegreeLevel.MASTER, "BS in Computer Science, boston ma", False),
+        (DegreeLevel.BACHELOR, "BS in Computer Science, Boston,ma", True),
+        (DegreeLevel.MASTER, "BS in Computer Science, Boston,ma", False),
+        (DegreeLevel.BACHELOR, "BS Computer Science, boston, ma 02139", True),
+        (DegreeLevel.MASTER, "BS Computer Science, boston, ma 02139", False),
+        (DegreeLevel.MASTER, "MS in Computer Science, Boston, MA", True),
+        (DegreeLevel.BACHELOR, "MS in Computer Science, Boston, MA", False),
+        # 学位语境下的 MA 不得被当作州名剔除
+        (DegreeLevel.MASTER, "MA in Economics", True),
+        (DegreeLevel.BACHELOR, "MA in Economics", False),
+        (DegreeLevel.MASTER, "I hold MA in Economics", True),
+        (DegreeLevel.BACHELOR, "I hold MA in Economics", False),
+        (DegreeLevel.MASTER, "BA, MA", True),
+        (DegreeLevel.BACHELOR, "BA, MA", False),
+        # 额外英语专业名称/带点缩写召回（P3 召回缺口）
+        (DegreeLevel.MASTER, "Master of Teaching", True),
+        (DegreeLevel.BACHELOR, "Master of Teaching", False),
+        (DegreeLevel.MASTER, "Master of Computing", True),
+        (DegreeLevel.MASTER, "Master of Information Systems", True),
+        (DegreeLevel.MASTER, "Master of Cybersecurity", True),
+        (DegreeLevel.MASTER, "Master of Artificial Intelligence", True),
+        (DegreeLevel.MASTER, "MS. Computer Science", True),
+        (DegreeLevel.BACHELOR, "MS. Computer Science", False),
+        (DegreeLevel.BACHELOR, "BS. Computer Science", True),
+        (DegreeLevel.MASTER, "BS. Computer Science", False),
+        # 敬称/非学历语境仍不得误命中
+        (DegreeLevel.MASTER, "Ms. Zhang's contact", False),
+        (DegreeLevel.MASTER, "MS Office specialist", False),
+    ]
+    for degree, quote, expected in cases:
+        assert _degree_quote_matches(degree, quote) is expected, (degree, quote)
+
+
+def _raw_degree_profile(claimed: str, quote: str) -> dict[str, Any]:
+    return {
+        "name": "候选人",
+        "degree_level": claimed,
+        "degree_quote": quote,
+        "major": "",
+        "major_quote": "",
+        "years_of_experience": None,
+        "years_quote": "",
+        "skills": {"hard": [], "soft": []},
+        "skills_quote": "",
+        "certificates": [],
+        "publications": [],
+        "patents": [],
+        "open_source": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("claimed", "quote", "expected_degree", "expected_unverified"),
+    [
+        ("本科", "BS Computer Science, Boston MA", DegreeLevel.BACHELOR, []),
+        ("硕士", "BS Computer Science, Boston MA", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", "BS Computer Science, Boston, ma", DegreeLevel.BACHELOR, []),
+        ("硕士", "BS Computer Science, Boston, ma", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", "BS Computer Science, boston, ma", DegreeLevel.BACHELOR, []),
+        ("硕士", "BS Computer Science, boston, ma", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("硕士", "MA in Economics", DegreeLevel.MASTER, []),
+        ("本科", "MA in Economics", DegreeLevel.UNKNOWN, ["degree_level"]),
+    ],
+)
+def test_build_verified_profile_us_state_ma_never_fail_open(
+    claimed: str,
+    quote: str,
+    expected_degree: DegreeLevel,
+    expected_unverified: list[str],
+) -> None:
+    """profile 级一致性：州名 MA 不得把本科引文降 unknown，也不得让硕士声称 fail-open。"""
+    from app.skills import scenario1 as s1
+
+    text = f"教育背景\n{quote}\n"
+    profile, unverified, rejected = s1._build_verified_profile(
+        _raw_degree_profile(claimed, quote), text, "doc-us-state-ma", "mock", []
+    )
+    assert profile.degree_level == expected_degree
+    assert unverified == expected_unverified
+    assert bool(profile.education) is (expected_degree != DegreeLevel.UNKNOWN)
+
+
 async def test_extract_profile_accepts_english_msc_degree_quote(bundle):
     """P1-1：LLM 输出 degree_level=硕士 + 英文 MSc 引文时不被强制降为 unknown。"""
     resume_text = (
