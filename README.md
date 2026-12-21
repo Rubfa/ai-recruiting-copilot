@@ -36,7 +36,7 @@
 | M0 地基（契约 / 双图 / Skill manifest / Mock 演示 / 金标 / DB schema / 配置缓存 L1+L3） | **M0-A 已签收**（35/35 条 P0 通过；见 `docs/reviews/m0-review-002-recheck.md`） |
 | M1（场景一后端闭环：解析器 / 真实 LLM Provider / Milvus+MinIO / FastAPI） | **已签收**（`m1-accepted` → `dc7c445`；见 `docs/reviews/m1-review-003.md`、`docs/reviews/m1-signoff-001.md`；真实 LLM/Redis/Milvus/MinIO 独立探针仍按签收记录列未验收） |
 | M2（场景二后端闭环：人设 E 方案 / InterviewGraph / 面试服务与 SSE / CLI） | **已签收**（`m2-accepted` → `9b33759`；代码基线 `m2-candidate-3` → `8b8166a`；依据 `docs/reviews/m2-review-003.md` + `docs/reviews/m2-signoff-001.md`；P0 36/36、全量 471 tests、冻结变异 16/16 KILLED；真实 LLM/外部服务独立验收仍为未验收） |
-| M3–M5（前端 / 评测与飞书 / 交付收口） | **M3 已内部签收（`m3-accepted` → 签收文档提交；原基线 `m3-candidate-2` → `56201d2`；P0 38/38；RAG 与 fresh-eval 修复已复评通过，当前代码基线 `8e1d3be`；待用户验收）；M4–M5 未开始**；性能 v2 A2（异步 `screening_jobs` 队列 + 202 契约 + 状态矩阵 + 取消/恢复/关停 + 前端排队/阶段/生成中）为候选实现，见 [A2 runbook](docs/reviews/perf-v2-a2-runbook-001.md)，尚未合并 main、真实 `.env` 验收未执行 |
+| M3–M5（前端 / 评测与飞书 / 交付收口） | **M3 已内部签收（`m3-accepted` → 签收文档提交；原基线 `m3-candidate-2` → `56201d2`；P0 38/38；RAG 与 fresh-eval 修复已复评通过，当前代码基线 `8e1d3be`；待用户验收）；M4–M5 未开始**；性能 v2 A2（异步 `screening_jobs` 队列 + 202 契约 + 状态矩阵 + 取消/恢复/关停 + 前端排队/阶段/生成中）已签收（`perf-v2-a2-accepted`；代码基线 `7a77f80`，自动化复评 [review-002](docs/reviews/perf-v2-a2-review-002.md) 通过 P0=0/P1=0，真实 `.env` 取消→重试→报告链路见 [真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md) 与 [复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)（通过 P0=0/P1=0/P2=4），签收边界见 [A2 签收记录](docs/reviews/perf-v2-a2-signoff-001.md)；**尚未合并 main，待用户明确确认**；阶段 1 多样本 SLO、多 worker/重启恢复、真实浏览器、MinIO/BGE-M3/Milvus 真实链路未验收；A3/B 未开始 |
 | 里程碑 | M0 → M5（2026-12-19 → 12-21，12-22 缓冲），见 [里程碑](#里程碑) |
 
 ---
