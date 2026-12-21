@@ -828,6 +828,54 @@ def test_build_verified_profile_us_state_ma_never_fail_open(
     assert bool(profile.education) is (expected_degree != DegreeLevel.UNKNOWN)
 
 
+_BACHELOR_MA_SEPARATOR_QUOTES = (
+    "Bachelor of Science; MA",
+    "Bachelor of Science / MA",
+    "Bachelor of Science (MA)",
+    "Bachelor of Science - MA",
+    "Bachelor of Science — MA",
+    "Bachelor of Science. MA",
+    "BS Computer Science (MA)",
+)
+
+
+def test_degree_quote_matches_generic_separator_state_ma():
+    """候选-5：分号/斜杠/圆括号/连字符/破折号/句点后的州名 MA 统一按州名剥离，不得 fail-open。"""
+    for quote in _BACHELOR_MA_SEPARATOR_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+    # 学位语境与双学位并列仍保留 MA 的硕士语义，不回归
+    for quote in (
+        "MA Linguistics",
+        "MA in Economics",
+        "MA Digital Media",
+        "BA, MA",
+        "MA, Boston, MA",
+    ):
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "BA, MA") is False
+
+
+@pytest.mark.parametrize("quote", _BACHELOR_MA_SEPARATOR_QUOTES)
+def test_build_verified_profile_generic_separator_state_ma(quote: str) -> None:
+    """候选-5 profile 级：通用分隔符州名 MA 在硕士声称下必须 fail-closed，本科声称保持命中。"""
+    from app.skills import scenario1 as s1
+
+    text = f"教育背景\n{quote}\n"
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("本科", quote), text, "doc-us-state-ma-sep", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.BACHELOR
+    assert unverified == []
+    assert bool(profile.education) is True
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), text, "doc-us-state-ma-sep", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.UNKNOWN
+    assert unverified == ["degree_level"]
+    assert bool(profile.education) is False
+
+
 async def test_extract_profile_accepts_english_msc_degree_quote(bundle):
     """P1-1：LLM 输出 degree_level=硕士 + 英文 MSc 引文时不被强制降为 unknown。"""
     resume_text = (

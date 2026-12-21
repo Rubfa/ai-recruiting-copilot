@@ -355,12 +355,24 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 
 
 # 美式简历里州名缩写 MA（马萨诸塞州）不是学位 MA：常见写法包括 "Boston, MA"、"Cambridge, MA 02139"、
-# "Boston, ma"、"boston ma"、"Boston,ma"、"Bachelor of Science, MA"、裸 ", MA"（逗号可带/不带空格、
-# 多逗号、大小写不敏感）；学位语境（"MA in Economics"、"I hold MA"、两学位并列 "BA, MA"）不得误剔除。
-# 逗号形态单独匹配：即使前面是学位/字段词（Science/Computer Science 等）或无前置词，`MA` 也优先按州名
-# 剥离；只有前词是学位缩写（双学位并列 "BA, MA"/"B.S., MA"）时保留 MA 学位语义。
-_US_STATE_MA_COMMA_RE = re.compile(
-    r"(?:(?P<before>[A-Za-z][A-Za-z.]*)[ \t]*)?(?P<sep>(?:,[ \t]*)+)(?P<state>ma\b)",
+# "Boston, ma"、"boston ma"、"Boston,ma"、"Bachelor of Science, MA"、裸 ", MA"；以及分号、斜杠、圆括号、
+# 连字符/破折号、句点后的 MA（"Bachelor of Science; MA"、"Bachelor of Science / MA"、
+# "Bachelor of Science (MA)"、"Bachelor of Science - MA"、"Bachelor of Science — MA"、
+# "Bachelor of Science. MA"）。逗号可带/不带空格、可多逗号、大小写不敏感；
+# 学位语境（"MA in Economics"、"I hold MA"、两学位并列 "BA, MA"）不得误剔除。
+# 通用分隔符形态单独匹配：即使前面是学位/字段词（Science/Computer Science 等）或无前置词，`MA` 也优先
+# 按州名剥离；只有前词是学位缩写（双学位并列 "BA, MA"/"B.S., MA"）时保留 MA 学位语义。
+_US_STATE_MA_SEP_RE = re.compile(
+    r"(?:(?P<before>[A-Za-z][A-Za-z.]*)[ \t]*)?"
+    r"(?P<sep>[ \t]*(?:"
+    r"(?:,[ \t]*)+"
+    r"|;[ \t]*"
+    r"|/[ \t]*"
+    r"|\([ \t]*"
+    r"|[ \t]+[-–—][ \t]*"
+    r"|\.[ \t]+"
+    r"))"
+    r"(?P<state>ma\b)(?P<close>[ \t]*\))?",
     re.IGNORECASE,
 )
 # 前词为这些独立学位缩写时，`<缩写>, MA` 视为双学位并列（MA 为学位，不按州名剔除）。
@@ -401,18 +413,18 @@ def _normalize_degree_token(token: str | None) -> str:
 
 
 def _strip_us_state_ma(quote: str) -> str:
-    """剔除美式州名缩写 MA（马萨诸塞州），保留城市名；学位语境下的 MA 不剔除。"""
+    """剔除美式州名缩写 MA（马萨诸塞州），保留城市/前置词；学位语境下的 MA 不剔除。"""
 
-    def _replace_comma(m: re.Match[str]) -> str:
+    def _replace_sep(m: re.Match[str]) -> str:
         before = m.group("before")
         if _normalize_degree_token(before) in _US_STATE_MA_DOUBLE_DEGREE_BEFORE:
             return m.group(0)
         if _US_STATE_MA_AFTER.match(quote[m.end():]):
             return m.group(0)
-        # 剥离逗号（含多逗号）与 MA，仅保留前置词本身；裸 ", MA" 剥离为空串。
+        # 剥离通用分隔符（逗号/分号/斜杠/圆括号/连字符/句点）与 MA，仅保留前置词；裸分隔符+MA 剥离为空串。
         return before or ""
 
-    stripped = _US_STATE_MA_COMMA_RE.sub(_replace_comma, quote)
+    stripped = _US_STATE_MA_SEP_RE.sub(_replace_sep, quote)
 
     def _replace_space(m: re.Match[str]) -> str:
         city = m.group("city")
