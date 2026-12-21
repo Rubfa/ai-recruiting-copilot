@@ -9,7 +9,7 @@
 1. 进入 A1 分支（worktree 或已切到 `feature/perf-v2-a1`）：
 
 ```powershell
-cd D:\PythonProject\AI_ meeting      # 或你的 feature/perf-v2-a1 worktree
+Set-Location "D:\PythonProject\AI_ meeting"   # 或 worktree：Set-Location "D:\PythonProject\AI_meeting_perf_v2_a1"
 git status --short                     # 期望：无未提交改动
 ```
 
@@ -33,7 +33,7 @@ $env:LOCAL_OBJECT_DIR = "data/_a1_real_20261221/objects"
 ## 1. 启动服务（网页真实端到端）
 
 ```powershell
-D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --timeout-graceful-shutdown 75
+& "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --timeout-graceful-shutdown 75
 ```
 
 - 另开终端访问 `http://127.0.0.1:8001`（不要触碰/重启现有 8000 服务）。
@@ -61,7 +61,7 @@ Invoke-RestMethod "http://127.0.0.1:8001/api/screenings/$app" | ConvertTo-Json -
 筛选完成（进入 `awaiting_hr`）后，用 A1 的只读指标模块查看每个 skill 的耗时/tokens/截断情况：
 
 ```powershell
-D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe -c "from app.services.metrics import load_skill_metrics; import json; m=load_skill_metrics('data/_a1_real_20261221/recruit.sqlite', application_id='<申请编号>'); print(json.dumps(m['by_skill'], ensure_ascii=False, indent=2))"
+& "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" -c "from app.services.metrics import load_skill_metrics; import json; m=load_skill_metrics('data/_a1_real_20261221/recruit.sqlite', application_id='<申请编号>'); print(json.dumps(m['by_skill'], ensure_ascii=False, indent=2))"
 ```
 
 （更保险：把 `by_skill` 输出给验收人看即可；不要输出 `entries` 中的 quote/简历字段；该模块本身不读取简历原文。）
@@ -76,7 +76,15 @@ D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe -c "from app.services.metr
 额外（当前只读 SQL 也可核对，**只看元数据列**）：
 
 ```powershell
-D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe -c "import sqlite3,json; c=sqlite3.connect('data/_a1_real_20261221/recruit.sqlite'); rows=c.execute(\"select node, json_extract(output_json,'$.skills') from step_runs where application_id='<申请编号>' order by created_at\").fetchall(); print([(n, [(s.get('skill'), s.get('max_tokens'), s.get('finish_reason'), s.get('truncated'), s.get('model')) for s in json.loads(v or '[]')]) for n,v in rows])"
+@'
+import sqlite3, json
+c = sqlite3.connect("data/_a1_real_20261221/recruit.sqlite")
+rows = c.execute(
+    "select node, json_extract(output_json,'$.skills') from step_runs where application_id=? order by created_at",
+    ("<申请编号>",),
+).fetchall()
+print([(n, [(s.get("skill"), s.get("max_tokens"), s.get("finish_reason"), s.get("truncated"), s.get("model")) for s in json.loads(v or "[]")]) for n, v in rows])
+'@ | & "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" -
 ```
 
 验收标准：
@@ -95,7 +103,7 @@ Copy-Item config data\_a1_real_20261221\config_bad -Recurse -Force
 # （或用 PowerShell 的 -replace 完成），然后：
 $env:LLM_MODE = "mock"   # 本步不调用真实 LLM
 $env:REDIS_URL = ""
-D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe scripts\config_sync.py --root data\_a1_real_20261221\config_bad --db data\_a1_real_20261221\bad.sqlite --json
+& "D:\PythonProject\AI_ meeting\.venv\Scripts\python.exe" scripts\config_sync.py --root data\_a1_real_20261221\config_bad --db data\_a1_real_20261221\bad.sqlite --json
 # 期望：退出码 1，JSON ok=false，error 含 resume_extract 与 manifest；bad.sqlite 未被创建/写入
 ```
 
