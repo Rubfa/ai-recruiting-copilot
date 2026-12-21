@@ -1,0 +1,286 @@
+# HR 原简历查看功能 · 设计方案、逻辑框架与评审复核标准（plan-001）
+
+- 文档日期：2026-12-21
+- 代码分支：`feature/hr-resume-viewer`（commit `714083b`，已推送 origin，**未合并 main**）
+- 触发来源：用户 m01436（匹配报告页只展示证据引用片段，HR 判断依据不足，希望界面能看到完整原简历）
+- 结论口径：本文档只使用 `通过` / `未通过` / `变更请求` / `非阻塞发现` / `未验收` 五词；无直接证据的项一律 `未验收`。
+- 冻结边界：不改变 `MatchReport` / `evidence_spans` / 评分与证据校验链路；不新增数据库表与对象存储对象；不引入新依赖；`hr_gate` 等图结构不动。
+
+---
+
+## 1. 背景与目标
+
+### 1.1 问题
+
+匹配报告页（`ReportDetailView.vue`）当前只展示每个维度/门槛的**单条证据引用**（`span.quote` 片段 + 字符区间 + 证据编号）；证据抽屉内也明确提示“页面仅展示引用片段，不加载完整简历全文”。HR 仅凭这一小段片段无法核对上下文（例如技能是否真在项目中使用、职责与时间线、经历归属），判断成本高且容易误判。
+
+### 1.2 目标
+
+1. HR 在匹配报告页可以查看**完整原简历**：解析后的全文（与评分/证据回验同一来源），以及上传的**原始文件**（PDF/Word/Markdown/TXT）。
+2. 从任一条证据引用可以**一键跳转到全文并高亮、滚动定位**该片段，保持“证据 → 原文”的可核对链路。
+3. 保持只读、最小暴露：只开放页面所需白名单字段，不暴露对象存储内部 key/路径；不改变任何业务写入路径。
+4. 不破坏既有契约：新增接口是 additive；不改已有 `/api/screenings/{id}/report` 结构。
+
+### 1.3 非目标（本期明确不做）
+
+- 不做在线编辑/批注/简历修正；
+- 不做全文搜索、关键词定位、OCR 重解析（PDF 扫版仍依赖既有解析器，不保证可解析）；
+- 不做登录/权限系统（当前应用为本地同源单用户工具，无 auth 层；权限边界见 §6 风险）；
+- 不把完整简历写入数据库或写入日志；
+- 不改变 `evidence_spans` 的校验、评分、总分、门禁逻辑。
+
+---
+
+## 2. 整体逻辑框架
+
+### 2.1 数据真源（不新增存储）
+
+| 数据 | 来源 | 说明 |
+| --- | --- | --- |
+| 简历文档元信息 | `documents` 表（`app/core/db.py:160` 起） | `doc_id` / `kind` / `filename` / `sha256` / `parser` / `parse_status` / `page_count` / `markdown_ref` / `job_id` 等 |
+| 完整解析文本 | 对象存储 `markdown_ref` | 即 `POST /api/resumes` 时 `persist_parsed_document` 写入的 `parsed/{doc_id}.md`；`POST /api/screenings` 读取的是同一个对象（`app/api/app.py:1056` 附近），因此**全文与评分依据同源** |
+| 原始上传文件 | 对象存储 `raw/{doc_id}/{sha256}` | 上传链路 `persist_parsed_document(..., raw_bytes=raw)` 写入；key 规则与写入口一致 |
+| 报告→简历的关联 | `report.resume_doc_id` | 现有 `MatchReport` 字段；前端已有该字段回显 |
+
+不新增表、不新增对象、不做数据迁移；所有读操作走既有 `store.get_document` 与 `object_store.get/exists`。
+
+### 2.2 分层框架
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│ 前端（web/src/views/ReportDetailView.vue）                          │
+│                                                                     │
+│  入口 A：报告头部「查看原简历」按钮（不强制高亮）                    │
+│  入口 B：证据抽屉「查看完整原简历（定位到此处）」（带 EvidenceSpan）  │
+│        │                                                             │
+│        ▼                                                             │
+│  openResume(span?) ──> GET /api/resumes/{doc_id}/content             │
+│        │                      │                                      │
+│        │  高亮计算 resolveHighlightRange(text, span)                │
+│        │   1) 校验 span.char_start/char_end 为整数且 0<=start<end<=N │
+│        │   2) 否则回退 span.quote 在全文中的首次出现位置              │
+│        │   3) 都不满足 → 仅展示全文、不高亮                          │
+│        ▼                                                             │
+│  el-drawer「原简历 · 文件名」                                          │
+│   ├─ 元信息行：doc_id / 解析器·状态·页数 / 「打开·下载原始文件」      │
+│   ├─ 加载中 / 失败提示（role=alert）                                  │
+│   └─ <pre> 全文：分段渲染，高亮段 <mark class="resume-highlight">     │
+│        加载完成后 nextTick + scrollIntoView 定位到高亮片段           │
+│        │                                                             │
+│        └─ 「打开 / 下载原始文件」= 系统原生 GET /api/resumes/{id}/file │
+│             （新标签页；PDF inline 预览，其余 attachment 下载）        │
+└─────────────────────────────────────────────────────────────────────┘
+                              │ 同源 /api（无 CORS）
+┌─────────────────────────────────────────────────────────────────────┐
+│ 后端（app/api/app.py，FastAPI，create_app 内注册）                   │
+│                                                                     │
+│  GET /api/resumes/{doc_id}/content   (app/api/app.py:999)           │
+│    store.get_document(doc_id)                                        │
+│      ├─ 不存在 / kind != resume → 404 RESUME_NOT_FOUND               │
+│      ├─ markdown_ref 为空 → 422 RESUME_CONTENT_UNAVAILABLE           │
+│      ├─ obj_store.get(markdown_ref).decode("utf-8")                  │
+│      │    失败（ObjectStoreError/OSError/UnicodeDecodeError）         │
+│      │    → 422 RESUME_CONTENT_UNAVAILABLE                           │
+│      └─ raw_available = bool(sha) and obj_store.exists(raw/{id}/{sha})│
+│    返回 _ok({"document": 白名单7字段, "text": 全文, "raw_available"})  │
+│                                                                     │
+│  GET /api/resumes/{doc_id}/file      (app/api/app.py:1029)           │
+│    store.get_document(doc_id) → 不存在/非 resume → 404               │
+│    obj_store.get(raw/{doc_id}/{sha}) → 失败 → 404 RESUME_FILE_NOT_FOUND│
+│    suffix = filename 后缀（小写）                                     │
+│    media_type = 白名单映射，未知 → application/octet-stream           │
+│    disposition = inline 仅 .pdf；其余 attachment                      │
+│    headers: Content-Disposition（ASCII 回退 + RFC 5987 UTF-8）、      │
+│             X-Content-Type-Options: nosniff、Cache-Control: no-store  │
+│    返回原始字节（Response）                                           │
+│                                                                     │
+│  复用既有错误信封：ApiError → {"ok": false, "error": {code,message}, │
+│  "trace_id"}；成功信封由 _ok(request, data) 统一生成                  │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.3 关键时序
+
+1. 用户打开匹配报告页：`GET /api/screenings/{id}/report`（既有），拿到 `report.resume_doc_id` 与各维度 `span`（`evidence_id` / `doc_id` / `char_start` / `char_end` / `quote`）。
+2. 点击「查看原简历」：以 `report.resume_doc_id` 调 `content` 接口 → 全文渲染，不高亮。
+3. 点击证据抽屉「查看完整原简历（定位到此处）」：以 `span.doc_id || report.resume_doc_id` 调 `content`；若同一 `doc_id` 已加载且非加载中，**不重复请求**，仅重算高亮并滚动；若仍在加载，记入 `pendingResumeSpan`，加载完成后补应用高亮。
+4. 点击「打开 / 下载原始文件」：浏览器原生导航到 `/api/resumes/{id}/file`（新标签），不经过前端 fetch，不占内存二次拷贝。
+5. 所有接口均为只读：无数据库写入、无 outbox、无 step_runs、无审计副作用。
+
+### 2.4 前端状态机（原简历抽屉）
+
+| 状态 | 触发 | 展示 |
+| --- | --- | --- |
+| closed | 初始 / 关闭抽屉 | 无 |
+| loading | 打开且需请求 | `正在加载原简历…`（`data-testid="resume-loading"`） |
+| loaded | `content` 返回且 `seq === resumeRequestSeq` | 元信息 + 全文（高亮可选）+ 原始文件链接或“原始文件不可用，仅展示解析文本” |
+| error | 请求抛错（404/422/网络）且 `seq === resumeRequestSeq` | `role="alert"` 错误文案（`resume-error`，复用 `errorMessage()` 统一映射） |
+
+并发/竞态规则：
+- `resumeRequestSeq` 递增，过期响应丢弃，避免快速连点不同 `doc_id` 时旧响应覆盖新响应；
+- 相同 `doc_id` 已加载时切证据只重算高亮，不发请求；
+- 不同 `doc_id` 切换时先清空旧正文和原始链接状态（避免标题/链接与正文错配）。
+
+---
+
+## 3. 接口契约
+
+### 3.1 `GET /api/resumes/{doc_id}/content`（`app/api/app.py:999`）
+
+成功 `200`：
+
+```json
+{
+  "ok": true,
+  "data": {
+    "document": {
+      "doc_id": "resume-…", "kind": "resume", "filename": "…",
+      "parser": "…", "parse_status": "parsed", "page_count": 2, "sha256": "…"
+    },
+    "text": "解析后的完整 Markdown/纯文本",
+    "raw_available": true
+  },
+  "trace_id": "…"
+}
+```
+
+| 情形 | HTTP | code |
+| --- | --- | --- |
+| `doc_id` 不存在，或文档 `kind` 为 `jd` 等非 `resume` | 404 | `RESUME_NOT_FOUND` |
+| `markdown_ref` 为空 | 422 | `RESUME_CONTENT_UNAVAILABLE` |
+| 解析文本对象缺失/不可读/非 UTF-8 | 422 | `RESUME_CONTENT_UNAVAILABLE` |
+
+契约断言：响应不含 `markdown_ref`、`minio_key` 等对象存储内部 key/路径；`document` 仅白名单 7 字段；原始文件缺失时仍 `200` 且 `raw_available=false`（降级为仅展示解析文本）。
+
+### 3.2 `GET /api/resumes/{doc_id}/file`（`app/api/app.py:1029`）
+
+| 情形 | HTTP | 行为 |
+| --- | --- | --- |
+| `doc_id` 不存在 / 非 `resume` | 404 | 统一 JSON 错误信封 `RESUME_NOT_FOUND` |
+| 原始对象不存在 / 不可读 | 404 | `RESUME_FILE_NOT_FOUND` |
+| `.pdf` | 200 | `application/pdf`，`Content-Disposition: inline; …` |
+| `.docx` | 200 | `application/vnd.openxmlformats-officedocument.wordprocessingml.document`，`attachment` |
+| `.md` / `.markdown` | 200 | `text/markdown; charset=utf-8`，`attachment` |
+| `.txt` | 200 | `text/plain; charset=utf-8`，`attachment` |
+| 其他后缀（历史/异常数据） | 200 | `application/octet-stream`，`attachment` |
+
+安全响应头：`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`。
+文件名编码：`_content_disposition`（`app/api/app.py:75` 附近）清洗控制字符（`ch >= " "`）与 `\ / : * ? " < > |`，截断 120 字符；ASCII 回退名把不可打印/非 ASCII/引号/反斜杠替换为 `_`；另带 `filename*=UTF-8''<percent-encoded>`（RFC 5987），防响应头注入并支持中文名正常下载。
+
+### 3.3 向后兼容
+
+- 未修改任何既有接口的请求/响应字段；`MatchReport` 不变（仅前端读取既有 `resume_doc_id`）；
+- 新增路由位于 `/api/*` 命名空间，不影响 SPA 静态回退与 `/api/*` 404 信封规则。
+
+---
+
+## 4. 实现落点
+
+| 文件 | 内容 | 行号（分支 `714083b`） |
+| --- | --- | --- |
+| `app/api/app.py` | 媒体类型表 `_RESUME_MEDIA_TYPES`、内联白名单 `_INLINE_RESUME_SUFFIXES`、`_content_disposition` | 61–83 |
+| `app/api/app.py` | `GET /api/resumes/{doc_id}/content` | 999–1027 |
+| `app/api/app.py` | `GET /api/resumes/{doc_id}/file` | 1029–1050 |
+| `web/src/api/types.ts` | `ResumeContentData` / `ResumeContentDocument` 类型 | — |
+| `web/src/api/index.ts` | `getResumeContent()`、`resumeFileUrl()` | 77 起 |
+| `web/src/views/ReportDetailView.vue` | 原简历抽屉状态 + 高亮分段 + `resolveHighlightRange` + `openResume` | 131–180、455–530 |
+| `web/src/views/ReportDetailView.vue` | 头部「查看原简历」按钮 | 950–965 |
+| `web/src/views/ReportDetailView.vue` | 证据抽屉「查看完整原简历（定位到此处）」 | 1481–1496 |
+| `web/src/views/ReportDetailView.vue` | 原简历抽屉模板与样式 | 1518–1565 及样式段 |
+| `tests/test_m3_resume_viewer.py` | 6 项 API 契约测试 | 90 / 115 / 135 / 149 / 180 / 200 |
+| `README.md` | 路由表 2 行 + M3 新功能说明 + 全量计数 738 | — |
+
+---
+
+## 5. 安全与隐私边界
+
+1. **只读**：两个接口都无写入路径；不调用 LLM、不触发解析、不写 outbox/step_runs。
+2. **类型隔离**：只允许 `kind=resume`；JD 等文档一律 `404 RESUME_NOT_FOUND`，不能借接口读 JD 文档。
+3. **不泄露内部路径**：`content` 的 `document` 是白名单字段；错误消息不回显对象存储 key、绝对路径或堆栈（走 `ApiError` → 统一信封）。
+4. **存储型 XSS 防护**：非 PDF 一律 `attachment` + `nosniff`；PDF 允许 `inline` 是浏览器 PDF 查看器渲染语义；前端正文用 Vue 文本插值 + `<pre>` 渲染，不使用 `v-html`，证据片段文字不会当 HTML 执行。
+5. **响应头注入防护**：文件名清洗控制字符/引号/反斜杠后分别写入 ASCII 回退与 RFC 5987 参数。
+6. **缓存**：`Cache-Control: no-store`，简历原文不落浏览器缓存。
+7. **PII**：简历原文只返回给发起请求的本地同源页面；不写日志、不写数据库、不提交仓库；测试全部使用合成文本，不含真实简历。
+8. **已知边界（风险）**：应用当前无鉴权/多租户隔离，任何能访问本机端口的人都能调用接口读取 `doc_id` 对应的简历原文；这是既有本地工具的整体安全模型（与既有 `/api/screenings/{id}/report` 暴露证据片段、本地上传一致），若未来部署为多用户服务，需在 auth 层之后追加资源级权限校验（本期未做）。
+
+---
+
+## 6. 评审与复核标准（门禁）
+
+### 6.1 分级定义
+
+- **P0（阻塞）**：违反契约/安全红线、数据错配、接口不可用、既有功能回归——任一 P0 存在即 `变更请求`，不得合并/签收。
+- **P1（重要）**：用户在核心路径上的明显体验缺陷、错误处理缺失、可复现的竞态/一致性问题——原则上合并前修复，否则需用户明确接受并记录。
+- **P2（一般）**：文案、样式细节、可维护性建议、非核心边界——记录即可，不阻塞。
+
+### 6.2 必查项与可验收断言
+
+| 编号 | 检查项 | 分级 | 可验收断言 / 验证方式 |
+| --- | --- | --- | --- |
+| A1 | 全文接口返回解析全文与白名单元信息 | P0 | 上传合成简历 → 调 `content` → `data.text` 等于对象存储 `markdown_ref` 解码文本；`data.document` 键集合恰为 7 个白名单键，不含 `markdown_ref`/`minio_key`/`job_id`；`raw_available=true`（`test_resume_content_returns_full_text_and_whitelisted_document`） |
+| A2 | 原文件接口返回原始字节与安全响应头 | P0 | 调 `file` → 响应体等于上传原始字节（含 PDF `%PDF-` 魔数）；`Content-Disposition` 为 `inline`（PDF）/`attachment`（其他），含 ASCII 回退名与 RFC 5987 `filename*`；`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`；`Content-Type` 与白名单映射一致（`test_resume_file_returns_raw_bytes_with_security_headers`） |
+| A3 | 非简历/不存在一律 404，失败关闭 | P0 | 未知 `doc_id` → 404 `RESUME_NOT_FOUND`；`kind=jd` 文档 → 404；解析文本对象被删除 → 422 `RESUME_CONTENT_UNAVAILABLE`；原始对象被删除 → `file` 404 `RESUME_FILE_NOT_FOUND` 且 `content.raw_available=false`（`test_resume_missing_or_non_resume_returns_404_and_missing_objects_fail_closed`、`test_resume_raw_available_false_when_raw_object_missing`） |
+| A4 | 响应头注入防护 | P0 | 文件名含 `\r\n`、`"`、`\`、`/`、`:`、`*`、`?`、`<`、`>`、`|`、非 ASCII 时：`Content-Disposition` 单行无 CR/LF；ASCII 回退名只含安全字符；中文经 `filename*` 正确编码（`test_content_disposition_strips_header_injection_and_control_chars`） |
+| A5 | 报告→原简历链路可用 | P0 | 创建筛选 → 取报告 `resume_doc_id` → 调 `content` 返回同一简历全文（`test_match_report_resume_doc_id_can_open_original_resume`） |
+| A6 | 前端入口与抽屉 | P0（人工走查后） | 打开报告页：头部有「查看原简历」；打开证据抽屉：有「查看完整原简历（定位到此处）」；点击后抽屉标题含文件名、正文为全文、`<mark>` 高亮命中该片段并滚动可见；证据抽屉文案已更新为可查看完整原简历；原文含 `<script>` 等字符按文本原样显示而非执行（走查清单，**未验收**） |
+| A7 | 高亮定位正确性 | P1 | `char_start/char_end` 合法时严格按偏移高亮；偏移越界/非整数/`start>=end` 时回退 `quote` 首次匹配；都不满足时不高亮、不报错；加载中再次点击证据，加载完成后仍高亮最新目标（`pendingResumeSpan`）。后端单测覆盖偏移口径，前端逻辑未做自动化单测，需人工走查（**未验收**部分） |
+| A8 | 竞态与重复请求 | P1 | 同一 `doc_id` 已加载时切换证据不重复请求；不同 `doc_id` 快速切换时旧响应不回写（`resumeRequestSeq` 守卫）；不同文档切换不会残留上一份文档的标题/原始文件链接（走查/代码评审，前端自动化未覆盖——**未验收**） |
+| A9 | 非 PDF 不得内联渲染 | P0 | `.md/.txt/.docx` 响应 `Content-Disposition` 以 `attachment` 开头；仅 `.pdf` 为 `inline`；`nosniff` 始终存在 |
+| A10 | 原始文件缺失时优雅降级 | P1 | `raw_available=false` 时前端不渲染原始文件链接，显示“原始文件不可用，仅展示解析文本”，全文仍正常展示 |
+| A11 | 缺失 `resume_doc_id` 的兜底 | P2 | 报告无 `resume_doc_id` 且证据无 `doc_id` 时：头部按钮不显示；强制调用 `openResume()` 弹 warning “当前报告缺少简历文档编号…”且不发请求 |
+| A12 | 无写入副作用 | P1 | 调 `content`/`file` 前后 `step_runs`、`outbox`、`decisions`、`screening_runs` 行数不变（可加断言或代码评审确认路由无写调用） |
+| A13 | 既有回归 | P0 | 定向 `tests/test_m3_resume_viewer.py tests/test_m1_api.py tests/test_m3_api_contract.py tests/test_m0_contract.py` 全绿；全量 `pytest` 全绿；`vue-tsc --noEmit` exit 0；`vite build` 成功；`scripts/check_docs_consistency.py` PASS |
+
+### 6.3 证据矩阵（本轮已取得的证据）
+
+| 规则来源 | 对应产物/代码区域 | 验证方式 | 实际观察结果 | 结论 |
+| --- | --- | --- | --- | --- |
+| 用户需求 m01436 | `app/api/app.py:999–1050`、`web/src/views/ReportDetailView.vue:131–180,455–530,950–965,1481–1565` | 代码评审 + 定向测试 + typecheck | 接口与两个入口、全文/高亮/原件链接已实现；定向测试 6 passed | 通过（自动化范围） |
+| §6.2 A1–A5 | `tests/test_m3_resume_viewer.py` | `pytest tests/test_m3_resume_viewer.py -q` | `6 passed in 2.83s` | 通过 |
+| §6.2 A13 回归 | worktree 全量 | `pytest -o addopts="" -q`（worktree） | `737 passed, 1 failed`；唯一失败为仓库卫生守卫命中我探针残留 `.tmp_pytest/probe.txt`；清理后 `tests/test_m0_contract.py -k "hygiene or readme or docs"` → `3 passed` | 通过（失败项已定位为非产品原因并复验） |
+| §6.2 A13 前端 | `web/` | `node node_modules/vue-tsc/bin/vue-tsc.js --noEmit -p tsconfig.json`；`vite build --outDir <隔离目录>` | `TYPECHECK_EXIT=0`；build 成功（3.19s） | 通过 |
+| §6.2 A13 文档 | `README.md`、`docs/` | `python scripts/check_docs_consistency.py` | `PASS: 6 份文档口径一致` | 通过 |
+| §6.2 A6–A8 | 浏览器实际渲染与交互 | 真实浏览器走查 | 未执行（本轮未启动浏览器/未对 dev server 做点击验证） | 未验收 |
+| §6.2 A12 | `content`/`file` 路由 | 代码评审 + 测试副作用检查 | 路由内仅读 `get_document`/`object_store.get/exists`，无写调用；测试前后计数断言未单独写 | 通过（代码评审）；自动化断言 未验收 |
+
+### 6.4 复核命令（复评方可直接重跑）
+
+```bash
+# 在分支 worktree（D:\PythonProject\AI_meeting_hr_resume_viewer）或合并后主仓库
+.venv\Scripts\python.exe -m pytest -o addopts="" -q tests/test_m3_resume_viewer.py tests/test_m1_api.py tests/test_m3_api_contract.py tests/test_m0_contract.py
+.venv\Scripts\python.exe -m pytest -o addopts="" -q
+.venv\Scripts\python.exe scripts/check_docs_consistency.py
+cd web && node .\node_modules\vue-tsc\bin\vue-tsc.js --noEmit -p tsconfig.json && node .\node_modules\vite\bin\vite.js build --outDir <仓库外或未跟踪目录> --emptyOutDir
+```
+
+复核前置条件：工作树干净（`git status --short` 无本功能之外改动）；pytest 临时目录可写（若 temp 不可用会报 `No usable temporary directory found`，需将 `TMP`/`TEMP` 指到可写目录）。
+
+### 6.5 人工走查清单（浏览器）
+
+1. 准备 1 份含技能/项目/教育/时间线（长度 > 2 屏）的合成简历（PDF 与 TXT/MD 各一份）上传并完成筛选；
+2. 打开对应匹配报告：头部出现「查看原简历」，点击后抽屉显示完整解析文本，标题为 `原简历 · <文件名>`，元信息行显示解析器/状态/页数；
+3. 打开任一维度或门槛的证据抽屉：文案提示可查看完整原简历；点击「查看完整原简历（定位到此处）」→ 抽屉打开、`<mark>` 高亮并滚动到可见区域；关闭后再从另一条证据进入，高亮切换正确；
+4. 点击「打开 / 下载原始文件」：PDF 在新标签内联预览；TXT/MD 触发下载且文件名正确（含中文文件名）；
+5. 故意删除对象存储中的原始文件后刷新：抽屉提示“原始文件不可用，仅展示解析文本”，全文仍展示；
+6. 检查浏览器 DevTools：`content` 响应不含对象存储 key；正文中若含 `<script>alert(1)</script>` 以纯文本显示，无弹窗；
+7. 快速连续点击不同报告（不同 `doc_id`）：抽屉内容与标题不串档。
+
+---
+
+## 7. 未验收项与已知限制
+
+| 项 | 状态 | 说明/补验路径 |
+| --- | --- | --- |
+| 浏览器真实 E2E 走查（A6、A7、A8、A11） | 未验收 | 合并前或合并后由复评人按 §6.5 走查；当前仅类型检查 + 构建 + API 契约测试 |
+| 真实 PDF 大文件/超长简历（>20MB 不适用；1–5MB 多页）渲染性能 | 未验收 | 解析全文为纯文本渲染，风险低；需真实文件抽查 |
+| 扫描版 PDF（无文本层）全文为空/极少 | 非阻塞发现 | 既有解析器限制；抽屉将展示解析出的少量文本，需产品口径确认是否提示“解析文本较少” |
+| `content`/`file` 接口鉴权 | 未验收（既有架构限制） | 本地无 auth；若部署多用户需在网关/auth 层补资源级授权 |
+| 缓存头/下载文件名在真实浏览器中的表现 | 未验收 | 由走查第 4 步覆盖 |
+| 合并 main 时与 `0fe7896` 的冲突处理 | 待办 | 合并前将分支 rebase/merge 到最新 main 并重跑 §6.4 |
+
+---
+
+## 8. 变更记录与流程
+
+- 2026-12-21：实现并提交 `714083b`（基于 `a24921a`）；按用户 2026-12-21 新增规则走独立分支，**未合并 main、未打 tag**；
+- 本文件：`docs/reviews/hr-resume-viewer-plan-001.md`（随分支提交，待用户确认后与功能一起合并）。
