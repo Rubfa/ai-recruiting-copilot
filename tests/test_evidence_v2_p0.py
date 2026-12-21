@@ -1306,6 +1306,196 @@ def test_candidate7_multi_ma_chain_direct_and_profile():
         assert unverified == [], (quote, unverified)
 
 
+# --------------------------------------------------------------------------- #
+# 候选-8：review-006 P1-A 年份/日期逗号 MA 召回 / P2-1 多 MA 链 / P2-2 the MA 组织语境 / P2-3 前导空格
+# --------------------------------------------------------------------------- #
+_CANDIDATE8_YEAR_COMMA_MA_QUOTES = (
+    "2018, MA Economics",
+    "2018, MA in Economics",
+    "2018, MA Linguistics",
+    "2018, MA Digital Media",
+    "2018, MA Computer Science",
+    "2018, MA Arts",
+    "2018 , MA Economics",
+    "2017 , MA Economics",
+    "Fall 2018, MA Economics",
+    "Sept 2018, MA Economics",
+    "2018-2020, MA Economics",
+    "(2018), MA Economics",
+)
+
+_CANDIDATE8_ADDRESS_FAIL_CLOSED_QUOTES = (
+    ("Boston, MA Economics", False),
+    ("Economics, MA", False),
+    ("Bachelor of Science, Boston, MA Arts and Sciences", True),
+    ("BS Computer Science, MA, MA", True),
+)
+
+_CANDIDATE8_P2_01_QUOTES = (
+    "2018. MA Economics",
+    "2018 / MA Economics",
+    "2018; MA Economics",
+    "Economics (MA)",
+    "Digital Media (MA)",
+    "Computer Science (MA)",
+)
+
+_CANDIDATE8_MULTI_MA_BACHELOR_QUOTES = (
+    "Bachelor of Science, MA/MA",
+    "Bachelor of Arts, MA/MA",
+)
+
+_CANDIDATE8_THE_MA_ORG_QUOTES = (
+    "the MA Department of Health",
+    "the MA Department of Revenue",
+    "the MA Office of the Attorney General",
+    "the MA Registry of Motor Vehicles",
+    "the MA Supreme Judicial Court",
+    "the MA Bay Transportation Authority",
+    "the MA Turnpike",
+)
+
+_CANDIDATE8_THE_MA_POSITIVE_QUOTES = (
+    "the MA",
+    "the MA in Economics",
+    "the MA Economics",
+    "the MA degree",
+    "the MA program",
+    "I hold an MA",
+    "awarded an MA",
+)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE8_YEAR_COMMA_MA_QUOTES)
+def test_candidate8_year_date_comma_ma_direct_and_profile(quote: str) -> None:
+    """P1-A：年份/日期逗号后的 MA 恢复硕士命中，直接匹配与 profile 两级一致。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for claimed, expected_degree, expected_unverified in (
+        ("硕士", DegreeLevel.MASTER, []),
+        ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+    ):
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-c8-year-comma", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+        assert bool(profile.education) is (expected_degree != DegreeLevel.UNKNOWN)
+
+
+@pytest.mark.parametrize(("quote", "bachelor_expected"), _CANDIDATE8_ADDRESS_FAIL_CLOSED_QUOTES)
+def test_candidate8_year_comma_ma_keeps_address_fail_closed(quote: str, bachelor_expected: bool) -> None:
+    """P1-A 防回归：年份/日期修复不得重新打开城市州名/地址/多 MA 链 fail-open。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is bachelor_expected, quote
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for claimed, expected_degree, expected_unverified in (
+        ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", DegreeLevel.BACHELOR if bachelor_expected else DegreeLevel.UNKNOWN, [] if bachelor_expected else ["degree_level"]),
+    ):
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-c8-address", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE8_P2_01_QUOTES)
+def test_candidate8_p201_recall_remains_master(quote: str) -> None:
+    """P1-A 联动：既有 P2-01 年份/分隔符/括号召回正例不得回退。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c8-p201", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.MASTER, quote
+    assert unverified == [], (quote, unverified)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE8_MULTI_MA_BACHELOR_QUOTES)
+def test_candidate8_multi_ma_chain_after_bachelor_only_bachelor(quote: str) -> None:
+    """P2-1：本科后的 `, MA/MA` 链剥离前置州名 MA 后不得被残留斜杠前缀抬成硕士。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for claimed, expected_degree, expected_unverified in (
+        ("本科", DegreeLevel.BACHELOR, []),
+        ("硕士", DegreeLevel.UNKNOWN, ["degree_level"]),
+    ):
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-c8-chain", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+    # 非链式紧贴斜杠本科双学位仍保持硕士命中（P1-1 正例不回归）。
+    assert _degree_quote_matches(DegreeLevel.MASTER, "Bachelor of Science/MA") is True
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "Bachelor of Science/MA") is False
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE8_THE_MA_ORG_QUOTES)
+def test_candidate8_the_ma_org_context_fails_closed(quote: str) -> None:
+    """P2-2：`the MA <组织/机构词>` 属州政府语境，直接匹配与 profile 均 fail-closed。"""
+    from app.skills import scenario1 as s1
+
+    for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+        assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c8-org", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.UNKNOWN, quote
+    assert unverified == ["degree_level"], (quote, unverified)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE8_THE_MA_POSITIVE_QUOTES)
+def test_candidate8_the_ma_degree_context_remains_master(quote: str) -> None:
+    """P2-2 防误伤：`the MA` 单例、`the MA in ...`、`the MA <领域词>` 冻结正例保持硕士。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for claimed, expected_degree, expected_unverified in (
+        ("硕士", DegreeLevel.MASTER, []),
+        ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+    ):
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-c8-the-good", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+
+
+def test_candidate8_p2c_leading_space_ma_economics_consistent() -> None:
+    """P2-3：纯空格前导 + 领域词的 ` MA Economics` 直接匹配与 profile 均统一为硕士。"""
+    from app.skills import scenario1 as s1
+
+    quote = " MA Economics"
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c8-p2c", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.MASTER, quote
+    assert unverified == [], (quote, unverified)
+    # 冻结边界不回退：换行/制表符前导仍不放行。
+    assert _degree_quote_matches(DegreeLevel.MASTER, "\nMA") is False
+    assert _degree_quote_matches(DegreeLevel.MASTER, "\tMA") is False
+
+
 def test_sanitize_schema_feedback_strips_quoted_values_pii_and_truncates():
     raw = (
         "work_experience.items.0.responsibilities: Input should be a valid list "
