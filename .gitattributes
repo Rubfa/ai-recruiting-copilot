@@ -3,3 +3,7 @@ tests/fixtures/golden/** -text
 # 证据 v2 代码资产（resume-template-v1 等）：按入库 blob 原样检出，禁止 core.autocrlf 改写换行，
 # 否则 manifest 冻结的 asset_sha256 会随平台/检出方式漂移。
 app/skills/assets/** -text
+
+# 人设资产（config/personas）：按入库 LF blob 原样检出，禁止 core.autocrlf 改写换行，
+# 否则 persona/manifest 内容哈希在全新克隆上漂移（PERSONA_TAMPERED）。
+config/personas/** -text
