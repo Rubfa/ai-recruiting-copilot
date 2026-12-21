@@ -54,9 +54,13 @@ class ResolvedLLMBudget:
     max_tokens: int | None = None
     timeout_seconds: float | None = None
     manifest_max_tokens: int | None = None
+    # 运行时 `llm.purposes.<purpose>.max_tokens` 的显式配置值（未配置为 None）
+    configured_max_tokens: int | None = None
 
     @property
     def max_tokens_source(self) -> str:
+        if self.configured_max_tokens is not None:
+            return "purpose_config"
         if self.manifest_max_tokens is not None:
             return "manifest"
         if self.max_tokens is not None:
@@ -133,6 +137,11 @@ def validate_llm_purposes(
     for purpose, entry in purposes.items():
         if not isinstance(purpose, str) or not purpose.strip():
             raise LLMConfigError(f"{prefix} 的 key 必须为非空字符串")
+        if purpose not in PURPOSE_SKILL_MAP:
+            raise LLMConfigError(
+                f"{prefix}.{purpose} 是未知 purpose（允许：{', '.join(sorted(PURPOSE_SKILL_MAP))}）；"
+                "已 fail-closed 拒绝，避免拼写错误静默不生效"
+            )
         if not isinstance(entry, Mapping):
             raise LLMConfigError(f"{prefix}.{purpose} 必须为 mapping")
         unknown = sorted(set(entry.keys()) - ALLOWED_PURPOSE_KEYS)
@@ -170,6 +179,11 @@ def resolve_llm_budget(
     entry: Mapping[str, Any] = {}
     if isinstance(purposes, Mapping):
         raw = purposes.get(purpose_key)
+        if raw is not None and purpose_key not in PURPOSE_SKILL_MAP:
+            raise LLMConfigError(
+                f"llm.purposes.{purpose_key} 是未知 purpose（允许：{', '.join(sorted(PURPOSE_SKILL_MAP))}）；"
+                "已 fail-closed 拒绝，避免拼写错误静默不生效"
+            )
         if isinstance(raw, Mapping):
             entry = raw
         elif raw is not None:
@@ -213,6 +227,7 @@ def resolve_llm_budget(
         max_tokens=effective_max,
         timeout_seconds=timeout,
         manifest_max_tokens=manifest_limit,
+        configured_max_tokens=runtime_max,
     )
 
 

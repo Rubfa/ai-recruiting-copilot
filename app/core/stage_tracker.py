@@ -3,7 +3,8 @@
 - 用途：在节点 / Skill 开始与结束时更新当前阶段，供 `GET /api/screenings/{app}` 与
   `/events` 在运行中读出；A2 的 `screening_jobs.stage/progress_json` 可复用同一上报口。
 - 默认 no-op：不在 `stage_scope` 内（单测直接调 handler、脚本等）时不记录任何内容。
-- 只记录阶段名、状态、时间戳，不写简历原文 / quote / PII；历史最多保留 40 条。
+- 只记录阶段名、状态、时间戳，不写简历原文 / quote / PII；单个 scope 历史最多保留 40 条，
+  进程内最多保留 256 个 scope（超限淘汰最旧已结束 scope，当前运行 scope 不淘汰）。
 - 进程内状态（单 uvicorn 进程约束与 run_guard 一致）；重启后由 A2 的 screening_jobs 恢复。
 """
 from __future__ import annotations
@@ -15,6 +16,8 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 _HISTORY_MAX = 40
+# 进程内最多保留的 scope 数（按应用/版本累计；避免长期运行时无界增长）
+_STAGES_MAX = 256
 
 _CURRENT_SCOPE: ContextVar[tuple[str, int] | None] = ContextVar("stage_current_scope", default=None)
 _LOCK = threading.Lock()
@@ -78,6 +81,32 @@ def stage_scope(scope_id: str, version: int = 0) -> Iterator[None]:
         _CURRENT_SCOPE.reset(token)
 
 
+def _evict_stages_locked(keep_key: tuple[str, int]) -> None:
+    """在持有 _LOCK 时淘汰最旧的已结束 scope；当前写入的 scope 永不淘汰。"""
+    if len(_STAGES) <= _STAGES_MAX:
+        return
+    finished = [
+        (key, str(entry.get("updated_at") or ""))
+        for key, entry in _STAGES.items()
+        if key != keep_key and entry.get("state") != "running"
+    ]
+    finished.sort(key=lambda item: item[1])
+    for key, _ in finished:
+        if len(_STAGES) <= _STAGES_MAX:
+            break
+        _STAGES.pop(key, None)
+    if len(_STAGES) > _STAGES_MAX:
+        # 全是 running（极端）：仍按最旧淘汰，但绝不淘汰当前写入的 scope
+        oldest = sorted(
+            ((key, str(entry.get("updated_at") or "")) for key, entry in _STAGES.items() if key != keep_key),
+            key=lambda item: item[1],
+        )
+        for key, _ in oldest:
+            if len(_STAGES) <= _STAGES_MAX:
+                break
+            _STAGES.pop(key, None)
+
+
 def report_stage(stage: str, *, phase: str = "start") -> None:
     """上报阶段事件；不在 stage_scope 内则 no-op。"""
     key = _CURRENT_SCOPE.get()
@@ -109,6 +138,8 @@ def report_stage(stage: str, *, phase: str = "start") -> None:
         history.append({"stage": stage_name, "phase": phase, "state": state, "at": now})
         if len(history) > _HISTORY_MAX:
             del history[: len(history) - _HISTORY_MAX]
+        if len(_STAGES) > _STAGES_MAX:
+            _evict_stages_locked(key)
 
 
 def get_stage(key: str, version: int = 0, *, include_history: bool = False) -> dict[str, Any] | None:

@@ -167,7 +167,12 @@ async def call_llm_json(
     except LLMProviderError as exc:
         call_record["error_code"] = exc.code
         call_record["truncated"] = bool(getattr(exc, "truncated", False))
-        if call_record["truncated"]:
+        # A1：失败路径保留已累计 usage（含修复/重试尝试），不伪造 0
+        call_record["tokens"] = int(getattr(exc, "tokens", 0) or 0)
+        call_record["prompt_tokens"] = getattr(exc, "prompt_tokens", None)
+        call_record["completion_tokens"] = getattr(exc, "completion_tokens", None)
+        call_record["finish_reason"] = str(getattr(exc, "finish_reason", "") or "")
+        if call_record["truncated"] and not call_record["finish_reason"]:
             call_record["finish_reason"] = "length"
         raise SkillExecutionError(
             exc.code,

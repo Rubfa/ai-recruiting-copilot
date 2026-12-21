@@ -30,7 +30,16 @@ class LLMProviderError(RuntimeError):
     """LLM 调用 / 输出解析失败。"""
 
     def __init__(
-        self, code: str, message: str, *, retryable: bool = False, truncated: bool = False
+        self,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        truncated: bool = False,
+        tokens: int = 0,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        finish_reason: str = "",
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -38,6 +47,11 @@ class LLMProviderError(RuntimeError):
         self.retryable = retryable
         # A1：finish_reason == "length" 的截断失败显式标记，供 SkillMeta/step_runs 记录 truncated=true
         self.truncated = bool(truncated)
+        # A1：失败时也保留已累计的 usage（含修复/重试尝试），供审计与成本统计
+        self.tokens = int(tokens or 0)
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.finish_reason = str(finish_reason or "")
 
 
 @dataclass
@@ -260,6 +274,10 @@ class OpenAICompatibleProvider:
 
         http_attempt = 0
         repair_used = 0
+        # A1：累计所有已返回响应（HTTP 重试 / 截断或 JSON 修复）的 usage，避免只记最后一次导致低估
+        accum_tokens = 0
+        accum_prompt_tokens: int | None = None
+        accum_completion_tokens: int | None = None
         while True:
             try:
                 (
@@ -280,7 +298,16 @@ class OpenAICompatibleProvider:
                 if exc.retryable and http_attempt < self.max_retries:
                     http_attempt += 1
                     continue
+                exc.tokens = accum_tokens
+                exc.prompt_tokens = accum_prompt_tokens
+                exc.completion_tokens = accum_completion_tokens
                 raise
+
+            accum_tokens += int(tokens or 0)
+            if prompt_tokens is not None:
+                accum_prompt_tokens = (accum_prompt_tokens or 0) + int(prompt_tokens)
+            if completion_tokens is not None:
+                accum_completion_tokens = (accum_completion_tokens or 0) + int(completion_tokens)
 
             err: LLMProviderError | None = None
             if finish_reason == "length":
@@ -312,17 +339,21 @@ class OpenAICompatibleProvider:
                 return LLMResponse(
                     content=content,
                     model=model_name,
-                    tokens=tokens,
+                    tokens=accum_tokens,
                     mode=self.mode,
                     repaired=repair_used > 0,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                    prompt_tokens=accum_prompt_tokens,
+                    completion_tokens=accum_completion_tokens,
                     finish_reason=finish_reason,
                     truncated=False,
                 )
 
             # 非 JSON / 缺字段 / 截断 → 携带修复指令重试（≤ json_repair_max）；仍失败则显式抛错
             if repair_used >= self.json_repair_max:
+                err.tokens = accum_tokens
+                err.prompt_tokens = accum_prompt_tokens
+                err.completion_tokens = accum_completion_tokens
+                err.finish_reason = finish_reason or ""
                 raise err
             repair_used += 1
             if err.code == "LLM_TRUNCATED":
