@@ -6,8 +6,11 @@
 3. 全局默认：`llm.model` / `llm.timeout_seconds`（由 Provider 构造时的默认值承载）。
 
 生效规则：
-- max_tokens：若运行时显式配置与 manifest 均存在，取 `min(配置, manifest)`；
-  显式配置 > manifest 上限 → 配置加载/校验阶段 fail-closed 报错（不静默截断）；
+- max_tokens：**默认不下发**（None，交给 Provider/网关默认）；仅当运行时显式配置
+  `llm.purposes.<purpose>.max_tokens` 时才下发，且 manifest 的 `max_tokens` 只作为校验上限
+  （显式配置 > manifest 上限 → 配置加载/校验阶段 fail-closed 报错，不静默截断）。
+  2026-12-21 真实 E2E 实测：默认向该网关下发 manifest `resume-extract=8192` 会返回空内容，
+  同 prompt 不下发时成功；故 manifest 不再隐式进入请求体。
 - model：`purpose.model` 或 None（Provider 使用全局默认模型）；
 - timeout_seconds：`purpose.timeout_seconds` 或 None（Provider 使用全局默认超时）。
 - manifest 的 `timeout` 字段是 skill 执行声明（10–20s），**不作为 LLM 请求超时**，避免把 46s 的
@@ -59,11 +62,8 @@ class ResolvedLLMBudget:
 
     @property
     def max_tokens_source(self) -> str:
+        """max_tokens 的实际来源：只有显式 purpose 配置才会下发；manifest 仅作上限。"""
         if self.configured_max_tokens is not None:
-            return "purpose_config"
-        if self.manifest_max_tokens is not None:
-            return "manifest"
-        if self.max_tokens is not None:
             return "purpose_config"
         return "unset"
 
@@ -213,13 +213,9 @@ def resolve_llm_budget(
             f"llm.purposes.{purpose_key}.max_tokens={runtime_max} 超过 manifest 上限 {manifest_limit}；"
             "已 fail-closed 拒绝（不静默截断）"
         )
-    effective_max: int | None
-    if runtime_max is not None and manifest_limit is not None:
-        effective_max = min(runtime_max, manifest_limit)
-    elif runtime_max is not None:
-        effective_max = runtime_max
-    else:
-        effective_max = manifest_limit
+    # 默认不下发 max_tokens：真实 E2E 证明该网关对显式 max_tokens 的处理异常（返回空内容）；
+    # manifest 上限只用于校验/记录，不隐式进入请求体。仅显式 purpose 配置才下发。
+    effective_max: int | None = runtime_max
 
     return ResolvedLLMBudget(
         purpose=purpose_key,

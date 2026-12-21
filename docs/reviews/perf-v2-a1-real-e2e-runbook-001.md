@@ -51,7 +51,7 @@ Invoke-RestMethod "http://127.0.0.1:8001/api/screenings/$app" | ConvertTo-Json -
 ```
 
 验收标准：
-- 运行中 `GET /api/screenings/{app}` 返回 200（任务完成前不再 404），`data.status` 为 `running`（或已有状态的等价非终态），并出现 `data.stage` 字段；
+- 运行中 `GET /api/screenings/{app}` 返回 200（任务完成前不再 404），响应带 `data.stage`/`data.stage_state` 等运行中字段；`data.status` 以实际 run 行状态为准：已创建 run 行时为 `pending`（或该 run 的既有非终态），尚无 run 行时才为 `running`，**不要以 `status` 单字段判断运行中，以 `stage` 存在且 `stage_state=running` 为准**；
 - `stage` 随进度变化，例如 `extract` / `resume_extract` / `match_score` / `blue_team` / `question_gen` 等（节点/Skill 开始时更新）；
 - `GET /api/screenings/{app}/events` 的事件流中能看到 `type=stage` 事件；
 - 任务结束进入 `awaiting_hr` 后，接口行为与旧版一致（不再暴露 `stage`，进行时态字段消失）。
@@ -80,7 +80,8 @@ Invoke-RestMethod "http://127.0.0.1:8001/api/screenings/$app" | ConvertTo-Json -
 ```
 
 验收标准：
-- 每个 skill 的 `max_tokens` 为其 manifest 上限（`resume-extract` 8192、`match-score` 2048、`extract-profile` 2048、`question-gen` 4096、`repair-evidence` 1024、`analyze-answer` 2048、`plan-turn` 1024、`compose-reply` 2048、`evaluate-answer` 4096；`ingest-parse` 为 `None` 表示非 LLM 技能）；
+- **默认 `purposes: {}` 时每个 skill 的 `max_tokens` 应为 `null`（请求体不下发 `max_tokens`；manifest 的 `resume-extract` 8192、`match-score` 2048、`extract-profile` 2048、`question-gen` 4096、`repair-evidence` 1024、`analyze-answer` 2048、`plan-turn` 1024、`compose-reply` 2048、`evaluate-answer` 4096 仅用于上限校验/记录，不隐式下发）**；`ingest-parse` 为 `None` 表示非 LLM 技能；
+- 仅当在 `llm.purposes.<purpose>.max_tokens` 显式配置了值时，对应 skill 的 `max_tokens` 才应为该值且不得超过 manifest 上限；
 - `finish_reason` 为 `stop`；`truncated` 为 `false`；`model` 非空且为真实模型；
 - 若 `purposes` 配置了覆盖（可选测试，例如临时把 `llm.purposes.resume_extract.model` 指向另一个可用模型/或 max_tokens 调小），应看到对应 skill 的 `model`/`max_tokens` 变为覆盖值；**该配置验证走 `config_sync` 且不影响 `.env` 与密钥**，验证完恢复配置并重新 `config_sync`。不强制本轮执行。
 
@@ -111,6 +112,6 @@ $env:REDIS_URL = ""
 - 脱敏断言：不含 PII/简历原文/Key；`git status --short` 不出现 `data/_a1_real_*`；隔离库未入库。
 
 判定门：
-- **通过**：真实模式下全部 skill 有 usage、`truncated=0`、`finish_reason=stop`、`max_tokens` 正确、运行时 `stage` 可见且完成后的接口与旧版一致、无静默回退 Mock；
-- **不通过 / 变更请求**：出现任何静默 Mock 回退、usage 缺失且无说明、意外截断、`max_tokens` 与 manifest 不一致、运行中接口 404/500；
+- **通过**：真实模式下全部 skill 有 usage、`truncated=0`、`finish_reason=stop`、默认 `max_tokens=null`（仅在显式 purpose 配置时非空且 ≤ manifest 上限）、运行时 `stage` 可见且完成后的接口与旧版一致、无静默回退 Mock；
+- **不通过 / 变更请求**：出现任何静默 Mock 回退、usage 缺失且无说明、空输出/截断失败丢失 usage 或 `finish_reason`、默认下发 `max_tokens`、显式配置超过 manifest 上限、运行中接口 404/500；
 - **未验收**：未执行真实 `.env` 端到端，仅自动化 Mock 契约/报告测试通过（实际 collect 数见当前 README `## 当前状态`）。

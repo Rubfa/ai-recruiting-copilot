@@ -213,9 +213,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_idem
 2. **运行时 per-purpose 配置**：`config/settings.yaml` 新增 `llm.purposes.<purpose>.{model,max_tokens,timeout_seconds}`（及可选 env `LLM_<PURPOSE>_MODEL/MAX_TOKENS/TIMEOUT_SECONDS` 或统一配置入口，二选一写清并同步 `config_sync`/缓存失效/`config_snapshot`）。
 3. **全局默认**：`llm.model/timeout_seconds`（现有 `LLM_MODEL`/`LLM_TIMEOUT_SECONDS`）；无 manifest 的面试技能（analyze/plan/compose/evaluate）没有声明值，回退到此或 per-purpose 配置。
 
-**生效规则**：`effective_max_tokens = min(运行时显式配置, manifest.max_tokens（若技能有 manifest）)`；无显式配置时取 manifest；无 manifest 时取全局/新增面试 purpose 配置；**显式配置 > manifest 上限时在配置加载/`config_sync` 阶段 fail-closed 报错（拒绝启动/同步），不静默截断**；`effective_model = purpose.model or 全局 model`（缺省与现状一致）；`effective_timeout` 同理。响应记录实际生效 `model/max_tokens/timeout`；若 `finish_reason=="length"` → 标 `truncated=true` 并走既有 JSON 修复/失败路径，**不静默接受不完整输出**；A1 必须补 `finish_reason=length` 测试（修复成功/修复耗尽失败两种）。
+**生效规则（2026-12-21 修订）**：**默认不下发 `max_tokens`**（`effective_max_tokens = None`，请求体不带该字段）；仅当 `llm.purposes.<purpose>.max_tokens` 显式配置时才下发该值；manifest 的 `max_tokens` **只作为上限校验与记录**（显式配置 > manifest 上限时在配置加载/`config_sync` 阶段 fail-closed 报错，拒绝启动/同步，不静默截断）。`effective_model = purpose.model or 全局 model`（缺省与现状一致）；`effective_timeout` 同理。响应记录实际生效 `model/max_tokens/timeout`；若 `finish_reason=="length"` → 标 `truncated=true` 并走既有 JSON 修复/失败路径，**不静默接受不完整输出**；A1 必须补 `finish_reason=length` 测试（修复成功/修复耗尽失败两种）。
 
-> **A1 实施注记（2026-12-21）**：实际仓库中 `app/skills/manifests_scenario2/` 的 4 个面试技能也都有 `manifest.json`，均声明了 `max_tokens`（`analyze-answer 2048`、`plan-turn 1024`、`compose-reply 2048`、`evaluate-answer 4096`）；因此上述“面试技能无 manifest”的前提已过时。A1 实际行为是：阶段 1 不换模型，但 `purposes: {}` 时真实模式也会按 13 个 manifest 上限下发 `max_tokens`（不再是“零行为变化”）；真实 `.env` 验收必须跑至少 1 次筛选 + 1 轮面试并检查 `finish_reason=length` / `truncated`，未执行前记为未验收。未知 purpose key 与显式超 manifest 上限均在配置加载与 `config_sync` 阶段 fail-closed；同一次调用内重试/修复的 usage 累计记录（失败路径也保留）。
+> **A1 实施注记（2026-12-21）**：实际仓库中 `app/skills/manifests_scenario2/` 的 4 个面试技能也都有 `manifest.json`，均声明了 `max_tokens`（`analyze-answer 2048`、`plan-turn 1024`、`compose-reply 2048`、`evaluate-answer 4096`）。**真实 `.env` E2E（`app-434de6eb`、`app-a1stage01`）实测**：`purposes: {}` 时默认下发 `resume-extract=8192` 连续返回空内容（`LLM_EMPTY_OUTPUT`，各 3 次重试失败）；同简历/同 prompt_hash 不下发 `max_tokens` 的旧代码成功（70.4s/30514 tokens）；同时 `extract-profile` 出现 `completion_tokens=3255 > max_tokens=2048`，说明该网关对 `max_tokens` 的处理异常。故修订为：**manifest 仅校验上限，默认不下发；显式 purpose 配置才下发**；空输出/截断失败也必须携带累计 `usage` 与 `finish_reason`。未知 purpose key 与显式超 manifest 上限仍在配置加载与 `config_sync` 阶段 fail-closed；同一次调用内重试/修复（含失败响应）的 usage 累计记录。
 
 **模型分层建议（需用户拍板是否允许及供应商/成本上限；阶段 1 不换模型）**
 - 保持强模型/不改口径：`match_scores`、`repair_evidence`（影响评分与证据回验）。
@@ -371,14 +371,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_idem
 
 | 验收项 | 命令 / 操作 | 预期 / 通过判据 |
 | --- | --- | --- |
-| 单元测试 | `pytest tests/test_llm_request_budget.py tests/test_step_metrics.py -q`（新增文件，名称最终可调） | ① `OpenAICompatibleProvider._build_body` 在 `max_tokens` 有效时下发生效值；无效/0/超 manifest 不进 body；② manifest 8192 透传为 `resume-extract` max_tokens；③ per-purpose 配置覆盖时取 `min(config, manifest)`，显式配置 > manifest 在 `load_settings`/`config_sync` 抛明确错误（fail-closed）；④ 无 manifest 的面试 purpose 用全局/新增配置；⑤ 响应 `finish_reason=length` 写 `truncated=true` 并走既有修复（修复成功/耗尽失败两用例）；⑥ Mock/无 usage 响应不崩、prompt/completion tokens 写 null |
+| 单元测试 | `pytest tests/test_a1_llm_budget.py tests/test_a1_followup.py tests/test_a1_metrics_stage.py -q` | ① `OpenAICompatibleProvider._build_body` 在 `max_tokens` 有效时下发；无效/0/超 manifest 不进 body；② 默认不下发 `max_tokens`（manifest 8192 仅作 `resume-extract` 上限校验，`meta.max_tokens=null`）；③ 仅 explicit per-purpose 配置才下发，显式配置 > manifest 在 `load_settings`/`config_sync` 抛明确错误（fail-closed）；④ 4 个面试 purpose 均有 manifest 上限，仍默认不下发；⑤ 响应 `finish_reason=length` 写 `truncated=true` 并走既有修复（修复成功/耗尽失败两用例）；⑥ 空输出/截断失败携带累计 usage 与 `finish_reason`；Mock/无 usage 响应不崩、prompt/completion tokens 写 null |
 | 明细投影 | 单测/脚本读取 `step_runs.output_json.skills` | ① `match_draft` 能拆出 `resume-extract` 与 `match-score` 两条（新记录）；② 旧记录只有 `match-score` 时不报错、不补 0 当真实值；③ 汇总含 skill 名、latency_ms、tokens、prompt_tokens/completion_tokens、model、max_tokens、finish_reason、ok/error_code |
 | 运行中 stage | 内联/异步测试桩在 skill 边界回调 | `screening_jobs.stage` 或等价 stage 状态在 `extract/resume_extract/match_score/blue_team/hr_gate/question_gen` 开始/结束可读；失败/取消更新 stage |
-| 默认行为不回归 | `pytest` 全量（含 golden/契约） | 785/提交时实际计数全通过；LLM 请求内容除新增 `max_tokens`（若 manifest 生效）外无变化；评分/证据/题单 golden 结果与改前一致（若 `max_tokens` 导致输出差异，必须停手回退/说明，不允许默认行为漂移） |
+| 默认行为不回归 | `pytest` 全量（含 golden/契约） | 提交时实际计数全通过；默认 LLM 请求体不带 `max_tokens`（与改前一致）；评分/证据/题单 golden 结果与改前一致（若导致输出差异，必须停手回退/说明，不允许默认行为漂移） |
 | 真实 `.env` 证据 | 用户执行 1 次真实筛选（隔离 data-dir） | `step_runs.output_json.skills` 中 `match_draft` 两条明细分别有 latency/tokens/model/max_tokens/usage/finish_reason；与 §1.1 基线一致（46.7s/13.5s 量级）；无 60s 超时失败；无简历内容/Key 打印 |
 | 文档/配置 | `config/settings.yaml`、README 配置说明、`config_sync` | 新配置有默认值/注释（非密钥）；`config_sync` 通过且 config_items 无漂移；`check_docs_consistency` PASS |
 
-**不通过判据（任一即退回）**：默认模型/超时/输出行为被改动且无用户授权；manifest 配置优先级混乱/两套预算冲突；finish_reason=length 静默接受截断；旧 run 兼容崩溃；真实请求未下发 max_tokens 或 usage 丢失。
+**不通过判据（任一即退回）**：默认模型/超时/输出行为被改动且无用户授权；manifest 配置优先级混乱/两套预算冲突；finish_reason=length 静默接受截断；旧 run 兼容崩溃；默认下发 `max_tokens`、显式配置超过 manifest 上限，或空输出/截断/重试路径的 usage、`finish_reason` 丢失。
 
 ### 6.2 A2：异步队列 + 状态矩阵 + 前端
 

@@ -96,16 +96,18 @@ def test_validate_llm_purposes_rejects_unknown_purpose_typo() -> None:
     )
 
 
-def test_max_tokens_source_distinguishes_purpose_config_from_manifest() -> None:
+def test_manifest_is_ceiling_only_and_max_tokens_source_requires_explicit_config() -> None:
     llm = {"purposes": {"resume_extract": {"max_tokens": 4096}}}
     resolved = resolve_llm_budget("resume_extract", llm)
     assert resolved.max_tokens == 4096
     assert resolved.configured_max_tokens == 4096
     assert resolved.max_tokens_source == "purpose_config"
     manifest_only = resolve_llm_budget("resume_extract", {"purposes": {}})
-    assert manifest_only.max_tokens == 8192
+    # 默认不下发 max_tokens；manifest 上限仅用于校验，不代表会进入请求体
+    assert manifest_only.max_tokens is None
     assert manifest_only.configured_max_tokens is None
-    assert manifest_only.max_tokens_source == "manifest"
+    assert manifest_only.manifest_max_tokens == 8192
+    assert manifest_only.max_tokens_source == "unset"
     unknown = resolve_llm_budget("custom_purpose", {"purposes": {}})
     assert unknown.max_tokens is None and unknown.max_tokens_source == "unset"
 

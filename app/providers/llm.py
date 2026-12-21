@@ -260,8 +260,29 @@ class OpenAICompatibleProvider:
                 f"LLM 响应体结构非法（缺少 choices[0].message.content）: {type(exc).__name__}",
                 retryable=True,
             ) from exc
+        if finish_reason == "length" and (not isinstance(content, str) or not content.strip()):
+            # 空内容也可能是 max_tokens 截断；显式携带本次响应的 usage / finish_reason，
+            # 避免失败记录丢失 tokens 与截断证据（真实 E2E 曾出现空输出无法判断是否被截断）。
+            raise LLMProviderError(
+                "LLM_TRUNCATED",
+                f"LLM 输出因 max_tokens 截断（finish_reason=length，max_tokens={max_tokens}）",
+                retryable=True,
+                truncated=True,
+                tokens=tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                finish_reason=finish_reason,
+            )
         if not isinstance(content, str) or not content.strip():
-            raise LLMProviderError("LLM_EMPTY_OUTPUT", "LLM 返回空内容", retryable=True)
+            raise LLMProviderError(
+                "LLM_EMPTY_OUTPUT",
+                "LLM 返回空内容",
+                retryable=True,
+                tokens=tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                finish_reason=finish_reason,
+            )
         return content, model_name, tokens, prompt_tokens, completion_tokens, finish_reason
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -278,6 +299,7 @@ class OpenAICompatibleProvider:
         accum_tokens = 0
         accum_prompt_tokens: int | None = None
         accum_completion_tokens: int | None = None
+        last_finish_reason = ""
         while True:
             try:
                 (
@@ -294,6 +316,21 @@ class OpenAICompatibleProvider:
                     timeout_seconds=request.timeout_seconds,
                 )
             except LLMProviderError as exc:
+                # A1：空输出/截断等失败响应也可能已产生 usage；先累计本次失败响应，
+                # 再决定是否重试，保证最终错误与 step_runs 不丢失已消耗 token / finish_reason。
+                try:
+                    accum_tokens += int(getattr(exc, "tokens", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+                exc_prompt = getattr(exc, "prompt_tokens", None)
+                if exc_prompt is not None:
+                    accum_prompt_tokens = (accum_prompt_tokens or 0) + int(exc_prompt)
+                exc_completion = getattr(exc, "completion_tokens", None)
+                if exc_completion is not None:
+                    accum_completion_tokens = (accum_completion_tokens or 0) + int(exc_completion)
+                exc_finish = str(getattr(exc, "finish_reason", "") or "")
+                if exc_finish:
+                    last_finish_reason = exc_finish
                 # 仅可重试错误按 max_retries 重试；401/403 等立即显式失败
                 if exc.retryable and http_attempt < self.max_retries:
                     http_attempt += 1
@@ -301,6 +338,7 @@ class OpenAICompatibleProvider:
                 exc.tokens = accum_tokens
                 exc.prompt_tokens = accum_prompt_tokens
                 exc.completion_tokens = accum_completion_tokens
+                exc.finish_reason = exc_finish or last_finish_reason
                 raise
 
             accum_tokens += int(tokens or 0)
@@ -308,6 +346,10 @@ class OpenAICompatibleProvider:
                 accum_prompt_tokens = (accum_prompt_tokens or 0) + int(prompt_tokens)
             if completion_tokens is not None:
                 accum_completion_tokens = (accum_completion_tokens or 0) + int(completion_tokens)
+            if finish_reason:
+                last_finish_reason = finish_reason
+            else:
+                finish_reason = last_finish_reason
 
             err: LLMProviderError | None = None
             if finish_reason == "length":
