@@ -734,6 +734,37 @@ def test_degree_quote_matches_us_state_ma_boundaries_and_extra_recall():
         assert _degree_quote_matches(degree, quote) is expected, (degree, quote)
 
 
+def test_degree_quote_matches_cityless_state_ma_and_degree_context():
+    """review-003 P2：无城市/字段词后的 `, MA` 按州名剥离；学位语境 MA 保持命中。"""
+    cases = [
+        # 无城市/字段词邻接的 `, MA` 均按州名剥离：本科引文仍按本科判定，硕士声称必须 fail-closed
+        (DegreeLevel.BACHELOR, "Bachelor of Science, MA", True),
+        (DegreeLevel.MASTER, "Bachelor of Science, MA", False),
+        (DegreeLevel.BACHELOR, "Bachelor of Science , MA", True),
+        (DegreeLevel.MASTER, "Bachelor of Science , MA", False),
+        (DegreeLevel.BACHELOR, "Bachelor of Science, , MA", True),
+        (DegreeLevel.MASTER, "Bachelor of Science, , MA", False),
+        (DegreeLevel.BACHELOR, "BS Computer Science, MA", True),
+        (DegreeLevel.MASTER, "BS Computer Science, MA", False),
+        (DegreeLevel.BACHELOR, "BS Computer Science, , MA", True),
+        (DegreeLevel.MASTER, "BS Computer Science, , MA", False),
+        # 裸 `, MA` 没有学历语义：任何等级都不得命中
+        (DegreeLevel.BACHELOR, ", MA", False),
+        (DegreeLevel.MASTER, ", MA", False),
+        (DegreeLevel.DOCTORATE, ", MA", False),
+        # 学位语境中的 MA 必须保留（Lead 裁决：MA Linguistics 是硕士正例，不得为拒绝它加规则）
+        (DegreeLevel.MASTER, "MA Linguistics", True),
+        (DegreeLevel.BACHELOR, "MA Linguistics", False),
+        (DegreeLevel.MASTER, "MA in Economics", True),
+        (DegreeLevel.MASTER, "MA Digital Media", True),
+        (DegreeLevel.MASTER, "MA Linguistics, Boston, MA", True),
+        (DegreeLevel.MASTER, "B.A., MA", True),
+        (DegreeLevel.BACHELOR, "BA, MA", False),
+    ]
+    for degree, quote, expected in cases:
+        assert _degree_quote_matches(degree, quote) is expected, (degree, quote)
+
+
 def _raw_degree_profile(claimed: str, quote: str) -> dict[str, Any]:
     return {
         "name": "候选人",
@@ -763,6 +794,20 @@ def _raw_degree_profile(claimed: str, quote: str) -> dict[str, Any]:
         ("硕士", "BS Computer Science, boston, ma", DegreeLevel.UNKNOWN, ["degree_level"]),
         ("硕士", "MA in Economics", DegreeLevel.MASTER, []),
         ("本科", "MA in Economics", DegreeLevel.UNKNOWN, ["degree_level"]),
+        # review-003 P2：无城市/字段词邻接的 `, MA` 在 profile 级必须 fail-closed，不得被抬成硕士
+        ("本科", "Bachelor of Science, MA", DegreeLevel.BACHELOR, []),
+        ("硕士", "Bachelor of Science, MA", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", "Bachelor of Science, , MA", DegreeLevel.BACHELOR, []),
+        ("硕士", "Bachelor of Science, , MA", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", "BS Computer Science, MA", DegreeLevel.BACHELOR, []),
+        ("硕士", "BS Computer Science, MA", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("硕士", ", MA", DegreeLevel.UNKNOWN, ["degree_level"]),
+        # 学位语境正例与双学位并列不得被误删/误判
+        ("硕士", "MA Linguistics", DegreeLevel.MASTER, []),
+        ("本科", "MA Linguistics", DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("硕士", "MA Digital Media", DegreeLevel.MASTER, []),
+        ("硕士", "BA, MA", DegreeLevel.MASTER, []),
+        ("本科", "BA, MA", DegreeLevel.UNKNOWN, ["degree_level"]),
     ],
 )
 def test_build_verified_profile_us_state_ma_never_fail_open(
