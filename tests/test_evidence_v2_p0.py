@@ -916,6 +916,132 @@ async def test_extract_profile_accepts_english_msc_degree_quote(bundle):
     assert _degree_quote_matches(DegreeLevel.MASTER, "硕士研究生") is True
 
 
+# --------------------------------------------------------------------------- #
+# 候选-6：无城市/无逗号残余 MA 州名 fail-open 收口 + P2-01 年份/括号语境召回
+# --------------------------------------------------------------------------- #
+_BACHELOR_MA_RESIDUAL_QUOTES = (
+    "Bachelor of Science- MA",
+    "Bachelor of Science– MA",
+    "Bachelor of Science— MA",
+    "Bachelor of Science-MA",
+    "Bachelor of Science–MA",
+    "Bachelor of Science—MA",
+    "Bachelor of Science: MA",
+    "Bachelor of Science | MA",
+    "Bachelor of Science (Hons) MA",
+    "Bachelor of Science) MA",
+    "Bachelor of Science\nMA",
+    "Bachelor of Science\xa0MA",
+    "Bachelor of Science , MA",
+    "Bachelor of Science ,, MA",
+    "BS Computer Science: MA",
+    "BS Computer Science.MA",
+    "BS Computer Science | MA",
+    "BS Computer Science (Hons) MA",
+    "BS Computer Science) MA",
+    "BS Computer Science\nMA",
+    "BS Computer Science\tMA",
+    "B.Sc. MA",
+)
+
+_BARE_RESIDUAL_MA_QUOTES = (
+    ": MA",
+    "| MA",
+    "(Hons) MA",
+    ") MA",
+    "\nMA",
+    "\tMA",
+    ".MA",
+    ", MA",
+    "Science\xa0MA",
+)
+
+# profile 校验会先 strip quote：仅前导空白+MA 的裸引文会收敛成学位标题 "MA"，
+# 这属于合法硕士标题，不在 profile 级要求拒绝（直接匹配仍由上方用例覆盖）。
+_BARE_RESIDUAL_MA_PROFILE_QUOTES = tuple(
+    q for q in _BARE_RESIDUAL_MA_QUOTES if q.strip() != "MA"
+)
+
+_FROZEN_MA_POSITIVE_QUOTES = (
+    "MA Linguistics",
+    "MA in Economics",
+    "MA Digital Media",
+    "BA, MA",
+    "MA, Boston, MA",
+)
+
+_FROZEN_MA_NEGATIVE_MASTER_QUOTES = (
+    "BA (Hons), MA",
+    "B.A. (Hons), MA",
+    "B.E., MA",
+)
+
+_P2_01_RECALL_MA_QUOTES = (
+    "2018. MA Economics",
+    "2018 / MA Economics",
+    "2018; MA Economics",
+    "Economics (MA)",
+    "Digital Media (MA)",
+    "Computer Science (MA)",
+)
+
+
+def test_candidate6_residual_ma_never_fail_open_direct_matches():
+    """候选-6：残余分隔符/换行/不换行空格后的 MA 统一剥离；冻结正例与 P2-01 召回不回归。"""
+    for quote in _BACHELOR_MA_RESIDUAL_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    # 没有本科关键词的裸残余 MA：任何等级都不得命中
+    for quote in _BARE_RESIDUAL_MA_QUOTES:
+        for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+            assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+    # 冻结正例：学位语境/双学位并列保持硕士命中，本科声称不得误命中
+    for quote in _FROZEN_MA_POSITIVE_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    # 冻结负例：硕士声称保持 fail-closed，不得为提召回重新引入 fail-open
+    for quote in _FROZEN_MA_NEGATIVE_MASTER_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "BA (Hons), MA") is True
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "B.A. (Hons), MA") is True
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, "B.E., MA") is False
+    # P2-01 保守误伤：年份/分隔符前缀 + 学位词语境恢复硕士命中，不得把本科声称抬成硕士
+    for quote in _P2_01_RECALL_MA_QUOTES:
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+
+
+@pytest.mark.parametrize(
+    ("claimed", "quotes", "expected_degree", "expected_unverified"),
+    [
+        ("硕士", _BACHELOR_MA_RESIDUAL_QUOTES + _BARE_RESIDUAL_MA_PROFILE_QUOTES + _FROZEN_MA_NEGATIVE_MASTER_QUOTES, DegreeLevel.UNKNOWN, ["degree_level"]),
+        ("本科", _BACHELOR_MA_RESIDUAL_QUOTES, DegreeLevel.BACHELOR, []),
+        ("硕士", _FROZEN_MA_POSITIVE_QUOTES + _P2_01_RECALL_MA_QUOTES, DegreeLevel.MASTER, []),
+        ("本科", _FROZEN_MA_POSITIVE_QUOTES + _P2_01_RECALL_MA_QUOTES, DegreeLevel.UNKNOWN, ["degree_level"]),
+    ],
+)
+def test_build_verified_profile_candidate6_residual_ma_fail_closed(
+    claimed: str,
+    quotes: tuple[str, ...],
+    expected_degree: DegreeLevel,
+    expected_unverified: list[str],
+) -> None:
+    """profile 级：残余 MA 在硕士声称下必须降 unknown；本科声称保持命中；P2-01 正例恢复硕士。"""
+    from app.skills import scenario1 as s1
+
+    for quote in quotes:
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-candidate6-ma", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+        assert bool(profile.education) is (expected_degree != DegreeLevel.UNKNOWN), (claimed, quote)
+
+
 def test_sanitize_schema_feedback_strips_quoted_values_pii_and_truncates():
     raw = (
         "work_experience.items.0.responsibilities: Input should be a valid list "
