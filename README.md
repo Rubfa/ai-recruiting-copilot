@@ -17,7 +17,7 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 | 要求 | 交付内容 |
 | --- | --- |
 | 1）可运行源代码 | 本文「快速开始」提供环境配置、依赖安装、离线 Mock Demo 一键命令与网页 Demo 启动命令；`python -m app.cli demo --use-golden-sample` 无需 API Key 即可跑通 |
-| 2）演示视频（≥2 分钟） | **待录制**：仓库当前未附带视频文件。本文「演示视频与录屏脚本」给出完整录制步骤，提交前将录屏链接补充到该节即可 |
+| 2）演示视频（≥2 分钟） | **已完成**：视频文件 [docs/demo/meeting_02.mp4](docs/demo/meeting_02.mp4)（约 54 MB），完整演示从上传简历到终评报告的端到端流程；内容与时间线见「演示视频与录屏脚本」 |
 | 3）设计文档（README） | 本文包含系统架构图、数据流向、模块划分、核心流程、数据结构与配置说明 |
 | 4）Prompt 设计思路 | 本文「Prompt 设计思路与关键 Prompt」说明模板体系、版本治理、稳定性策略、防注入/防幻觉方法与关键 Prompt 摘录 |
 | 5）难点与解决方案 | 本文「难点与解决方案」列出开发中影响最大的技术挑战、取舍与已验证结果 |
@@ -90,7 +90,9 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 
 ## 演示视频与录屏脚本
 
-> **状态：待录制（≥2 分钟，未验收）。** 仓库当前不包含视频文件；按以下脚本录屏后，将视频链接补充到本节即可。
+> **状态：已录制并随仓库提交。** 视频文件：[docs/demo/meeting_02.mp4](docs/demo/meeting_02.mp4)（约 54 MB，≥2 分钟）。GitHub 在线地址：`https://github.com/Rubfa/ai-recruiting-copilot/blob/main/docs/demo/meeting_02.mp4`。
+>
+> 若需重新录制，可沿用以下脚本与时间线：
 
 建议录制路径（Mock 模式即可完整走通，若有真实 Key 可切换 `LLM_MODE=real`）：
 
