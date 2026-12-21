@@ -1092,6 +1092,9 @@ _CANDIDATE7_FROZEN_BACHELOR_QUOTES = _BACHELOR_MA_RESIDUAL_QUOTES + (
     "BS Computer Science (MA)",
 )
 
+# 候选-9 契约重置（docs/reviews/evidence-v2-real-schema-degree-contract-decision-001.md §4）：
+# `the MA` 不再作为冻结正例，已移入 _CANDIDATE9_FAIL_CLOSED_MA_QUOTES；
+# 其余未受影响的冠词/动词正例继续保留断言。
 _CANDIDATE7_ARTICLE_VERB_QUOTES = (
     "I hold an MA",
     "I earned an MA",
@@ -1101,7 +1104,6 @@ _CANDIDATE7_ARTICLE_VERB_QUOTES = (
     "completed an MA",
     "received an MA",
     "obtained an MA",
-    "the MA",
     "studied MA",
     "graduated MA",
     "graduated with an MA",
@@ -1355,10 +1357,10 @@ _CANDIDATE8_THE_MA_ORG_QUOTES = (
     "the MA Turnpike",
 )
 
+# 候选-9 契约重置（decision-001 §4）：取消 `the MA` / `the MA <领域词>` 冻结正例；
+# 仅保留由显式续接词或人物名词/动词覆盖的写法，`the MA`、`the MA Economics` 已移入 fail-closed 列表。
 _CANDIDATE8_THE_MA_POSITIVE_QUOTES = (
-    "the MA",
     "the MA in Economics",
-    "the MA Economics",
     "the MA degree",
     "the MA program",
     "I hold an MA",
@@ -1460,7 +1462,7 @@ def test_candidate8_the_ma_org_context_fails_closed(quote: str) -> None:
 
 @pytest.mark.parametrize("quote", _CANDIDATE8_THE_MA_POSITIVE_QUOTES)
 def test_candidate8_the_ma_degree_context_remains_master(quote: str) -> None:
-    """P2-2 防误伤：`the MA` 单例、`the MA in ...`、`the MA <领域词>` 冻结正例保持硕士。"""
+    """P2-2 防误伤（按候选-9契约收敛）：`the MA in/degree/program`、`I hold an MA` 保持硕士。"""
     from app.skills import scenario1 as s1
 
     assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
@@ -1494,6 +1496,132 @@ def test_candidate8_p2c_leading_space_ma_economics_consistent() -> None:
     # 冻结边界不回退：换行/制表符前导仍不放行。
     assert _degree_quote_matches(DegreeLevel.MASTER, "\nMA") is False
     assert _degree_quote_matches(DegreeLevel.MASTER, "\tMA") is False
+
+
+# --------------------------------------------------------------------------- #
+# 候选-9：学历证据校验契约重置（docs/reviews/evidence-v2-real-schema-degree-contract-decision-001.md §3/§4）
+# 取消裸 `the MA` / `the MA <领域词>` 的冻结正例，裸 MA 仅限显式学位结构、人物名词、
+# 纯 ASCII 空格/年份前缀 + 领域词尾界、并列学位、括号领域补充与句末大写 `MA.`；其余 fail-closed。
+# --------------------------------------------------------------------------- #
+_CANDIDATE9_FAIL_CLOSED_MA_QUOTES = (
+    "the MA",
+    "the MA from MIT",
+    "the MA at Harvard",
+    "the MA with distinction",
+    "the MA is in Economics",
+    "the MA Economics",
+    "the MA 2020",
+    "the MA - Economics",
+    "the MA Health Department",
+    "the MA Arts Council",
+    "the MA Science Center",
+    "the MA Public Health Department",
+    "the MA Law School",
+    "2018, MA Health Department",
+    "MA Health Department",
+    "\tMA Economics",
+    " \tMA Economics",
+    "\nMA Economics",
+    "\nMA in Economics",
+    "MA Economics and Finance",
+)
+
+_CANDIDATE9_EXPLICIT_MA_POSITIVE_QUOTES = (
+    "the MA.",
+    "the MA in Economics",
+    "the MA degree",
+    "the MA program",
+    "the MA candidate",
+    "the MA student",
+    "the MA graduate",
+    "the MA holder",
+    "the MA scholar",
+    "MA candidate",
+    "MA student",
+    "MA graduate",
+    "MA holder",
+    "MA scholar",
+    "MA Economics",
+    "MA Computer Science.",
+    " MA Economics",
+    "2018, MA Economics",
+    "2018. MA Economics",
+    "2018 / MA Economics",
+    "2018; MA Economics",
+    "Economics (MA)",
+    "Digital Media (MA)",
+    "Computer Science (MA)",
+    "MA, Boston, MA",
+    "MA Linguistics, Boston, MA",
+    "2018-2020 MA Economics, Boston, MA",
+)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE9_FAIL_CLOSED_MA_QUOTES)
+def test_candidate9_naked_ma_fail_closed_direct_and_profile(quote: str) -> None:
+    """decision-001 §3/§4：裸 MA 不满足显式学位结构时直接匹配与 profile 均 fail-closed。"""
+    from app.skills import scenario1 as s1
+
+    for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+        assert _degree_quote_matches(degree, quote) is False, (degree, quote)
+    text = f"教育背景\n{quote}\n"
+    profile, unverified, rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), text, "doc-c9-fail-closed", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.UNKNOWN, quote
+    assert unverified == ["degree_level"], (quote, unverified)
+    assert any(item.get("field") == "degree_level" for item in rejected), (quote, rejected)
+
+
+@pytest.mark.parametrize("quote", _CANDIDATE9_EXPLICIT_MA_POSITIVE_QUOTES)
+def test_candidate9_explicit_ma_structures_direct_and_profile(quote: str) -> None:
+    """decision-001 §3/§4：显式学位结构、人物名词、领域词尾界、并列学位与 `MA.` 保持硕士命中。"""
+    from app.skills import scenario1 as s1
+
+    assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+    assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+    assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for claimed, expected_degree, expected_unverified in (
+        ("硕士", DegreeLevel.MASTER, []),
+        ("本科", DegreeLevel.UNKNOWN, ["degree_level"]),
+    ):
+        text = f"教育背景\n{quote}\n"
+        profile, unverified, _rejected = s1._build_verified_profile(
+            _raw_degree_profile(claimed, quote), text, "doc-c9-explicit", "mock", []
+        )
+        assert profile.degree_level == expected_degree, (claimed, quote, profile.degree_level)
+        assert unverified == expected_unverified, (claimed, quote, unverified)
+
+
+def test_candidate9_terminal_period_ma_is_uppercase_only() -> None:
+    """decision-001 §3/§4：句末大写 `MA.` 视为硕士缩写；`MA. Economics` 与地址语境不认。"""
+    from app.skills import scenario1 as s1
+
+    for quote in ("MA.", "the MA.", "the MA. ", " MA."):
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is True, quote
+        assert _degree_quote_matches(DegreeLevel.BACHELOR, quote) is False, quote
+        assert _degree_quote_matches(DegreeLevel.DOCTORATE, quote) is False, quote
+    for quote in ("MA. Economics", "the ma.", "ma.", "Bachelor of Science, MA."):
+        assert _degree_quote_matches(DegreeLevel.MASTER, quote) is False, quote
+    # 地址语境 `Boston, MA.` 不得因句末大写点抬成硕士
+    assert _degree_quote_matches(DegreeLevel.MASTER, "Boston, MA.") is False
+
+
+def test_candidate9_bare_ma_domain_phrase_with_extra_ordinary_words_fails_closed() -> None:
+    """decision-001 §3/§4 尾界规则：`MA Economics and Finance` 领域词后仍有普通名词，直接/ profile 均拒绝。"""
+    from app.skills import scenario1 as s1
+
+    quote = "MA Economics and Finance"
+    for degree in (DegreeLevel.BACHELOR, DegreeLevel.MASTER, DegreeLevel.DOCTORATE):
+        assert _degree_quote_matches(degree, quote) is False, degree
+    profile, unverified, _rejected = s1._build_verified_profile(
+        _raw_degree_profile("硕士", quote), f"教育背景\n{quote}\n", "doc-c9-tail", "mock", []
+    )
+    assert profile.degree_level == DegreeLevel.UNKNOWN
+    assert unverified == ["degree_level"]
+    # 明确的 `MA in Economics` / `MA degree` 由显式续接词覆盖，不受尾界拒绝影响。
+    assert _degree_quote_matches(DegreeLevel.MASTER, "MA in Economics") is True
+    assert _degree_quote_matches(DegreeLevel.MASTER, "MA degree") is True
 
 
 def test_sanitize_schema_feedback_strips_quoted_values_pii_and_truncates():

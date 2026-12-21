@@ -396,6 +396,31 @@ _US_STATE_MA_AFTER = re.compile(
     r"^[ \t]*(?:in\b|degree\b|of\b|program(?:me)?\b|major\b|thesis\b|dissertation\b|studies\b)",
     re.IGNORECASE,
 )
+# 新契约（docs/reviews/evidence-v2-real-schema-degree-contract-decision-001.md §3）：
+# 裸 MA 仅保留明确学位结构；以下分别匹配人物名词、引文末尾大写 MA.、纯标点尾界、
+# 领域词后的单 token 城市地址尾（保留既有 "MA Linguistics, Boston, MA" / "2018-2020 MA Economics, Boston, MA" 正例）。
+_US_STATE_MA_PERSON_AFTER_RE = re.compile(
+    r"^[ \t]*(?:candidate|student|graduate|holder|scholar)s?\b",
+    re.IGNORECASE,
+)
+_US_STATE_MA_END_PERIOD_RE = re.compile(r"(?<![A-Za-z])MA\.[ \t]*$")
+_US_STATE_MA_TAIL_OK_RE = re.compile(r"^[\s.,;:!?()\[\]{}\"'”’…\-–—/|\\]*$")
+_US_STATE_MA_ADDRESS_TAIL_RE = re.compile(
+    r"^[ \t]*,[ \t]*[A-Za-z][A-Za-z'-]*,[ \t]*MA\b\.?(?:[ \t]+\d{5})?[ \t]*$",
+    re.IGNORECASE,
+)
+# 引文以 MA 开头的并列学位链（`MA, MA`、`MA/MA`、`MA & MA`、`MA (MA)` 等）；右端必须仅由
+# 分隔符+MA 及标点组成，避免把 `MA, Boston, MA`（地址尾由独立规则处理）以外的散文误保留。
+_US_STATE_MA_CHAIN_START_RE = re.compile(
+    r"^[ \t]*[,，/&+;()\-–—][ \t]*ma\b"
+    r"(?:[ \t]*[,，/&+;()\-–—][ \t]*ma\b)*[ \t]*[.,;)]*[ \t]*$",
+    re.IGNORECASE,
+)
+# 以 MA 开头的学位 MA 后接单 token 城市地址尾（保留冻结正例 `MA, Boston, MA`）。
+_US_STATE_MA_START_ADDRESS_PAIR_RE = re.compile(
+    r"^[ \t]*,[ \t]*[A-Za-z][A-Za-z'-]*,[ \t]*ma\b\.?(?:[ \t]+\d{5})?[ \t]*$",
+    re.IGNORECASE,
+)
 # MA 后直接跟这些学位领域词时视为学位语境（如 "MA Economics"、"2018. MA Linguistics"），
 # 用于避免 "2018. MA Economics" 这类年份/分隔符前缀被误当州名；不包含普通英文停用词。
 # 注意不覆盖 "Bachelor of Science MA"（Science 不在集合内，且其前为本科词），保持 strict 剥离。
@@ -514,28 +539,47 @@ def _ma_has_double_degree_before(left: str, *, allow_tight_full_degree: bool = T
     return False
 
 
-def _ma_has_left_degree_context(left: str, right: str = "") -> bool:
-    """判断 `MA` 左侧是否为冠词/动词引导的学位语境（`I hold an MA`、`the MA`、`studied MA`）。
+def _ma_left_is_ascii_spaces(left: str) -> bool:
+    """前导仅允许纯 ASCII 空格（可为空）；tab/换行/不换行空格一律不放行。"""
+    return not left.strip(" ")
 
-    `the` 采用右邻白名单：后接空/标点/句末，或接明确学位标识/领域词（`the MA in Economics`、
-    `the MA degree`、`the MA program`、`the MA Economics`）才保留；其余 `the MA <名词>`
-    （如 `the MA Department of Health`、`the MA Supreme Judicial Court`、`the MA Turnpike`）
-    一律按州名/机构语境 fail-closed，避免靠易漏的组织词枚举放行未知机构名。
+
+def _ma_field_tail_matches(right: str) -> bool:
+    """判断裸 `MA <领域词>` 的右邻是否只到领域词尾界。
+
+    允许一个或多个连续学位领域词（如 `MA Computer Science.`）；领域词之后只允许标点/空白，
+    或仅一个单 token 城市地址尾（保留既有 `MA Linguistics, Boston, MA` 正例）。
+    禁止 `Health Department`、`Arts Council`、`Economics and Finance` 这类普通名词/连接词尾巴。
+    """
+    first = re.match(r"^[ \t]*([A-Za-z][A-Za-z-]*)(.*)$", right, re.DOTALL)
+    if not first or first.group(1).lower() not in _US_STATE_MA_FIELD_WORDS:
+        return False
+    rest = first.group(2)
+    while True:
+        nxt = re.match(r"^[ \t]+([A-Za-z][A-Za-z-]*)(.*)$", rest, re.DOTALL)
+        if nxt and nxt.group(1).lower() in _US_STATE_MA_FIELD_WORDS:
+            rest = nxt.group(2)
+            continue
+        break
+    rest = rest.rstrip(" \t")
+    if _US_STATE_MA_TAIL_OK_RE.fullmatch(rest):
+        return True
+    return bool(_US_STATE_MA_ADDRESS_TAIL_RE.fullmatch(rest))
+
+
+def _ma_has_left_degree_context(left: str, right: str = "") -> bool:
+    """判断 `MA` 左侧是否为冠词/动词引导的学位语境（`I hold an MA`、`studied MA`）。
+
+    新契约删除 `the` 自由白名单：`the MA`、`the MA from MIT`、`the MA Economics` 不再自动放行；
+    `the MA in/degree/program...` 由显式续接词覆盖，`the MA candidate` 由人物名词覆盖，
+    `the MA.` 由句末大写 `MA.` 规则覆盖。`right` 参数仅为调用兼容保留，不参与判断。
     """
     left_word = re.search(r"([A-Za-z]+)[ \t]+$", left)
     if not left_word:
         return False
     word = left_word.group(1).lower()
     if word == "the":
-        stripped_right = right.lstrip(" \t")
-        if not stripped_right or stripped_right[0] in ".,;:!?)]}":
-            return True
-        if _US_STATE_MA_AFTER.match(right):
-            return True
-        right_word = re.match(r"^[ \t]*([A-Za-z][A-Za-z-]*)", right)
-        return bool(
-            right_word and right_word.group(1).lower() in _US_STATE_MA_FIELD_WORDS
-        )
+        return False
     if word in {"a", "an"}:
         prev = re.search(r"([A-Za-z]+)[ \t]+$", left[: left_word.start()])
         return bool(prev and prev.group(1).lower() in _US_STATE_MA_DEGREE_LEFT_WORDS)
@@ -543,34 +587,45 @@ def _ma_has_left_degree_context(left: str, right: str = "") -> bool:
 
 
 def _ma_is_degree_context(left: str, right: str, *, allow_tight_full_degree: bool = True) -> bool:
-    """基于已剥离前缀 `left` 判断裸 MA 是否处于学位语境（保留而非按州名剥离）。"""
+    """基于已剥离前缀 `left` 判断裸 MA 是否处于学位语境（保留而非按州名剥离）。
+
+    新契约只接受明确结构：右邻显式学位续接词、人物名词、并列学位、括号领域补充、
+    纯 ASCII 空格前导/年份前缀 + `MA <领域词>` 尾界、左侧冠词/动词语境（不含 `the`），
+    以及保留的 `MA, <City>, MA` 冻结正例。其余一律 fail-closed。
+    """
     # 地址/州名语境优先：`City, MA <field>`、`Bachelor of Science, Boston, MA <field>` 必须 fail-closed。
     if _ma_left_is_address(left):
         return False
-    # 引文真正以 MA 开头（如 "MA Linguistics"）才放行；`\nMA`/`\tMA` 等前导空白不放行。
-    if not left:
-        return True
-    # 右侧学位语境："MA in Economics"、"MA degree"。
+    # 新契约：`\tMA ...` / `\nMA ...` 等含制表符/换行的裸 MA 一律 fail-closed，
+    # 即使后续还有 `in/degree` 等显式续接词也不得放行；`M.A.` 等带句点缩写不受此分支影响。
+    if any(ch in left for ch in ("\t", "\n", "\r")):
+        return False
+    # 右侧显式学位续接词："MA in Economics"、"the MA degree"、"the MA program"。
     if _US_STATE_MA_AFTER.match(right):
         return True
-    # 双学位并列：先于右邻领域词判断，避免 `BA/MA Economics` 等被误剥离。
+    # 明确学位人物名词："MA candidate/student/graduate/holder/scholar"。
+    if _US_STATE_MA_PERSON_AFTER_RE.match(right):
+        return True
+    # 双学位并列：`BA, MA`、`BA/MA`、`BA & MA`、`Bachelor of Science/MA` 等。
     if _ma_has_double_degree_before(left, allow_tight_full_degree=allow_tight_full_degree):
         return True
     # 字段词后的括号补充："Economics (MA)"、"Digital Media (MA)"、"Computer Science (MA)"。
     if right.lstrip(" \t").startswith(")") and _ma_in_field_parens(left, right):
         return True
-    # 右邻领域词仅在明确年份/日期前缀、左侧学位语境或纯前导空格时保留，避免 `Boston, MA Economics` fail-open；
-    # 纯前导空格 + 领域词（" MA Economics"）按 P2-C 收敛为学位语境，但 `\nMA`/`\tMA` 仍不放行。
-    right_word = re.match(r"^[ \t]*([A-Za-z][A-Za-z-]*)", right)
-    if right_word and right_word.group(1).lower() in _US_STATE_MA_FIELD_WORDS:
-        if (
-            _US_STATE_MA_YEAR_PREFIX_RE.fullmatch(left)
-            or _ma_has_left_degree_context(left, right)
-            or not left.strip(" \t")
-        ):
-            return True
-    # 学位语境冠词/动词/连接词后的裸 MA："I hold an MA"、"the MA"、"studied MA"。
-    if _ma_has_left_degree_context(left, right):
+    # 引文以 MA 开头的并列学位链："MA/MA"、"MA, MA"、"MA & MA" 等；左侧必须是纯 ASCII 空格。
+    if _ma_left_is_ascii_spaces(left) and _US_STATE_MA_CHAIN_START_RE.fullmatch(right):
+        return True
+    # 冻结正例 `MA, Boston, MA`：以 MA 开头的学位 MA 后接单 token 城市地址尾。
+    if _ma_left_is_ascii_spaces(left) and _US_STATE_MA_START_ADDRESS_PAIR_RE.fullmatch(right):
+        return True
+    # 冠词/动词语境后的裸 MA："I hold an MA"、"awarded an MA"、"studied MA"（不含 `the`）。
+    if _ma_has_left_degree_context(left):
+        return True
+    # 裸 `MA <领域词>` 仅允许纯 ASCII 空格/年份前缀左侧，且领域词后到引文结束只剩标点/空白
+    # （或保留既有单 token 城市地址尾），禁止 `MA Health Department`、`the MA Economics`。
+    if (
+        _ma_left_is_ascii_spaces(left) or _US_STATE_MA_YEAR_PREFIX_RE.fullmatch(left)
+    ) and _ma_field_tail_matches(right):
         return True
     return False
 
@@ -633,6 +688,11 @@ def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
     # 不会被抬成硕士导致等级不匹配；学位语境（"MA in Economics" 等）保留。
     en_quote = _strip_us_state_ma(quote)
     ranks.extend(rank for pattern, rank in _DEGREE_EN_PATTERNS if pattern.search(en_quote))
+    # 新契约：引文末尾的大写 `MA.`（句末句点）视为硕士缩写；仅认大写、仅认句末；
+    # 地址语境（如 `Bachelor of Science, MA.`）仍 fail-closed，避免州名缩写被抬成硕士。
+    end_period = _US_STATE_MA_END_PERIOD_RE.search(quote)
+    if end_period and not _ma_left_is_address(quote[: end_period.start()]):
+        ranks.append(4)
     return bool(ranks) and max(ranks) == expected
 
 
@@ -745,12 +805,24 @@ def _build_verified_profile(
 
     # 学历：无回验证据 / 语义不符（跨字段引用）→ unknown（fail-closed，不采信裸字段）
     degree = _normalize_degree(raw.get("degree_level"))
-    degree_quote = _clean_str(raw.get("degree_quote"), 200)
+    raw_degree_quote = raw.get("degree_quote")
+    raw_degree_quote_text = raw_degree_quote if isinstance(raw_degree_quote, str) else ""
+    degree_quote = _clean_str(raw_degree_quote, 200)
+    # 新契约：前导仅允许纯 ASCII 空格；`\tMA Economics` / `\nMA ...` 即使回验前 strip 成
+    # "MA Economics" 也必须在 profile 层 fail-closed（decision-001 §3/§4）。
+    leading_ws = raw_degree_quote_text[
+        : len(raw_degree_quote_text) - len(raw_degree_quote_text.lstrip())
+    ]
+    degree_leading_ok = all(ch == " " for ch in leading_ws)
     degree_span = _verify("degree_level", degree_quote)
     if degree_span is None:
         degree = DegreeLevel.UNKNOWN
-    elif degree == DegreeLevel.UNKNOWN or not _degree_quote_matches(degree, degree_span.quote):
-        # quote 命中但与学历等级语义不符（或等级未知）：保持 unknown
+    elif (
+        not degree_leading_ok
+        or degree == DegreeLevel.UNKNOWN
+        or not _degree_quote_matches(degree, degree_span.quote)
+    ):
+        # quote 命中但与学历等级语义不符（或等级未知/前导非法空白）：保持 unknown
         _reject("degree_level", degree_quote)
         degree = DegreeLevel.UNKNOWN
     else:
