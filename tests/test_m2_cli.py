@@ -98,6 +98,30 @@ def test_cli_interview_json_and_human(tmp_path):
     assert "prompt_hash" in out or "persona" in out.lower()
 
 
+def test_cli_interview_early_end_without_answer_skips_evaluation(tmp_path):
+    """CLI 级回归：空 answer + early_end 只收尾，不把结束提示语当答案评分。"""
+    asyncio.run(_seed(tmp_path))
+    answers_json = json.dumps([{"answer": "", "early_end": True}], ensure_ascii=False)
+    proc = _run_cli(
+        "interview",
+        "--data-dir",
+        str(tmp_path),
+        "--interview-id",
+        "iv-cli-early-empty",
+        "--answers-json",
+        answers_json,
+        "--json",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    summary = _parse_json_stdout(proc.stdout)
+    report = summary["report"]
+    assert report["recommendation"] == "待定"
+    assert report["score_status"] == "no_scores"
+    assert report["average_score"] is None
+    assert report["question_scores"] == []
+    assert report["turn_count"] == 0
+
+
 def test_cli_interview_error_paths_and_exit_codes(tmp_path):
     empty = tmp_path / "empty"
     empty.mkdir()

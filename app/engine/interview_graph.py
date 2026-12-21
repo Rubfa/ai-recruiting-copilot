@@ -28,6 +28,7 @@ from langgraph.types import interrupt
 
 from app.core.config import ConfigBundle, load_config
 from app.engine.interview_state import InterviewState
+from app.engine.state_utils import answered_turn_count
 from app.engine.step_recorder import (
     INTERVIEW_GRAPH_ID,
     INTERVIEW_GRAPH_VERSION,
@@ -1079,6 +1080,7 @@ async def update_state_node(
             "action": action,
             "answer": answer,
             "reply": state.get("reply", ""),
+            "skip_evaluation": bool(state.get("skip_evaluation")),
         }
     ]
     action_history = list(state.get("action_history") or []) + [action]
@@ -1497,7 +1499,7 @@ def _final_report_with_runtime(
         "score_status": score_gate["score_status"],
         "score_confidence": score_gate["score_confidence"],
         "score_coverage": score_gate["score_coverage"],
-        "turn_count": int(state.get("turn_no", 0)),
+        "turn_count": answered_turn_count(state),
         "action_history": list(state.get("action_history") or []),
         "evidence_refs": evidence_refs,
         "unexamined_items": unexamined,
@@ -1569,7 +1571,7 @@ async def final_report_node(
         "score_status": score_gate["score_status"],
         "score_confidence": score_gate["score_confidence"],
         "score_coverage": score_gate["score_coverage"],
-        "turn_count": int(state.get("turn_no", 0)),
+        "turn_count": answered_turn_count(state),
         "action_history": list(state.get("action_history") or []),
         "evidence_refs": [],
         "unexamined_items": unexamined,

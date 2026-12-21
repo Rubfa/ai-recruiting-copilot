@@ -37,6 +37,7 @@ from app.engine.interview_graph import (
     thread_id_for_interview,
 )
 from app.engine.step_recorder import step_trace_scope
+from app.engine.state_utils import answered_turn_count
 from app.providers.llm import LLMProvider, MockProvider, create_provider_from_settings
 from app.skills import SkillRegistry, build_interview_registry
 
@@ -498,7 +499,7 @@ class InterviewService:
             "status": status,
             "phase": _safe_phase(stored_state.get("phase")),
             "state_json": json.dumps(stored_state, ensure_ascii=False),
-            "turn_count": int(stored_state.get("turn_no") or 0),
+            "turn_count": answered_turn_count(stored_state),
             "started_at": str((row or {}).get("started_at") or now),
             "ended_at": ended_at if ended_at is not None else (row or {}).get("ended_at"),
             "created_at": str((row or {}).get("created_at") or now),
@@ -1155,7 +1156,7 @@ class InterviewService:
                 interrupt_payload=new_payload,
                 state=state,
                 report=report_row,
-                turn_no=int(state.get("turn_no") or 0),
+                turn_no=answered_turn_count(state),
                 pending_rounds=int((new_payload or {}).get("pending_rounds") or 0),
                 already_processed=int(state.get("turn_no") or 0) == before_turn,
             )
@@ -1299,7 +1300,7 @@ class InterviewService:
                     interrupt_payload=new_payload,
                     state=state,
                     report=await self.store.get_interview_report(iid),
-                    turn_no=int(state.get("turn_no") or 0),
+                    turn_no=answered_turn_count(state),
                     pending_rounds=pending_count,
                 )
 
@@ -1324,7 +1325,7 @@ class InterviewService:
             except ValueError as exc:
                 raise InterviewValidationError(str(exc), code="HR_REASON_REQUIRED", http_status=422) from exc
 
-            turn_count = int(state.get("turn_no") or 0)
+            turn_count = answered_turn_count(state)
             await self.store.save_interview_message(
                 {
                     "interview_id": iid,

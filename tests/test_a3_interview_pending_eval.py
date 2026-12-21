@@ -275,9 +275,9 @@ def test_crash_recovery_requeues_row_from_input_json(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_interview_graph_topology_snapshot_unchanged() -> None:
+def test_interview_graph_topology_snapshot_unchanged(tmp_path) -> None:
     """A3b 不改冻结图拓扑：12 主节点 + fallback_plan，await_answer/hr_decide 两处 interrupt。"""
-    settings = _settings(__import__("pathlib").Path("."))
+    settings = _settings(tmp_path)
     from app.core.runtime_cache import resolve_runtime_bundle
 
     bundle, _ = resolve_runtime_bundle(settings)

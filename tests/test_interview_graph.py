@@ -619,6 +619,7 @@ async def test_update_state_and_evaluate_follow_plan(bundle):
 # 9. 终评覆盖门控：只答一题/提前结束不得按首题均分给推荐
 # --------------------------------------------------------------------------- #
 def test_score_coverage_gate_blocks_sparse_or_early_end_recommendation(bundle):
+    assert bundle.interview["min_dimension_coverage_for_recommendation"] == 0.5
     sparse = {f"d{i:02d}": (8.0 if i <= 2 else None) for i in range(1, 12)}
     gate = ig._score_coverage_gate(
         sparse,
@@ -662,6 +663,23 @@ def test_score_coverage_gate_blocks_sparse_or_early_end_recommendation(bundle):
     assert partial_high["recommendation"] == "推荐"
     assert partial_high["score_status"] == "ok"
     assert partial_high["score_confidence"] == "medium"
+
+    # 阈值来自 config/interview.yaml：提高到 0.75 后同一 6/11 覆盖应被门控为待定
+    strict_bundle = dataclasses.replace(
+        bundle, interview={**bundle.interview, "min_dimension_coverage_for_recommendation": 0.75}
+    )
+    strict = ig._score_coverage_gate(
+        {f"d{i:02d}": (9.0 if i <= 6 else None) for i in range(1, 12)},
+        strict_bundle,
+        avg=9.0,
+        early_end=False,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+    )
+    assert strict["recommendation"] == "待定"
+    assert strict["score_status"] == "insufficient_coverage"
+    assert strict["score_coverage"]["min_coverage_ratio"] == 0.75
 
     full = {f"d{i:02d}": 9.0 for i in range(1, 12)}
     strong = ig._score_coverage_gate(
@@ -711,6 +729,7 @@ async def test_early_end_notice_skips_evaluation_and_reports_insufficient(bundle
     report = state["final_report"]
     assert report["recommendation"] == "待定"
     assert report["score_status"] == "early_end"
+    assert report["turn_count"] == 1, "报告轮次只计真实回答，不计收尾提示"
     assert report["score_coverage"]["scored_dimensions"] == 1
     assert report["score_coverage"]["total_dimensions"] == 2
     assert report["score_coverage"]["sufficient_for_recommendation"] is False
