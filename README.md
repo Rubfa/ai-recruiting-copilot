@@ -329,7 +329,7 @@ must_have_refs 必须逐字来自 job.must_have；evidence_refs 只能来自给�
 ### 1）安装后端依赖并准备 `.env`
 
 ```powershell
-git clone <your-repo-url> AI_meeting
+git clone https://github.com/Rubfa/ai-recruiting-copilot.git AI_meeting
 Set-Location AI_meeting
 
 python -m venv .venv
