@@ -596,6 +596,19 @@ class ScreeningEngine:
             state=state,
         )
 
+    async def reset_thread(self, application_id: str, run_version: int = 1) -> None:
+        """重试首筛前清理旧 checkpoint 线程（与 start/resume 同 (app, version) 锁串行）。
+
+        仅在上一轮首筛任务已 failed/cancelled 且没有可交付业务终态时由
+        ScreeningJobManager 调用；删除 checkpoints/writes/blobs 中该 thread_id 的记录，
+        使同 (application_id, run_version) 可以重新 start。
+        """
+        self._require()
+        assert self._saver is not None
+        tid = thread_id_for(application_id, run_version)
+        async with self.run_guard(application_id, run_version):
+            await self._saver.adelete_thread(tid)
+
     async def continue_run(
         self, application_id: str, *, run_version: int = 1, trace_id: str = ""
     ) -> EngineResult:

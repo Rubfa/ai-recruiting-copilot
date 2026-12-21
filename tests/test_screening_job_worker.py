@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.db import BusinessStore
-from app.core.settings import Settings, load_settings
+from app.core.settings import load_settings
 from app.engine import step_recorder
 from app.engine.service import EngineResult
 from app.services.job_cancel import ScreeningJobCancelled, job_cancel_scope
@@ -125,6 +125,7 @@ async def test_worker_mode_submit_queues_and_background_executes(tmp_path: Path)
             assert done["error_code"] == "PROJECTION_FAILED"
     finally:
         await manager.stop()
+        await store.close()
     assert manager._started is False
     assert manager._worker_tasks == []
 

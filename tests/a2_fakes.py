@@ -26,6 +26,10 @@ class FakeEngine:
     async def get_snapshot(self, app_id: str, run_version: int = 1) -> Any:
         return self.snapshots.get((app_id, int(run_version)))
 
+    async def reset_thread(self, app_id: str, run_version: int = 1) -> None:
+        self.calls.append(("reset_thread", (app_id, int(run_version)), {}))
+        self.snapshots.pop((app_id, int(run_version)), None)
+
     async def record_awaiting_hr_run(self, result: EngineResult) -> bool:
         state = result.state or {}
         payload = result.interrupt_payload or {}

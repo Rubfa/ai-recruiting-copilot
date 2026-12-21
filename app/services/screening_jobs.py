@@ -46,6 +46,37 @@ FINAL_RUN_STATUSES: frozenset[str] = frozenset(
         RunStatus.ERROR.value,
     }
 )
+# 可交付/只读业务终态：已有这些运行行或 checkpoint 状态时必须按 SCREENING_EXISTS 拒绝重试。
+# error 不在此列：上一轮首筛 failed/cancelled 或运行行 error 时允许重跑。
+DELIVERABLE_RUN_STATUSES: frozenset[str] = frozenset(
+    {
+        RunStatus.AWAITING_HR.value,
+        RunStatus.REJECTED_BY_HR.value,
+        RunStatus.REJECTED_HARD_GATE.value,
+        RunStatus.NEEDS_MANUAL_EDUCATION.value,
+        RunStatus.UNQUALIFIED.value,
+        RunStatus.COMPLETED.value,
+    }
+)
+
+
+def is_retryable_screen_attempt(
+    run_row: dict[str, Any] | None, latest_screen_job: dict[str, Any] | None
+) -> bool:
+    """判断同 (application_id, v1) 是否允许重试首筛（API 预检与 worker 清理共用口径）。
+
+    - 运行行处于可交付终态（awaiting_hr/completed/rejected_* 等）→ 不可重试；
+    - 最近一次 screen 任务 failed/cancelled 且运行行不是可交付终态 → 可重试；
+    - 运行行 status=error（图级失败）→ 可重试（即使该任务本身投影为 succeeded）；
+    - 其余（无失败任务、活跃任务由调用方先以 SCREENING_JOB_ACTIVE 拒绝）→ 不可重试。
+    """
+    run_status = str((run_row or {}).get("status") or "")
+    if run_status in DELIVERABLE_RUN_STATUSES:
+        return False
+    latest_status = str((latest_screen_job or {}).get("status") or "")
+    if latest_status in ("failed", "cancelled"):
+        return True
+    return run_status == RunStatus.ERROR.value
 
 
 class ProjectionFailedError(RuntimeError):
@@ -578,10 +609,33 @@ class ScreeningJobManager:
         trace_id = str(request.get("trace_id") or job.get("trace_id") or "")
         return app_id, job_spec, text, doc_id, trace_id  # type: ignore[return-value]
 
+    async def _prepare_screen_retry_if_stale(self, app_id: str, ver: int) -> None:
+        """重试首筛前清理旧 checkpoint 与可重试残留行（只在非可交付态时执行）。"""
+        snap = await self.engine.get_snapshot(app_id, ver)
+        values = getattr(snap, "values", None) if snap is not None else None
+        has_snap = bool(values)
+        row = await self.store.get_run(app_id, ver)
+        if not has_snap and row is None:
+            return
+        row_status = str((row or {}).get("status") or "")
+        if row_status in DELIVERABLE_RUN_STATUSES:
+            raise ScreeningJobExecuteError("SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
+        if has_snap:
+            snap_status = str((values or {}).get("status") or "")
+            interrupts = getattr(snap, "interrupts", None) or ()
+            if snap_status in DELIVERABLE_RUN_STATUSES or interrupts:
+                raise ScreeningJobExecuteError("SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
+        await self.engine.reset_thread(app_id, ver)
+        await self.store.delete_retryable_screening_run(app_id, ver)
+
     async def _execute_screen(self, job: dict[str, Any]) -> None:
         app_id = str(job.get("application_id") or "")
         ver = int(job.get("run_version") or 1)
         app_id, job_spec, text, doc_id, trace_id = await self._build_screen_inputs(job)
+        check_job_cancelled()
+        # 上一轮首筛 failed/cancelled（或 run status=error）后的重试：先清掉旧线程与残留行再重新 start；
+        # 全新申请无快照/运行行时该函数直接返回，不触碰任何状态。
+        await self._prepare_screen_retry_if_stale(app_id, ver)
         check_job_cancelled()
         result = await self.engine.start(
             app_id,
@@ -857,12 +911,14 @@ class ScreeningJobManager:
 
 __all__ = [
     "ACTIVE_JOB_STATUSES",
+    "DELIVERABLE_RUN_STATUSES",
     "FINAL_RUN_STATUSES",
     "ProjectionFailedError",
     "ScreeningJobActiveError",
     "ScreeningJobExecuteError",
     "ScreeningJobIdempotencyConflictError",
     "ScreeningJobManager",
+    "is_retryable_screen_attempt",
     "job_api_status",
     "job_public_view",
 ]

@@ -189,6 +189,75 @@ def test_post_screening_returns_202_job_id_and_idempotency(env):
     assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
 
 
+def test_failed_screen_job_retry_cleans_stale_error_run_and_allows_new_job(env):
+    """失败任务无终态可交付 run 时允许重试：清理旧 error 投影并正常走到终态。"""
+    client, db_path = env
+    job_id, doc_id = _make_job_and_doc(client)
+    app_id = "app-failed-retry"
+    old_sj = "sj:app-failed-retry:v1:screen:failed"
+    _insert_run(db_path, app_id, job_id, doc_id, status="error")
+    _seed_job(
+        db_path,
+        job_id=old_sj,
+        application_id=app_id,
+        action="screen",
+        status="failed",
+        stage="resume_extract",
+        request={"job_id": job_id, "resume_doc_id": doc_id},
+    )
+    # 种子任务时间早于本次重试创建的新任务（默认种子时间 12:00Z 可能晚于测试运行时刻）。
+    _sql(db_path, "UPDATE screening_jobs SET created_at=?, updated_at=? WHERE job_id=?", ("2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", old_sj))
+    resp = client.post(
+        "/api/screenings",
+        json={"application_id": app_id, "job_id": job_id, "resume_doc_id": doc_id},
+        headers={"Idempotency-Key": "retry-after-failed-1"},
+    )
+    assert resp.status_code == 202, resp.text
+    data = resp.json()["data"]
+    assert data["job_id"] != old_sj
+    got = client.get(f"/api/screenings/{app_id}?run_version=1")
+    assert got.status_code == 200, got.text
+    view = got.json()["data"]
+    assert view["screening_job_id"] == data["job_id"]
+    assert view["status"] in ("awaiting_hr", "rejected_hard_gate", "needs_manual_education")
+    assert view["review_stage"] == "final"
+    job_rows = {
+        row["job_id"]: dict(row)
+        for row in _rows(db_path, "SELECT job_id, status FROM screening_jobs WHERE application_id=?", (app_id,))
+    }
+    assert job_rows[old_sj]["status"] == "failed"
+    assert job_rows[data["job_id"]]["status"] == "succeeded"
+    # 终态已交付后再次 POST 仍按 SCREENING_EXISTS 冲突拒绝
+    conflict = client.post(
+        "/api/screenings",
+        json={"application_id": app_id, "job_id": job_id, "resume_doc_id": doc_id},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "SCREENING_EXISTS"
+
+
+def test_post_screening_while_screen_job_active_still_conflicts(env):
+    """存在活跃任务时仍返回 409 SCREENING_JOB_ACTIVE，不因重试放开而绕过。"""
+    client, db_path = env
+    job_id, doc_id = _make_job_and_doc(client)
+    app_id = "app-active-conflict"
+    _seed_job(
+        db_path,
+        job_id="sj:app-active-conflict:v1:screen:active",
+        application_id=app_id,
+        action="screen",
+        status="running",
+        stage="resume_extract",
+        request={"job_id": job_id, "resume_doc_id": doc_id},
+    )
+    resp = client.post(
+        "/api/screenings",
+        json={"application_id": app_id, "job_id": job_id, "resume_doc_id": doc_id},
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "SCREENING_JOB_ACTIVE"
+
+
 def test_queued_job_matrix_list_events_report_decision_cancel(env):
     client, db_path = env
     job_id, doc_id = _make_job_and_doc(client)

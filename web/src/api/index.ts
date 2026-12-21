@@ -108,7 +108,7 @@ export function createScreening(
 export function cancelScreening(applicationId: string, runVersion?: number): Promise<ScreeningJobData> {
   return request<ScreeningJobData>(
     `${API_BASE}/screenings/${encodeURIComponent(applicationId)}/cancel`,
-    { query: { run_version: runVersion } },
+    { method: 'POST', query: { run_version: runVersion } },
   )
 }
 

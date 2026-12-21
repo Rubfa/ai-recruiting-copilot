@@ -720,6 +720,28 @@ class BusinessStore:
         )
         await self._conn.commit()
 
+    @_serialized_write
+    async def delete_retryable_screening_run(
+        self, application_id: str, run_version: int = 1
+    ) -> bool:
+        """清理可重试首筛残留的产物行（pending/error 运行行 + 同版本旧报告）。
+
+        可交付终态（awaiting_hr/completed/rejected_* 等）永不删除，返回 False 且不写库；
+        用于上一轮首筛任务 failed/cancelled 后的同 app/version 重试。
+        """
+        cur = await self._conn.execute(
+            "DELETE FROM screening_runs WHERE application_id=? AND run_version=? "
+            "AND status IN ('pending','error')",
+            (application_id, int(run_version)),
+        )
+        deleted = int(cur.rowcount or 0) > 0
+        await self._conn.execute(
+            "DELETE FROM match_reports WHERE application_id=? AND run_version=?",
+            (application_id, int(run_version)),
+        )
+        await self._conn.commit()
+        return deleted
+
     async def get_run(self, application_id: str, run_version: int) -> dict[str, Any] | None:
         cur = await self._conn.execute(
             "SELECT * FROM screening_runs WHERE application_id=? AND run_version=?",
@@ -1172,7 +1194,8 @@ class BusinessStore:
         if action:
             sql += " AND action=?"
             args.append(action)
-        sql += " ORDER BY created_at DESC, job_id DESC LIMIT 1"
+        # created_at 为秒级精度：同一秒内多次入队（如取消→立即重试）必须用插入顺序 rowid 兜底，不能用随机 job_id。
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
         cur = await self._conn.execute(sql, tuple(args))
         row = await cur.fetchone()
         return _decode_screening_job_row(dict(row)) if row is not None else None
@@ -1195,7 +1218,7 @@ class BusinessStore:
             placeholders = ",".join("?" for _ in statuses)
             sql += f" AND status IN ({placeholders})"
             args.extend(statuses)
-        sql += " ORDER BY updated_at DESC, created_at DESC, job_id DESC"
+        sql += " ORDER BY updated_at DESC, created_at DESC, rowid DESC"
         cur = await self._conn.execute(sql, tuple(args))
         return [_decode_screening_job_row(dict(r)) for r in await cur.fetchall()]
 

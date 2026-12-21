@@ -67,10 +67,18 @@
 ## 5. 前端状态
 
 - 候选人列表：排队/运行中/取消中显示状态与中文阶段（`stage`），每 2s 静默刷新；活跃行提供「取消」，`error`/`cancelled` 行提供「重试」。列表加载对活跃/取消状态跳过 `/report` 请求，避免 404/409 控制台噪音。
-- 匹配报告页：无报告且任务排队/执行/取消中显示任务状态卡片（状态、阶段、进度条、刷新、取消、返回）；有报告且活跃任务显示顶部运行中横幅并禁用重复决策（按钮 `isActionable` 为 false）；自动每 1.5s 刷新直到终态。提交通过/驳回后进入后台处理态并自动刷新；驳回等待任务完成后自动切到新版本；409 `SCREENING_JOB_ACTIVE` 有明确错误提示。
+- 匹配报告页：无报告且任务排队/执行/取消中显示任务状态卡片（状态、阶段、进度条、刷新、取消、返回）；无报告且任务已取消/失败时显示「任务已取消」或错误态专用面板，不显示「匹配报告尚未生成」；有报告且活跃任务显示顶部运行中横幅并禁用重复决策（按钮 `isActionable` 为 false）；自动每 1.5s 刷新直到终态。提交通过/驳回后进入后台处理态并自动刷新；驳回等待任务完成后自动切到新版本；409 `SCREENING_JOB_ACTIVE` 有明确错误提示。
 - 题单详情页：`status=generating` 显示生成中面板并每 1.5s 自动刷新，完成后显示锁版题单；取消/失败后经后端 404 语义进入空态。
 - 题单列表页：展示生成中横幅（可点进详情），自动 2s 刷新。
 - 面试 SSE 重连修复：`Last-Event-ID: <turn>.start` 或 `<turn>.<seq>` 重连不再用同 id 重发 `turn_start`，只补该轮后续 `reply_chunk`；`<turn>.complete` 跳过整轮。
+
+## 5.1 复评 P1/P2 返修口径（2026-12-21）
+
+- **可重试首筛（P1-1）**：同 `(application_id, run_version)` 上一轮 `screen` 任务为 `failed`/`cancelled`（或运行行 `status=error`）且不存在可交付终态（`awaiting_hr`/`completed`/`rejected_by_hr`/`rejected_hard_gate`/`needs_manual_education`/`unqualified`）与 interrupt 时，再次 `POST /api/screenings` 返回 202；worker 在执行前清理旧 checkpoint 线程（`engine.reset_thread`）与可重试残留运行行/旧报告，然后重新 `engine.start`。已有可交付终态或活跃任务仍按 409 `SCREENING_EXISTS` / `SCREENING_JOB_ACTIVE` 拒绝。
+- **取消态投影一致性（P1-2）**：列表与详情对非终态运行行的最近 `failed`/`cancelled` 任务使用同一覆盖规则，详情返回 `status=cancelled|error`、`job_id`、`job_status`、`stage`，前端展示「本次后台任务已取消」而非「匹配报告尚未生成」。
+- **取消按钮请求方法**：前端 `cancelScreening` 显式使用 `POST`（与 `POST /api/screenings/{app}/cancel` 对齐）。
+- **同秒任务排序**：`screening_jobs.created_at` 为秒级精度，`get_latest_screening_job`/`list_screening_jobs` 以 `rowid DESC` 兜底，避免同一秒内取消→重试时随机 `job_id` 决定“最新任务”。
+- **测试补齐**：新增 `tests/test_screening_job_real_cancel_retry.py`（真实 `ScreeningEngine` + 真实 checkpointer + worker 模式：运行中取消 → 详情/列表一致 → 同 app 重试至 awaiting_hr → 重复 POST 仍 409）；`tests/test_screening_job_api_matrix.py` 新增 failed 任务清理旧 error 投影后重试成功、活跃任务仍 409 `SCREENING_JOB_ACTIVE` 用例；新增浏览器 E2E `web/e2e/zzzz-a2-jobs.spec.ts`（候选人列表取消运行中任务 → 出现重试按钮并重新提交；直接打开取消态报告详情页展示「任务已取消」面板且不出现「匹配报告尚未生成」）；`test_worker_stop...` 用例补 `store.close()`，消除 `PytestUnhandledThreadExceptionWarning`。
 
 ## 6. SLO 口径（阶段 1）
 
@@ -82,8 +90,8 @@
 使用项目 venv 或隔离 shim（本机若 `.venv` 临时目录异常，用 TMP 指向可写目录）：
 
 ```powershell
-pytest tests/test_screening_jobs_db.py tests/test_screening_job_api_matrix.py tests/test_screening_job_decision_precheck.py tests/test_screening_job_recovery.py tests/test_screening_job_cancel.py tests/test_screening_job_worker.py -q
-pytest --collect-only -q   # 906 tests
+pytest tests/test_screening_jobs_db.py tests/test_screening_job_api_matrix.py tests/test_screening_job_decision_precheck.py tests/test_screening_job_recovery.py tests/test_screening_job_cancel.py tests/test_screening_job_worker.py tests/test_screening_job_real_cancel_retry.py -q
+pytest --collect-only -q   # 909 tests
 pytest -q                  # 全量
 python scripts/check_docs_consistency.py
 git diff --check
@@ -114,7 +122,7 @@ Set-Location "D:\PythonProject\AI_ meeting"
 2. 界面/接口走查：
    - 上传 1–2 份真实简历并开始筛选：`POST /api/screenings` 应在 1s 内返回 202 + `job_id`（记录响应时间）；前端立即进入排队/阶段展示；刷新页面后阶段/状态不丢；等待 `awaiting_hr` 后自动出报告，无假分/占位分。
    - 点击通过：202 后报告页显示生成中横幅，题单详情页显示生成中并在完成后自动出锁版题单；导出 JSON/MD 成功。
-   - 另起一份简历：筛选运行中点击取消，确认状态进入 `cancelling` 并在节点边界落 `cancelled`（无半成品报告/决策）；再测试停止服务重启后的启动恢复（可选：强杀进程后重启，观察 `recovery_count` 与投影恢复，不重复生成已终态数据）。
+   - 另起一份简历：筛选运行中点击取消，确认状态进入 `cancelling` 并在节点边界落 `cancelled`（无半成品报告/决策）；同刻检查 `GET /api/screenings/{app}?run_version=1` 与 `GET /api/screenings`，两者均为 `cancelled` 且带任务 `job_id`/`stage`；打开报告页显示「任务已取消」专用面板，不出现「匹配报告尚未生成」；回到候选人列表点击「重试」，确认 `POST /api/screenings` 返回 202 新任务并可正常走到 `awaiting_hr` 与报告（重复 POST 仍 409）。再验证失败任务重试（若首轮筛选失败且无终态可交付 run，重试可清理旧投影并成功）与终态/活跃任务 409 冲突；再测试停止服务重启后的启动恢复（可选：强杀进程后重启，观察 `recovery_count` 与投影恢复，不重复生成已终态数据）。
    - 检查日志/响应不含简历原文或 API Key；`screening_jobs.request_json` 不含简历正文。
 3. 记录指标：入队响应时间 P50/P95、端到端耗时、是否出现 `cancelling` 卡死/重复投影/409 误门控；结果写入验收记录（区分 Mock 自动化与真实 E2E）。
 

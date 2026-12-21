@@ -39,7 +39,9 @@ from app.core.db import (
 )
 from app.services.screening_jobs import (
     ACTIVE_JOB_STATUSES,
+    DELIVERABLE_RUN_STATUSES,
     ScreeningJobManager,
+    is_retryable_screen_attempt,
     job_api_status,
     job_public_view,
 )
@@ -1162,11 +1164,25 @@ def create_app(
         except (ObjectStoreError, FileNotFoundError, OSError, UnicodeDecodeError) as exc:
             raise ApiError(422, "DOCUMENT_CONTENT_MISSING", f"简历解析内容不可读: {_safe_message(exc)}")
         snap = await engine.get_snapshot(app_id, 1)
-        if snap is not None and getattr(snap, "values", None):
-            raise ApiError(409, "SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
+        run_row = await store.get_run(app_id, 1)
         active = await store.get_active_screening_job(app_id)
         if active is not None:
             raise ApiError(409, "SCREENING_JOB_ACTIVE", "该申请已有进行中的任务，请等待完成或先取消")
+        has_state = snap is not None and bool(getattr(snap, "values", None))
+        if has_state or run_row is not None:
+            latest_screen = await store.get_latest_screening_job(
+                app_id, run_version=1, action="screen"
+            )
+            snap_values = (getattr(snap, "values", None) or {}) if snap is not None else {}
+            snap_status = str(snap_values.get("status") or "")
+            snap_interrupted = bool(getattr(snap, "interrupts", None) or ())
+            retryable = (
+                is_retryable_screen_attempt(run_row, latest_screen)
+                and not snap_interrupted
+                and snap_status not in DELIVERABLE_RUN_STATUSES
+            )
+            if not retryable:
+                raise ApiError(409, "SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
         try:
             job_row, idempotent = await manager.submit(
                 action="screen",
@@ -1398,6 +1414,11 @@ def create_app(
                     "stage": str(job_row.get("stage") or ""),
                     "progress": job_row.get("progress") or {},
                     "review_stage": "preliminary",
+                    "task_job_id": str(job_row.get("job_id") or ""),
+                    "job_created_at": job_row.get("created_at") or "",
+                    "job_updated_at": job_row.get("updated_at") or "",
+                    "error_code": job_row.get("error_code") or "",
+                    "error_message": job_row.get("error_message") or "",
                     "cancel_requested": bool(job_row.get("cancel_requested_at")),
                 }
             )
@@ -1466,7 +1487,11 @@ def create_app(
 
         if active is not None:
             view = _job_overlay(view, active)
-        elif job is not None and str(job.get("status") or "") == "failed" and not _review_stage_for(view) == "final":
+        elif (
+            job is not None
+            and str(job.get("status") or "") in ("failed", "cancelled")
+            and not _review_stage_for(view) == "final"
+        ):
             view = _job_overlay(view, job)
         else:
             view = dict(view)
