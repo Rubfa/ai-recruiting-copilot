@@ -46,6 +46,7 @@ FORBIDDEN = [
     ("manifest." + "yaml", ()),  # 旧扩展名已全量迁 JSON，任何出现都视为回退
     ("85.06%", ()),  # 错误覆盖率口径（行+分支综合 Cover 误写为行覆盖率）
     ("79.43%", ()),  # 不可复现的错误分支覆盖率
+    ("S4 待启动", ()),  # S4 自动化签收通过后，README/计划不得再回退为待启动
 ]
 
 # A2. 条件允许：只有“旧称/已废弃/此前”这类历史说明行可提旧名
@@ -181,6 +182,11 @@ def main() -> int:
 
     # C. README 本地 Markdown 链接存在性
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # C2. README 状态、TOC 与章节标题必须一致（防“状态表已更新、TOC/标题仍写待启动”漏网）
+    if "S4 自动化签收通过" in readme:
+        for i, line in enumerate(readme.splitlines(), 1):
+            if line.lstrip().startswith(("- [简历筛选整体流程", "## 简历筛选整体流程")) and "S4 自动化签收通过" not in line:
+                problems.append(f"README.md:{i}: S4 TOC/标题状态未同步 → {line.strip()[:120]}")
     for m in re.finditer(r"\]\(([^)]+)\)", readme):
         target = m.group(1).strip()
         if target.startswith(("http://", "https://", "#", "mailto:")):
