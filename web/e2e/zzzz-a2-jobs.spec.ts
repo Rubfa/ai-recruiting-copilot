@@ -212,3 +212,29 @@ test('A2 匹配报告页：取消态展示任务已取消而非报告缺失', as
   await expect(page.getByText('匹配报告尚未生成')).toHaveCount(0)
   tracker.assertClean()
 })
+
+test('A2 匹配报告页：运行中轮询静默刷新，不切全屏加载骨架', async ({ page }) => {
+  const tracker = trackPage(page)
+  await installScreeningRoutes(page, 'running')
+  await page.goto(`/reports/${APP_ID}?run_version=1`)
+  await expect(page.locator('[data-testid="report-detail-page"]')).toBeVisible({ timeout: 30_000 })
+  const panel = page.locator('[data-testid="report-job-status"]')
+  await expect(panel).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-testid="report-job-stage"]')).toContainText('解析简历画像')
+
+  // 等待至少 2 个轮询周期（每 1.5 秒一次）：期间整页加载骨架不得再次出现
+  const loadingSeen = await page.evaluate(async () => {
+    let seen = false
+    const check = (): void => {
+      if (document.body.innerText.includes('正在加载匹配报告与证据')) seen = true
+    }
+    const observer = new MutationObserver(check)
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    await new Promise((resolve) => window.setTimeout(resolve, 3400))
+    observer.disconnect()
+    return seen
+  })
+  expect(loadingSeen).toBe(false)
+  await expect(panel).toBeVisible()
+  tracker.assertClean()
+})

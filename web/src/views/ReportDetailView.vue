@@ -655,12 +655,15 @@ function parseVersion(value: unknown): number | null {
   return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : null
 }
 
-async function load(version?: number): Promise<void> {
+async function load(version?: number, options: { silent?: boolean } = {}): Promise<void> {
   if (!applicationId.value) return
+  const silent = Boolean(options.silent)
   clearJobPoll()
-  loading.value = true
-  error.value = ''
-  notFound.value = false
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+    notFound.value = false
+  }
   try {
     // 新创建的运行在 HR 首次决策前可能尚未落 screening_runs 行（仅存在于图 checkpoint），
     // 列表接口可能查不到当前运行；页面以 getScreening 的实时视图为准，列表只用于版本切换。
@@ -737,6 +740,11 @@ async function load(version?: number): Promise<void> {
       listDecisions(applicationId.value),
     ])
     view.value = viewData
+    if (silent) {
+      // 静默刷新已拿到最新视图：清除旧的找不到/错误状态，避免残留提示
+      notFound.value = false
+      error.value = ''
+    }
     if (viewData.run_version && Number(viewData.run_version) !== currentVersion.value) {
       currentVersion.value = Number(viewData.run_version)
     }
@@ -776,6 +784,10 @@ async function load(version?: number): Promise<void> {
     activeDecision.value = ''
     decisionReason.value = ''
   } catch (err) {
+    if (silent) {
+      // 后台轮询/提交后静默刷新失败不打断当前页面，等待下一次轮询重试
+      return
+    }
     if (err instanceof ApiClientError && err.status === 404) {
       notFound.value = true
     } else if (err instanceof ApiClientError && err.code === 'REPORT_NOT_FOUND') {
@@ -793,7 +805,7 @@ function scheduleJobPoll(): void {
   clearJobPoll()
   jobPollTimer = window.setTimeout(() => {
     jobPollTimer = null
-    if (isJobActive.value) void load(currentVersion.value)
+    if (isJobActive.value) void load(currentVersion.value, { silent: true })
   }, 1500)
 }
 
@@ -804,7 +816,7 @@ async function handleCancelJob(): Promise<void> {
     const res = await cancelScreening(applicationId.value, currentVersion.value)
     decisionNotice.value =
       res.status === 'cancelled' ? '任务已取消。' : '已请求取消，等待当前步骤安全退出…'
-    await load(currentVersion.value)
+    await load(currentVersion.value, { silent: true })
   } catch (err) {
     decisionError.value = errorMessage(err, '取消任务失败，请稍后重试。')
   } finally {
@@ -813,7 +825,7 @@ async function handleCancelJob(): Promise<void> {
 }
 
 function refresh(): void {
-  void load(currentVersion.value)
+  void load(currentVersion.value, { silent: true })
 }
 
 function goVersion(value: string | number): void {
@@ -867,27 +879,27 @@ async function handleSubmitDecision(): Promise<void> {
     if (decision === '待定') {
       ElMessage.success('已记录「待定」：流程保持待 HR 决策，可稍后再次决策。')
       decisionNotice.value = '已记录待定，流程保持挂起；可在同一版本再次提交决策。'
-      await load(currentV)
+      await load(currentV, { silent: true })
     } else if (decision === '驳回') {
       const nextVersion = currentV + 1
       ElMessage.success(`已提交驳回 v${currentV}，正在后台重跑并生成新版本 v${nextVersion}…`)
       decisionNotice.value = `已提交驳回 v${currentV}；后台任务处理中，完成后将自动切换到新版本 v${nextVersion}。`
-      await load(currentV)
+      await load(currentV, { silent: true })
       const finished = await waitForScreeningJob(applicationId.value, currentV, { intervalMs: 800 })
       if (finished && (finished.status === 'error' || finished.status === 'cancelled')) {
         ElMessage.error('驳回后台任务未成功完成，请查看任务状态后重试。')
-        await load(currentV)
+        await load(currentV, { silent: true })
         return
       }
       ElMessage.success(`已驳回 v${currentV}，已生成新版本 v${nextVersion} 并等待复核。`)
       decisionNotice.value = `已驳回 v${currentV} 并生成新版本 v${nextVersion}；当前查看新版本，原版本保留为只读历史。`
       currentVersion.value = nextVersion
       await router.replace({ path: route.path, query: { ...route.query, run_version: String(nextVersion) } })
-      await load(nextVersion)
+      await load(nextVersion, { silent: true })
     } else {
       ElMessage.success(`已提交 HR 决策「${decision}」，后台正在生成题单并完成收尾…`)
       decisionNotice.value = `已提交终局决策「${decision}」，后台任务处理中；完成后页面会自动刷新。`
-      await load(currentV)
+      await load(currentV, { silent: true })
     }
   } catch (err) {
     if (err instanceof ApiClientError) {
@@ -898,13 +910,13 @@ async function handleSubmitDecision(): Promise<void> {
           '当前运行不在 HR 决策节点（可能已终局或硬门槛未通过），已刷新最新状态。'
         decisionError.value = message
         ElMessage.error(message)
-        await load(currentVersion.value)
+        await load(currentVersion.value, { silent: true })
       } else if (err.code === 'RUN_READ_ONLY') {
         const message =
           '该版本为只读历史版本，请切换到当前版本后再提交决策。'
         decisionError.value = message
         ElMessage.error(message)
-        await load(currentVersion.value)
+        await load(currentVersion.value, { silent: true })
       } else {
         decisionError.value = err.message || '提交 HR 决策失败，请稍后重试。'
       }
