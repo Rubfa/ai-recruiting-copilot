@@ -69,6 +69,22 @@ export interface ResumeDocumentInfo {
   [key: string]: unknown
 }
 
+export interface ResumeContentDocument {
+  doc_id: string
+  kind?: string
+  filename?: string
+  parser?: string
+  parse_status?: string
+  page_count?: number
+  sha256?: string
+}
+
+export interface ResumeContentData {
+  document: ResumeContentDocument
+  text: string
+  raw_available: boolean
+}
+
 export interface ResumeUploadData {
   document?: ResumeDocumentInfo
   parse_status?: string

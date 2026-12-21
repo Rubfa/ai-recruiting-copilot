@@ -21,8 +21,9 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -57,6 +58,29 @@ logger = logging.getLogger(__name__)
 
 # 支持上传解析的简历后缀（与 ingest.parse_file 保持一致）
 _ALLOWED_RESUME_SUFFIXES = {".md", ".markdown", ".txt", ".docx", ".pdf"}
+# 原始简历文件下载时的媒体类型（仅按白名单后缀映射，未知后缀回落为二进制流）
+_RESUME_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
+# 仅 PDF 允许浏览器内联预览；其余一律按附件下载，避免把上传内容当页面渲染（防存储型 XSS）。
+_INLINE_RESUME_SUFFIXES = frozenset({".pdf"})
+
+
+def _content_disposition(disposition: str, filename: str) -> str:
+    """构造 Content-Disposition：清洗控制字符/路径分隔符，ASCII 回退名 + RFC 5987 UTF-8 文件名。"""
+    cleaned = "".join(
+        ch for ch in filename if ch >= " " and ch not in r'\/:*?"<>|'
+    ).strip()[:120] or "resume"
+    ascii_name = "".join(
+        ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in cleaned
+    ) or "resume"
+    return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(cleaned, safe='')}"
+
+
 _DECISION_VALUES = {item.value for item in HRDecision}
 _RERUN_FROM_VALUES = {item.value for item in RerunFrom}
 # 响应/日志里出现的“凭据类环境变量名”一律视为敏感名称（只脱敏名称，不回显任何值）。
@@ -968,6 +992,63 @@ def create_app(
             },
             status_code=201,
         )
+
+    # ------------------------------------------------------------------ #
+    # 原简历查看（HR 在匹配报告中核对完整简历：解析全文 + 原始文件）
+    # ------------------------------------------------------------------ #
+    @application.get("/api/resumes/{doc_id}/content")
+    async def get_resume_content(request: Request, doc_id: str) -> JSONResponse:
+        """返回简历的完整解析文本与原始文件可用性；仅允许 kind=resume 的文档。"""
+        store = _store(request)
+        obj_store = request.app.state.object_store
+        doc = await store.get_document(doc_id)
+        if doc is None or doc.get("kind") != "resume":
+            raise ApiError(404, "RESUME_NOT_FOUND", f"简历文档 {doc_id} 不存在")
+        markdown_ref = str(doc.get("markdown_ref") or "")
+        if not markdown_ref:
+            raise ApiError(422, "RESUME_CONTENT_UNAVAILABLE", f"简历 {doc_id} 缺少解析文本引用")
+        try:
+            text = obj_store.get(markdown_ref).decode("utf-8")
+        except (ObjectStoreError, OSError, UnicodeDecodeError) as exc:
+            raise ApiError(422, "RESUME_CONTENT_UNAVAILABLE", f"简历 {doc_id} 的解析文本不可用") from exc
+        # 原始文件 key 与 persist_parsed_document 写入时保持一致：raw/{doc_id}/{raw_sha256}
+        sha = str(doc.get("sha256") or "")
+        raw_available = bool(sha) and obj_store.exists(f"raw/{doc_id}/{sha}")
+        # 只返回页面所需的白名单字段，不回显对象存储内部路径。
+        document = {
+            "doc_id": doc.get("doc_id"),
+            "kind": doc.get("kind"),
+            "filename": doc.get("filename"),
+            "parser": doc.get("parser"),
+            "parse_status": doc.get("parse_status"),
+            "page_count": doc.get("page_count"),
+            "sha256": doc.get("sha256"),
+        }
+        return _ok(request, {"document": document, "text": text, "raw_available": raw_available})
+
+    @application.get("/api/resumes/{doc_id}/file")
+    async def get_resume_file(request: Request, doc_id: str) -> Response:
+        """返回原始简历文件；PDF 内联预览，其余按附件下载，并禁用内容嗅探与缓存。"""
+        store = _store(request)
+        obj_store = request.app.state.object_store
+        doc = await store.get_document(doc_id)
+        if doc is None or doc.get("kind") != "resume":
+            raise ApiError(404, "RESUME_NOT_FOUND", f"简历文档 {doc_id} 不存在")
+        sha = str(doc.get("sha256") or "")
+        try:
+            raw = obj_store.get(f"raw/{doc_id}/{sha}")
+        except (ObjectStoreError, OSError) as exc:
+            raise ApiError(404, "RESUME_FILE_NOT_FOUND", f"原始简历文件不可用: {doc_id}") from exc
+        suffix = Path(str(doc.get("filename") or "")).suffix.lower()
+        media_type = _RESUME_MEDIA_TYPES.get(suffix, "application/octet-stream")
+        disposition = "inline" if suffix in _INLINE_RESUME_SUFFIXES else "attachment"
+        filename = str(doc.get("filename") or f"{doc_id}{suffix}")
+        headers = {
+            "Content-Disposition": _content_disposition(disposition, filename),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        return Response(content=raw, media_type=media_type, headers=headers)
 
     # ------------------------------------------------------------------ #
     # 筛选运行

@@ -21,6 +21,7 @@ import type {
   PersonaListData,
   QuestionSetData,
   QuestionSetExportData,
+  ResumeContentData,
   ResumeUploadData,
   ScreeningListData,
   ScreeningListQuery,
@@ -63,6 +64,18 @@ export function uploadResume(file: File, jobId?: string): Promise<ResumeUploadDa
   form.append('file', file)
   if (jobId) form.append('job_id', jobId)
   return request<ResumeUploadData>(`${API_BASE}/resumes`, { formData: form })
+}
+
+/** 读取简历解析全文与原始文件可用性；供 HR 在匹配报告中核对原简历。 */
+export function getResumeContent(docId: string): Promise<ResumeContentData> {
+  return request<ResumeContentData>(
+    `${API_BASE}/resumes/${encodeURIComponent(docId)}/content`,
+  )
+}
+
+/** 原简历文件地址（同源 /api；PDF 内联预览，其余按附件下载）。 */
+export function resumeFileUrl(docId: string): string {
+  return `${API_BASE}/resumes/${encodeURIComponent(docId)}/file`
 }
 
 export function listScreenings(

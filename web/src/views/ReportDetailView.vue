@@ -9,7 +9,7 @@
  * - 硬门槛终态、历史只读版本只展示原因，不提供可执行决策按钮；
  * - 四种 HR 决策均要求非空理由；驳回可触发新版本重跑。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -26,11 +26,13 @@ import ScoreRing from '@/components/ScoreRing.vue'
 import StatePanel from '@/components/StatePanel.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import {
+  getResumeContent,
   getScreening,
   getScreeningReport,
   listDecisions,
   listJobs,
   listScreenings,
+  resumeFileUrl,
   submitDecision,
 } from '@/api'
 import { ApiClientError, errorMessage } from '@/api/client'
@@ -40,6 +42,7 @@ import type {
   EvidenceSpan,
   JobRecord,
   MatchReport,
+  ResumeContentDocument,
   ScreeningRow,
   ScreeningView,
 } from '@/api/types'
@@ -125,7 +128,53 @@ const evidenceKind = ref('')
 const evidenceQuote = ref('')
 const evidenceSpan = ref<EvidenceSpan | null>(null)
 
+// 原简历抽屉：HR 在报告中核对完整简历（解析全文 + 证据片段定位 + 原始文件）
+const resumeOpen = ref(false)
+const resumeLoading = ref(false)
+const resumeError = ref('')
+const resumeDocId = ref('')
+const resumeDocument = ref<ResumeContentDocument | null>(null)
+const resumeText = ref('')
+const resumeRawAvailable = ref(false)
+const resumeHighlight = ref<{ start: number; end: number } | null>(null)
+const resumeTextEl = ref<HTMLElement | null>(null)
+let resumeRequestSeq = 0
+// 简历正文仍在加载时收到的新证据定位目标，待加载完成后补应用高亮
+let pendingResumeSpan: EvidenceSpan | null = null
+
 const applicationId = computed(() => String(route.params.applicationId || ''))
+
+const reportResumeDocId = computed(() => String(report.value?.resume_doc_id || ''))
+
+const resumeTitle = computed(() =>
+  resumeDocument.value?.filename ? `原简历 · ${resumeDocument.value.filename}` : '原简历',
+)
+
+const resumeMetaLine = computed(() => {
+  const doc = resumeDocument.value
+  if (!doc) return ''
+  const parts = [doc.parser, doc.parse_status, doc.page_count ? `${doc.page_count} 页` : ''].filter(Boolean)
+  return parts.join(' · ') || '—'
+})
+
+const resumeFileHref = computed(() =>
+  resumeDocId.value && resumeRawAvailable.value ? resumeFileUrl(resumeDocId.value) : '',
+)
+
+// 高亮分段：优先使用后端校验过的字符偏移（与证据同一口径），偏移非法时回退 quote 首次出现位置
+const resumeSegments = computed<{ text: string; mark: boolean }[]>(() => {
+  const text = resumeText.value
+  if (!text) return []
+  const hl = resumeHighlight.value
+  if (hl && hl.start >= 0 && hl.end > hl.start && hl.end <= text.length) {
+    return [
+      { text: text.slice(0, hl.start), mark: false },
+      { text: text.slice(hl.start, hl.end), mark: true },
+      { text: text.slice(hl.end), mark: false },
+    ].filter((seg) => seg.text.length > 0)
+  }
+  return [{ text, mark: false }]
+})
 
 const jobTitleMap = computed(() => {
   const map: Record<string, string> = {}
@@ -402,6 +451,84 @@ const evidenceLine = computed(() => {
   if (start === undefined || end === undefined) return ''
   return `${start} – ${end}（共 ${Math.max(0, end - start)} 字符）`
 })
+
+function resolveHighlightRange(text: string, span: EvidenceSpan | null): { start: number; end: number } | null {
+  if (!span || !text) return null
+  const start = span.char_start
+  const end = span.char_end
+  if (
+    typeof start === 'number' &&
+    typeof end === 'number' &&
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start >= 0 &&
+    end > start &&
+    end <= text.length
+  ) {
+    return { start, end }
+  }
+  const quote = String(span.quote || '')
+  if (quote) {
+    const idx = text.indexOf(quote)
+    if (idx >= 0) return { start: idx, end: idx + quote.length }
+  }
+  return null
+}
+
+async function scrollResumeHighlight(): Promise<void> {
+  await nextTick()
+  const marked = resumeTextEl.value?.querySelector('.resume-highlight')
+  if (marked instanceof HTMLElement) marked.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
+/**
+ * 打开原简历抽屉。传入 span 时在全文中高亮并滚动到对应证据片段；
+ * 不传 span（如报告头部「查看原简历」）时展示完整简历、不强制高亮。
+ */
+async function openResume(span: EvidenceSpan | null = null): Promise<void> {
+  const docId = String(span?.doc_id || reportResumeDocId.value || '')
+  if (!docId) {
+    ElMessage.warning('当前报告缺少简历文档编号，无法查看原简历。')
+    return
+  }
+  resumeOpen.value = true
+  resumeError.value = ''
+  const targetSpan = span ? { ...span } : null
+  // 已加载同一文档：直接按新的目标片段重算高亮并滚动，避免重复请求。
+  if (resumeDocId.value === docId && (resumeText.value || resumeLoading.value)) {
+    if (resumeLoading.value && !resumeText.value) {
+      pendingResumeSpan = targetSpan
+      return
+    }
+    resumeHighlight.value = targetSpan ? resolveHighlightRange(resumeText.value, targetSpan) : null
+    await scrollResumeHighlight()
+    return
+  }
+  const seq = ++resumeRequestSeq
+  resumeDocId.value = docId
+  resumeDocument.value = null
+  resumeText.value = ''
+  resumeRawAvailable.value = false
+  resumeHighlight.value = null
+  pendingResumeSpan = null
+  resumeLoading.value = true
+  try {
+    const res = await getResumeContent(docId)
+    if (seq !== resumeRequestSeq) return
+    resumeDocument.value = res.document
+    resumeText.value = String(res.text || '')
+    resumeRawAvailable.value = Boolean(res.raw_available)
+    const appliedSpan = pendingResumeSpan || targetSpan
+    resumeHighlight.value = appliedSpan ? resolveHighlightRange(resumeText.value, appliedSpan) : null
+    pendingResumeSpan = null
+  } catch (err) {
+    if (seq !== resumeRequestSeq) return
+    resumeError.value = errorMessage(err, '原简历加载失败')
+  } finally {
+    if (seq === resumeRequestSeq) resumeLoading.value = false
+  }
+  if (seq === resumeRequestSeq) await scrollResumeHighlight()
+}
 
 function openEvidenceFromEntry(entry: EvidenceEntry): void {
   evidenceTitle.value = `${entry.label} · 原文引用`
@@ -824,6 +951,18 @@ onMounted(() => {
           <p class="hero-sub">
             申请编号 <span class="mono">{{ applicationId }}</span>
             · 简历文档 <span class="mono">{{ report.resume_doc_id || '—' }}</span>
+            <el-button
+              v-if="reportResumeDocId"
+              size="small"
+              text
+              type="primary"
+              :icon="View"
+              class="hero-resume-btn"
+              data-testid="open-resume-btn"
+              @click="openResume()"
+            >
+              查看原简历
+            </el-button>
           </p>
           <div class="hero-pills">
             <StatusPill
@@ -1339,10 +1478,22 @@ onMounted(() => {
               <mark class="evidence-mark">{{ evidenceQuote }}</mark>
             </blockquote>
             <p class="drawer-hint">
-              高亮文本为后端校验后的简历原文子串；页面仅展示引用片段，不加载完整简历全文。
+              高亮文本为后端校验后的简历原文子串；点击下方按钮可查看完整原简历，并在全文中定位该片段。
             </p>
           </template>
           <p v-else class="muted">该引用仅包含证据标识，暂无可见原文片段。</p>
+
+          <el-button
+            v-if="evidenceSpan?.doc_id || reportResumeDocId"
+            size="small"
+            type="primary"
+            plain
+            :icon="DocumentAdd"
+            data-testid="evidence-open-resume"
+            @click="openResume(evidenceSpan)"
+          >
+            查看完整原简历（定位到此处）
+          </el-button>
 
           <dl class="drawer-meta">
             <div>
@@ -1370,6 +1521,43 @@ onMounted(() => {
           <p class="drawer-foot muted">
             证据链口径：每条评分引用必须能在候选人简历原文中按字符偏移定位；伪造或空引用会由后端降级为「未充分考察」，不会产生虚假分数。
           </p>
+        </div>
+      </el-drawer>
+
+      <!-- 原简历抽屉：HR 在报告中核对完整简历（解析全文 + 证据片段定位高亮 + 原始文件） -->
+      <el-drawer
+        v-model="resumeOpen"
+        :title="resumeTitle"
+        size="720px"
+        direction="rtl"
+        data-testid="resume-drawer"
+      >
+        <div class="evidence-drawer-body" data-testid="resume-body">
+          <div class="drawer-meta-row">
+            <span class="mini-tag">原简历</span>
+            <span class="mono muted">{{ resumeDocId }}</span>
+            <a
+              v-if="resumeRawAvailable"
+              class="resume-file-link"
+              :href="resumeFileHref"
+              target="_blank"
+              rel="noopener"
+              data-testid="resume-file-link"
+            >
+              打开 / 下载原始文件
+            </a>
+            <span v-else-if="!resumeLoading && !resumeError" class="muted resume-raw-missing">
+              原始文件不可用，仅展示解析文本
+            </span>
+          </div>
+          <p v-if="resumeDocument" class="drawer-label" data-testid="resume-meta">
+            文件：{{ resumeDocument.filename || '—' }}（{{ resumeMetaLine }}）
+          </p>
+          <p v-if="resumeLoading" class="muted" data-testid="resume-loading">正在加载原简历…</p>
+          <p v-else-if="resumeError" class="resume-error" role="alert" data-testid="resume-error">
+            {{ resumeError }}
+          </p>
+          <pre v-else ref="resumeTextEl" class="resume-text" data-testid="resume-text"><template v-for="(seg, idx) in resumeSegments" :key="idx"><mark v-if="seg.mark" class="evidence-mark resume-highlight">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></pre>
         </div>
       </el-drawer>
     </template>
@@ -2362,6 +2550,56 @@ onMounted(() => {
   font-size: var(--text-xs);
   color: var(--c-text-muted);
   line-height: 1.6;
+}
+
+.hero-resume-btn {
+  margin-left: 6px;
+  vertical-align: baseline;
+}
+
+.resume-file-link {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--c-primary);
+  text-decoration: none;
+}
+
+.resume-file-link:hover {
+  text-decoration: underline;
+}
+
+.resume-raw-missing {
+  font-size: var(--text-xs);
+}
+
+.resume-text {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-soft);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.8;
+  color: var(--c-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 68vh;
+  overflow: auto;
+}
+
+.resume-highlight {
+  scroll-margin-top: 80px;
+}
+
+.resume-error {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--c-danger-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-danger-soft);
+  color: var(--c-danger);
+  font-size: var(--text-sm);
 }
 
 .drawer-meta {
