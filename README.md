@@ -39,7 +39,7 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 | M4–M5（飞书 Bot / 评测与交付收口） | **未开始** |
 | 简历证据 v2（S1–S3） | **S1 已签收**（`evidence-v2-s1-accepted` → [S1 签收记录](docs/reviews/evidence-v2-s1-signoff-001.md)）；**S2 已签收**（`evidence-v2-s2-accepted` → [S2 签收记录](docs/reviews/evidence-v2-s2-signoff-001.md)）；**S3 已签收**（`evidence-v2-s3-accepted` → [S3 签收记录](docs/reviews/evidence-v2-s3-signoff-001.md)）；**S4 自动化签收通过 / 真实端到端已验收**（[review-009](docs/reviews/evidence-v2-real-schema-review-009.md)、[signoff-002](docs/reviews/evidence-v2-real-schema-signoff-002.md)）；S5 未开始 |
 | 性能 v2（A1 观测 / A2 异步筛选任务队列） | A2 代码与签收记录已进入 main（代码基线 `7a77f80`，[A2 签收记录](docs/reviews/perf-v2-a2-signoff-001.md)）；真实 `.env` 取消→重试→报告链路见 [真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md) 与 [复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)；真实 `.env` 取消→重试→报告链路与真实浏览器走查经用户确认**验收通过**（2026-12-21）；阶段 1 更多样本 SLO 与多 worker/重启恢复列为后续优化项 |
-| 真实服务 / 真实 LLM 端到端 | **已验收**（用户 2026-12-21 确认）：真实 `.env` 服务、真实浏览器走查、A2 取消/重试链路与真实 LLM 筛选链路均已验收通过；Demo 录制视频 **待录制（未验收）** |
+| 真实服务 / 真实 LLM 端到端 | **已验收**（用户 2026-12-21 确认）|
 
 历史测试与质量记录：M0-A 签收时 322 条测试通过，`python scripts/validate_golden.py --strict` 通过（3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII），M0 基线 `coverage --branch --source=app/core,app/domain,app/services,app/engine` 覆盖率 **行 88.37% / 分支 73.93%**（仅代表该基线口径，不代表当前全仓覆盖率）。当前验收范围以本表、签收记录与用户确认为准。
 
