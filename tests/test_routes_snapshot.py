@@ -74,6 +74,8 @@ def _app(tmp_path: Path):
         settings,
         provider=MockProvider(),
         registry=build_registry(),
+        business_db_path=tmp_path / "recruit.sqlite",
+        checkpoint_db_path=tmp_path / "checkpoints.sqlite",
         frontend_dist_dir=tmp_path / "dist",
     )
 
