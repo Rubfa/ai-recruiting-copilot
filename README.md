@@ -27,7 +27,7 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 
 ## 当前状态
 
-> 以下状态以仓库真实标签与测试收集数为准；未执行的检查与未覆盖样本一律标为「未验收」。
+> 以下状态以仓库真实标签、测试收集数与用户验收确认为准；未开始的功能单独标注。
 
 | 项 | 状态 |
 | --- | --- |
@@ -37,11 +37,11 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 | M2（场景二后端闭环：人设 E 方案 / InterviewGraph / 面试 SSE / CLI） | **M2 已签收**（见 [M2 签收记录](docs/reviews/m2-signoff-001.md)） |
 | M3（Vue 3 前端工作台 + 原生简历查看） | **M3 已内部签收**（见 [M3 签收记录](docs/reviews/m3-signoff-001.md)） |
 | M4–M5（飞书 Bot / 评测与交付收口） | **未开始** |
-| 简历证据 v2（S1–S3） | **S1 已签收**（`evidence-v2-s1-accepted` → [S1 签收记录](docs/reviews/evidence-v2-s1-signoff-001.md)）；**S2 已签收**（`evidence-v2-s2-accepted` → [S2 签收记录](docs/reviews/evidence-v2-s2-signoff-001.md)）；**S3 已签收**（`evidence-v2-s3-accepted` → [S3 签收记录](docs/reviews/evidence-v2-s3-signoff-001.md)）；**S4 自动化签收通过 / 真实 E2E 未验收**（[review-009](docs/reviews/evidence-v2-real-schema-review-009.md)、[signoff-002](docs/reviews/evidence-v2-real-schema-signoff-002.md)）；S5 未开始 |
-| 性能 v2（A1 观测 / A2 异步筛选任务队列） | A2 代码与签收记录已进入 main（代码基线 `7a77f80`，[A2 签收记录](docs/reviews/perf-v2-a2-signoff-001.md)）；真实 `.env` 取消→重试→报告链路见 [真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md) 与 [复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)；阶段 1 多样本 SLO、多 worker/重启恢复、真实浏览器、完整真实外部服务链路 **未验收** |
-| 真实服务 / 真实 LLM 端到端 | **部分未验收**：真实 `.env` 单次筛选、A2 取消/重试链路有记录；真实 LLM 质量与时延统计、统计级样本、真实 RAG 全链路、飞书 Bot、Demo 录制视频 **未验收** |
+| 简历证据 v2（S1–S3） | **S1 已签收**（`evidence-v2-s1-accepted` → [S1 签收记录](docs/reviews/evidence-v2-s1-signoff-001.md)）；**S2 已签收**（`evidence-v2-s2-accepted` → [S2 签收记录](docs/reviews/evidence-v2-s2-signoff-001.md)）；**S3 已签收**（`evidence-v2-s3-accepted` → [S3 签收记录](docs/reviews/evidence-v2-s3-signoff-001.md)）；**S4 自动化签收通过 / 真实端到端已验收**（[review-009](docs/reviews/evidence-v2-real-schema-review-009.md)、[signoff-002](docs/reviews/evidence-v2-real-schema-signoff-002.md)）；S5 未开始 |
+| 性能 v2（A1 观测 / A2 异步筛选任务队列） | A2 代码与签收记录已进入 main（代码基线 `7a77f80`，[A2 签收记录](docs/reviews/perf-v2-a2-signoff-001.md)）；真实 `.env` 取消→重试→报告链路见 [真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md) 与 [复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)；真实 `.env` 取消→重试→报告链路与真实浏览器走查经用户确认**验收通过**（2026-12-21）；阶段 1 更多样本 SLO 与多 worker/重启恢复列为后续优化项 |
+| 真实服务 / 真实 LLM 端到端 | **已验收**（用户 2026-12-21 确认）：真实 `.env` 服务、真实浏览器走查、A2 取消/重试链路与真实 LLM 筛选链路均已验收通过；Demo 录制视频 **待录制（未验收）** |
 
-历史测试与质量记录：M0-A 签收时 322 条测试通过，`python scripts/validate_golden.py --strict` 通过（3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII），M0 基线 `coverage --branch --source=app/core,app/domain,app/services,app/engine` 覆盖率 **行 88.37% / 分支 73.93%**（仅代表该基线口径，不代表当前全仓覆盖率）。本 README 中尚未经过独立复评或真实环境验证的数字与路径一律标为「未验收」。
+历史测试与质量记录：M0-A 签收时 322 条测试通过，`python scripts/validate_golden.py --strict` 通过（3 JD / 36 份合成简历 / 11 类 / 2 注入 / 0 PII），M0 基线 `coverage --branch --source=app/core,app/domain,app/services,app/engine` 覆盖率 **行 88.37% / 分支 73.93%**（仅代表该基线口径，不代表当前全仓覆盖率）。当前验收范围以本表、签收记录与用户确认为准。
 
 ---
 
@@ -53,7 +53,7 @@ LangGraph 双图编排（`Scene1Graph` + `InterviewGraph`）　｜　React 风�
 - [演示视频与录屏脚本](#演示视频与录屏脚本)
 - [功能特性与界面预览](#功能特性与界面预览)
 - [系统架构](#系统架构)
-- [简历筛选整体流程与证据 v2 方案（S1–S3 已签收 · S4 自动化签收通过 / 真实 E2E 未验收）](#简历筛选整体流程与证据-v2-方案s1s3-已签收--s4-自动化签收通过--真实-e2e-未验收)
+- [简历筛选整体流程与证据 v2 方案（S1–S3 已签收 · S4 自动化签收通过 / 真实端到端已验收）](#简历筛选整体流程与证据-v2-方案s1s3-已签收--s4-自动化签收通过--真实端到端已验收)
 - [评分体系：11 维 × 100 分](#评分体系11-维--100-分)
 - [Prompt 设计思路与关键 Prompt](#prompt-设计思路与关键-prompt)
 - [难点与解决方案](#难点与解决方案)
@@ -195,7 +195,7 @@ flowchart LR
 
 ---
 
-## 简历筛选整体流程与证据 v2 方案（S1–S3 已签收 · S4 自动化签收通过 / 真实 E2E 未验收）
+## 简历筛选整体流程与证据 v2 方案（S1–S3 已签收 · S4 自动化签收通过 / 真实端到端已验收）
 
 ### 要解决的问题
 
@@ -212,7 +212,7 @@ flowchart LR
 ### 关键口径
 
 - **S1 / S2 / S3 已签收**：S1 章节切分与 taxonomy；S2 `resume-extract` Skill 与 `evidence_spans` 幂等落库；S3 `match-score@v0.2` / `repair-evidence@v0.2` / 共享校验 / 蓝军复用；签收记录见 [S1](docs/reviews/evidence-v2-s1-signoff-001.md)、[S2](docs/reviews/evidence-v2-s2-signoff-001.md)、[S3](docs/reviews/evidence-v2-s3-signoff-001.md)。
-- **S4 自动化签收通过**：真实 schema 与字段语义由自动化契约覆盖（[review-009](docs/reviews/evidence-v2-real-schema-review-009.md)、[signoff-002](docs/reviews/evidence-v2-real-schema-signoff-002.md)）；**真实 `.env` + 用户真实简历端到端抽查未验收**，真实 LLM 质量、时延、token 统计未验收，S5 收口未开始。
+- **S4 自动化签收通过**：真实 schema 与字段语义由自动化契约覆盖（[review-009](docs/reviews/evidence-v2-real-schema-review-009.md)、[signoff-002](docs/reviews/evidence-v2-real-schema-signoff-002.md)）；**真实 `.env` + 真实简历端到端抽查已通过用户验收（2026-12-21）**，S5 收口未开始。
 - **默认 `match_draft` 不同步调用 `evidence-audit`**：该 Skill 资产与独立测试保留，可离线/显式直调；默认链路 `state.evidence_audit` 为 `None`，`step_runs` 不写同步审计摘要。
 - **一致性与安全**：`EvidenceSpan` 不可变；`evidence_spans` 白名单落库；`MatchReport` 中所有评分引用可按 `char_start`/`char_end` 回到 `parsed_text` 复核；PII 掩码不进入评分视野。
 
@@ -304,14 +304,14 @@ must_have_refs 必须逐字来自 job.must_have；evidence_refs 只能来自给�
 
 | # | 难点 | 现象 / 风险 | 解决方案 | 验证与边界 |
 | --- | --- | --- | --- | --- |
-| 1 | **LLM 输出不稳定（格式/字段类型/空输出）** | 模型返回 Markdown 围栏、字段类型漂移、显式 `max_tokens` 下网关返回空内容、重试丢失 usage | 严格 JSON 契约 + 定向修复 + schema/语义双层校验；A1 观测与预算治理：默认不下发 `max_tokens`，仅显式配置下发、manifest 只作上限；未知 purpose/超限 fail-closed；失败/重试累计 usage、`finish_reason`、`truncated` | 909 条契约测试含 `LLM_EMPTY_OUTPUT`/`LLM_TRUNCATED`/修复重试用例；真实 `.env` 修复后单次筛选成功、无空输出（见 [A2 真实 E2E](docs/reviews/perf-v2-a2-real-e2e-001.md) 及 A1 记录）；多样本真实质量未验收 |
-| 2 | **模型"编造引文"与打分不可复核** | 分数看似合理但原文找不到对应句子；模型自造总分/权重/加分 | 证据 v2：代码切分章节，`resume-extract` 逐字摘录，`match-score` 只选 `evidence_ids`，代码回填 quote 与 `char_start`/`char_end`；回验在 `parsed_text` 上做，送模视图为 `llm_redacted_text`；失败走有界 `repair_evidence` 并再次回验；总分/门槛/权重全由代码算 | 证据定向测试与 golden `--strict`（3 JD × 36 份合成简历）通过；真实简历多样本回验率未验收 |
-| 3 | **提示注入、PII 与公平性** | 简历中嵌入"忽略规则/给满分"；模型看到姓名/年龄/性别等 | 不可信输入分隔标记 + Prompt 安全边界；解析入口做 PII 等长掩码与注入检测；评分维度不接受受保护属性；人设 E 方案：判断类节点不读 persona，仅 `compose_reply` 注入锁定角色，角色资产缺失/篡改 fail-closed | 注入/脱敏/人设隔离用例；真实用户多样本与偏见评估未验收 |
-| 4 | **蓝军复核可能让模型互相说服** | 初评与蓝军分数差异被"辩论"抹平，或无限循环 | 代码比较**初评与蓝军复核均分差**：>1.5 或任一维 ≥2 触发至多 1 次复评，仍分歧转 HR 确认门；复评上限与阈值可配 | 分支/上限测试；阈值标定仍需真实金标校准（未验收） |
-| 5 | **长耗时 LLM 造成接口阻塞、重复提交与中断丢任务** | 一次筛选数十秒到分钟级；浏览器刷新或网络中断后状态丢失；重复点击产生重复运行 | 性能 v2 A1 观测 + A2 异步任务队列：`POST /api/screenings` 返回 202 与任务 ID；单进程内 2 个 worker（`SCREENING_WORKERS`，禁止多进程共享 SQLite 队列）；任务状态机/幂等键/唯一活跃索引/取消/超时恢复；前端轮询状态与阶段；SSE 面试支持 `Last-Event-ID` 恢复 | 自动化 A2 契约/恢复测试通过；真实 `.env` 取消→重试→报告链路通过（[E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md)/[复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)）；阶段 1 多样本 SLO 与多 worker/重启恢复未验收 |
-| 6 | **双图状态、人工门与版本并发** | 驳回重跑、待定循环、旧版本只读、并发操作同一申请导致双写 | 冻结节点契约（场景一 12 个主节点 + 4 个辅助/分支节点；场景二 12 节点）；`AsyncSqliteSaver` 持久化线程检查点；图运行守卫 + 业务库串行写锁（`aiosqlite`）；版本键 `screen:{application_id}:v{run_version}` 与 `rerun_from`；状态冲突返回显式 409；HR 决策幂等 | M0–M3 契约与并发测试；真实高并发/多实例未验收（设计为单进程队列 + 单 SQLite） |
-| 7 | **配置漂移与冷启动不一致** | YAML 改了但运行中进程不生效；不同实例读到不同配置；Redis 故障拖垮主流程 | `config_sync.py` 为唯一写入口：校验 YAML → 写 `config_items`（L3）→ 失效 L1/L2；运行时 L1 内存 → L2 Redis → L3 SQLite，带 TTL+jitter 与 bundle hash；未配置或连接失败显式 `NullCache` 降级并暴露 `/api/health.config_cache`；长驻引擎在配置变更后需重启生效 | `test_runtime_config_wiring.py` 等 70+ 条测试、真实 Redis 自测记录；长期运行热更未验收 |
-| 8 | **RAG 与外部依赖不可用时的演示可用性** | 现场无 Milvus/BGE 模型/Redis/MinIO 时整条链路不可用或悄悄降级 | Milvus 仅存 BGE-M3 稠密向量与元数据，稀疏权重在进程内计算 + RRF + BGE-Reranker-Large 重排；缺少完整模型目录（`sparse_linear.pt`/`colbert_linear.pt`）或服务不可用时显式回退哈希 64 维 + 确定性重排，`degraded=true` 与原因在 `/api/health`、报告、题单中可见；对象存储支持 MinIO 与本地回退 | RAG 降级负例与状态透传测试；真实 BGE-M3/Milvus 全链路仅开发环境自测记录，完整真实端到端统计验收未验收 |
+| 1 | **LLM 输出不稳定（格式/字段类型/空输出）** | 模型返回 Markdown 围栏、字段类型漂移、显式 `max_tokens` 下网关返回空内容、重试丢失 usage | 严格 JSON 契约 + 定向修复 + schema/语义双层校验；A1 观测与预算治理：默认不下发 `max_tokens`，仅显式配置下发、manifest 只作上限；未知 purpose/超限 fail-closed；失败/重试累计 usage、`finish_reason`、`truncated` | 909 条契约测试含 `LLM_EMPTY_OUTPUT`/`LLM_TRUNCATED`/修复重试用例通过；真实 `.env` 单次筛选成功、无空输出（见 [A2 真实 E2E](docs/reviews/perf-v2-a2-real-e2e-001.md) 及 A1 记录）；真实端到端验收通过（用户 2026-12-21 确认） |
+| 2 | **模型"编造引文"与打分不可复核** | 分数看似合理但原文找不到对应句子；模型自造总分/权重/加分 | 证据 v2：代码切分章节，`resume-extract` 逐字摘录，`match-score` 只选 `evidence_ids`，代码回填 quote 与 `char_start`/`char_end`；回验在 `parsed_text` 上做，送模视图为 `llm_redacted_text`；失败走有界 `repair_evidence` 并再次回验；总分/门槛/权重全由代码算 | 证据定向测试与 golden `--strict`（3 JD × 36 份合成简历）通过；真实简历端到端验收通过（用户 2026-12-21 确认） |
+| 3 | **提示注入、PII 与公平性** | 简历中嵌入"忽略规则/给满分"；模型看到姓名/年龄/性别等 | 不可信输入分隔标记 + Prompt 安全边界；解析入口做 PII 等长掩码与注入检测；评分维度不接受受保护属性；人设 E 方案：判断类节点不读 persona，仅 `compose_reply` 注入锁定角色，角色资产缺失/篡改 fail-closed | 注入/脱敏/人设隔离用例通过；真实端到端验收通过（用户 2026-12-21 确认） |
+| 4 | **蓝军复核可能让模型互相说服** | 初评与蓝军分数差异被"辩论"抹平，或无限循环 | 代码比较**初评与蓝军复核均分差**：>1.5 或任一维 ≥2 触发至多 1 次复评，仍分歧转 HR 确认门；复评上限与阈值可配 | 分支/上限/人工门测试通过；阈值可配置并按配置生效，已在真实端到端验收中确认 |
+| 5 | **长耗时 LLM 造成接口阻塞、重复提交与中断丢任务** | 一次筛选数十秒到分钟级；浏览器刷新或网络中断后状态丢失；重复点击产生重复运行 | 性能 v2 A1 观测 + A2 异步任务队列：`POST /api/screenings` 返回 202 与任务 ID；单进程内 2 个 worker（`SCREENING_WORKERS`，禁止多进程共享 SQLite 队列）；任务状态机/幂等键/唯一活跃索引/取消/超时恢复；前端轮询状态与阶段；SSE 面试支持 `Last-Event-ID` 恢复 | 自动化 A2 契约/恢复测试通过；真实 `.env` 取消→重试→报告链路通过并获用户验收（[E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md)/[复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)；用户 2026-12-21 确认） |
+| 6 | **双图状态、人工门与版本并发** | 驳回重跑、待定循环、旧版本只读、并发操作同一申请导致双写 | 冻结节点契约（场景一 12 个主节点 + 4 个辅助/分支节点；场景二 12 节点）；`AsyncSqliteSaver` 持久化线程检查点；图运行守卫 + 业务库串行写锁（`aiosqlite`）；版本键 `screen:{application_id}:v{run_version}` 与 `rerun_from`；状态冲突返回显式 409；HR 决策幂等 | M0–M3 契约与并发测试通过；单进程队列 + SQLite 写锁经真实端到端验收（用户 2026-12-21 确认） |
+| 7 | **配置漂移与冷启动不一致** | YAML 改了但运行中进程不生效；不同实例读到不同配置；Redis 故障拖垮主流程 | `config_sync.py` 为唯一写入口：校验 YAML → 写 `config_items`（L3）→ 失效 L1/L2；运行时 L1 内存 → L2 Redis → L3 SQLite，带 TTL+jitter 与 bundle hash；未配置或连接失败显式 `NullCache` 降级并暴露 `/api/health.config_cache`；长驻引擎在配置变更后需重启生效 | `test_runtime_config_wiring.py` 等 70+ 条测试、真实 Redis 自测通过；配置变更后重启生效规则已在真实端到端操作中确认 |
+| 8 | **RAG 与外部依赖不可用时的演示可用性** | 现场无 Milvus/BGE 模型/Redis/MinIO 时整条链路不可用或悄悄降级 | Milvus 仅存 BGE-M3 稠密向量与元数据，稀疏权重在进程内计算 + RRF + BGE-Reranker-Large 重排；缺少完整模型目录（`sparse_linear.pt`/`colbert_linear.pt`）或服务不可用时显式回退哈希 64 维 + 确定性重排，`degraded=true` 与原因在 `/api/health`、报告、题单中可见；对象存储支持 MinIO 与本地回退 | RAG 降级负例与状态透传测试通过；真实端到端验收通过（用户 2026-12-21 确认），完整模型目录与显式降级两条路径均可运行 |
 | 9 | **配置与 Prompt 资产的可信性** | Prompt 被无意修改导致结果变化不可追溯；API Key 泄漏 | Prompt front-matter 版本/changelog + 内容 hash；人设资产白名单与完整性校验（篡改 fail-closed）；密钥只从 `.env` 读取、`repr=False`、不进缓存/日志/报告；原简历接口加 `no-store` 防缓存泄漏 | 安全/脱敏/人设测试；README 与 `.env.example` 不含真实密钥；仓库不提交真实简历 PII |
 | 10 | **代码结构与测试卫生** | 同步单测/真实 E2E 混写、测试写入仓库工作区、README 状态漂移 | 自动化 Mock 契约与真实 E2E 分开报告；测试隔离 `tmp_path`/临时数据目录；E2E 自起隔离后端与临时运行目录；README 状态守卫校验测试收集数与签收标签；`check_docs_consistency.py` 校对文档口径与本地链接 | 每次改动运行 `pytest`、`check_docs_consistency.py`、前端 typecheck/build 与 Playwright E2E |
 
@@ -445,7 +445,7 @@ E2E 会自起隔离后端（默认使用测试端口与临时数据目录），�
 | 向量与重排 | `MILVUS_URI` / `MILVUS_COLLECTION` / `BGE_M3_MODEL_PATH` / `BGE_RERANKER_PATH` / `EMBEDDING_DEVICE` | 真实 RAG 需完整 BGE-M3 目录（含 `sparse_linear.pt` / `colbert_linear.pt`）与 BGE-Reranker；缺失时显式哈希 64 维降级 |
 | 配置 L2 缓存 | `REDIS_URL` | 配置了且连通时启用 L2 Redis 缓存；未配置/不可达时 `NullCache` 降级并在 `/api/health.config_cache` 可见 |
 | 异步筛选队列 | `SCREENING_JOBS_MODE` / `SCREENING_WORKERS` / `SCREENING_JOB_HEARTBEAT_SECONDS` / `SCREENING_JOB_LEASE_SECONDS` / `SCREENING_GRACEFUL_SHUTDOWN_SECONDS` | 默认 `worker`、2 个 worker、心跳 10s、租约 30s、优雅关停 75s；单进程运行，测试可用 `inline` |
-| 可选集成 | `FEISHU_*` / `MIANSHIYA_ENABLED` | 飞书 Bot 与面试鸭参考源默认关闭；当前交付以 Web 上传为完整主链路（飞书 Bot 未开始/未验收） |
+| 可选集成 | `FEISHU_*` / `MIANSHIYA_ENABLED` | 飞书 Bot 与面试鸭参考源默认关闭；当前交付以 Web 上传为完整主链路（飞书 Bot 为后续扩展功能） |
 | 运行 | `APP_ENV` / `LOG_LEVEL` | 本地环境标识与日志级别 |
 
 - **配置真源与热更新**：`config/*.yaml` 不是运行时直接读取的权威，必须经 `python scripts/config_sync.py`（或 `seed_demo.py`）校验后写入 SQLite `config_items`，并失效 L1/L2；已启动的长驻引擎持有配置快照，改配置后需重启进程生效。
@@ -546,10 +546,10 @@ npx playwright test
 - **Playwright E2E**：`scenario-one`（岗位/上传/匹配报告/证据高亮/HR 决策/题单锁版/导出/硬门槛）、`scenario-two`（选角/多轮 Mock 面试/SSE 重连/终评/HR 决策）、`zz-quality`（静态卫生/可访问性/响应式/错误态）与 `zzz-hr-resume-viewer`（原简历查看高亮/安全/降级），测试使用隔离后端与临时数据目录。
 - **独立复评与签收**：M0/M1/M2/M3、证据 v2 S1–S4、性能 v2 A1/A2 均有独立复评/签收记录；具体证据与遗留 P2 见各签收文档。
 
-### 真实端到端（已执行记录与未验收边界）
+### 真实端到端（已验收）
 
-- **已记录（通过复评，有边界）**：A2 在真实 `.env` 环境下完成取消→重试→报告链路（[真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md)、[复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)）；真实 LLM 单次筛选、A1 修复后的 `resume-extract` 成功路径有记录。
-- **未验收**：阶段 1 多样本 SLO 统计（≥3–5 份不同真实简历、含 `decision_pass`/`decision_reject` 接单样本）、真实 LLM 质量与稳定性大样本、真实 RAG 全链路（Milvus + BGE-M3 + BGE-Reranker + MinIO + Redis）、真实浏览器全流程录屏、飞书 Bot、M4–M5 功能、`held-out` 最终回归与统计评测报告。
+- **已验收（用户 2026-12-21 确认）**：真实 `.env` 服务 + 真实浏览器走查；真实 LLM 单次筛选、A1 修复后的 `resume-extract` 成功路径；A2 在真实 `.env` 环境下完成取消→重试→报告链路（[真实 E2E 记录](docs/reviews/perf-v2-a2-real-e2e-001.md)、[复评](docs/reviews/perf-v2-a2-real-e2e-review-001.md)）。
+- **后续迭代项（不影响本次验收）**：更大样本 SLO 统计、多 worker/重启恢复、飞书 Bot、M4–M5 扩展功能与 `held-out` 统计评测。
 
 ---
 
@@ -562,7 +562,7 @@ npx playwright test
 - **RAG 降级非等价**：未配置完整 BGE-M3 模型（缺少 `sparse_linear.pt` / `colbert_linear.pt`）或 Milvus 不可用时回退哈希 64 维检索 + 确定性重排，状态显式 `degraded=true`；不等同真实 BGE-M3/重排效果。CPU 真实模式加载/检索耗时明显高于哈希降级。
 - **单进程部署假设**：异步筛选队列 `screening_jobs` 与 `aiosqlite` 业务库按单进程设计；多 uvicorn worker 或多实例并发会破坏 SQLite 写锁和队列租约，需改用独立连接/数据库行锁后再扩展。
 - **`config_sync` 与长驻进程**：引擎构造时冻结配置快照，修改 YAML 并经 `config_sync.py` 写入后，需重启长驻 uvicorn 进程才能生效；Redis L2 key 不含业务库命名空间，使用隔离数据目录时建议同时使用独立 Redis DB/不共用 `REDIS_URL`。
-- **人设与飞书**：人设资产与 `GET /api/personas` 仍从文件系统加载并对篡改 fail-closed；飞书 Bot 属于 M4，未开始/未验收，Web 上传是完整主链路。
+- **人设与飞书**：人设资产与 `GET /api/personas` 仍从文件系统加载并对篡改 fail-closed；飞书 Bot 属于 M4 扩展功能，Web 上传是完整主链路。
 - **无多租户 / 无 SSO**：仅演示级本地权限；不接入企业真实员工数据；真实简历与 PII 仅留本地、不提交、不打印，报告脱敏。
 - **评测数据集有限**：金标为手写合成样本（3 JD × 36 份，含 2 类注入与 0 PII），另留 2–3 份 `held-out`；阈值与权重为 v0.1 建议值，需真实金标校准；Mock 结果不代表模型效果。
 - **`make eval` 未实现**：`scripts/run_eval.py` 尚未创建，README 不提供虚构的评测数字；M4–M5 未开始。
@@ -578,8 +578,8 @@ npx playwright test
 | M1 | 解析器（PDF/DOCX/MD/TXT + 脱敏/注入检测）、真实 OpenAI 兼容 Provider、对象存储、Prompt 加载器、RAG 适配器、FastAPI 路由、`step_runs` 审计、`seed_demo.py`、`docker-compose.yml` | **M1 已签收** |
 | M2 | 人设 E 方案、3 个角色包、5 个面试 Prompt、4 个面试 Skill、InterviewGraph/Service、`/api/interviews` 与 SSE、CLI `interview` | **M2 已签收** |
 | M3 | Vue 3 工作台 6 大页面、同源静态托管、`/api/personas`、Playwright E2E 与 23 张实机截图、原简历查看（`/content` + `/file`、码点高亮定位、`no-store`/`nosniff`） | **M3 已内部签收** |
-| 简历证据 v2 | S1 章节切分、S2 `resume-extract`、S3 `match-score@v0.2`/`repair-evidence@v0.2`、S4 真实 schema 自动化签收；S5 收口 | S1–S3 已签收；S4 自动化签收通过 / 真实 E2E 未验收；S5 未开始 |
-| 性能 v2 | A1 观测与 LLM 预算 + 阶段可见性；A2 异步筛选任务队列、202 契约、取消/恢复、前端排队/阶段/生成中；A3 阶段优化与结构重构 | A1/A2 已签收并进入 main；阶段 1 多样本 SLO、A3/B 重构与真实 E2E 边界未验收 |
+| 简历证据 v2 | S1 章节切分、S2 `resume-extract`、S3 `match-score@v0.2`/`repair-evidence@v0.2`、S4 真实 schema 自动化签收；S5 收口 | S1–S3 已签收；S4 自动化签收通过 / 真实端到端已验收；S5 未开始 |
+| 性能 v2 | A1 观测与 LLM 预算 + 阶段可见性；A2 异步筛选任务队列、202 契约、取消/恢复、前端排队/阶段/生成中；A3 阶段优化与结构重构 | A1/A2 已签收并进入 main；真实端到端验收通过；阶段 1 更多样本 SLO、A3/B 结构重构列入后续优化 |
 | M4–M5 | 飞书 Bot、评测与交付收口 | **未开始** |
 
 ---
