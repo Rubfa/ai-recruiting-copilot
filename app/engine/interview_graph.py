@@ -738,6 +738,7 @@ async def init_interview_node(
         "follow_up_total": 0,
         "ending": False,
         "early_end": False,
+        "skip_evaluation": False,
         "total_turns_max": total_max,
         "phase": phases[0],
         "phase_index": 0,
@@ -805,10 +806,12 @@ async def await_answer_node(
         text, err = _parse_answer(value)
         if err is None and text is not None:
             early = bool(isinstance(value, dict) and (value.get("end_interview") or value.get("early_end")))
+            skip_eval = bool(isinstance(value, dict) and value.get("skip_evaluation"))
             return {
                 "answer": text,
                 "answered_question_id": state.get("current_question_id", ""),
                 "early_end": early,
+                "skip_evaluation": skip_eval,
                 "error": None,
             }
         payload = {**payload, "error": err}
@@ -1140,6 +1143,9 @@ async def evaluate_answer_node(
     A3b：配置了后台评估管理器且本轮非终局时，仅登记 pending 并立即返回，
     让下一句回复先送达；下一轮/终局前由 InterviewEvalManager 等待并注入结果。
     """
+    if bool(state.get("skip_evaluation")):
+        # 仅提前结束/收尾轮（无新回答）不评分，避免把“候选人主动提前结束”当成答案计入维度分。
+        return {}
     if engine_rt is not None:
         manager = getattr(engine_rt, "eval_manager", None)
         if manager is not None and not _evaluation_is_final_turn(state):
@@ -1265,6 +1271,97 @@ def _provider_mode_value(engine_rt: InterviewRuntime | None) -> str:
     return str(getattr(raw, "value", raw) or "").strip().lower()
 
 
+def _score_coverage_gate(
+    dimensions: dict[str, Any],
+    bundle: ConfigBundle,
+    *,
+    avg: float | None,
+    early_end: bool,
+    strong_threshold: float | None,
+    recommend_threshold: float,
+    pending_threshold: float,
+    has_high_risk: bool = False,
+) -> dict[str, Any]:
+    """终评推荐门控：均分只聚合已得分维度，但覆盖不足/提前结束时不得给推荐。
+
+    不补造未考察维度分数，也不把未考察维度按 0 分计入；改为显式输出覆盖率、
+    置信度与“待定（证据不足）”结论，避免只答一题就按首题分数给出推荐。
+    """
+    total = len(dimensions)
+    scored = sum(1 for v in dimensions.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
+    ratio = round(scored / total, 4) if total else 0.0
+    try:
+        min_ratio = float(bundle.interview.get("min_dimension_coverage_for_recommendation", 0.5))
+    except (TypeError, ValueError):
+        min_ratio = 0.5
+    min_ratio = max(0.0, min(1.0, min_ratio))
+    full_coverage = bool(total > 0 and scored == total)
+    if scored == 0 or avg is None:
+        status = "no_scores"
+        sufficient = False
+        confidence = "low"
+    elif early_end:
+        status = "early_end"
+        sufficient = False
+        confidence = "low"
+    elif ratio < min_ratio:
+        status = "insufficient_coverage"
+        sufficient = False
+        confidence = "low"
+    else:
+        status = "ok"
+        sufficient = True
+        confidence = "high" if full_coverage else "medium"
+
+    if avg is None or not sufficient:
+        recommendation = "待定"
+    elif strong_threshold is not None and avg >= strong_threshold:
+        recommendation = "强烈推荐" if (full_coverage and not has_high_risk) else "推荐"
+    elif avg >= recommend_threshold:
+        recommendation = "推荐"
+    elif avg >= pending_threshold:
+        recommendation = "待定"
+    else:
+        recommendation = "不推荐"
+
+    pct = f"{ratio * 100:.1f}%"
+    min_pct = f"{min_ratio * 100:.0f}%"
+    if status == "no_scores":
+        reason = "无有效维度评分，结论记为待定"
+    elif status == "early_end":
+        reason = (
+            f"候选人提前结束面试，已考察维度均分 {avg}（{scored}/{total} 维，覆盖 {pct}）；"
+            "证据不足，结论记为待定"
+        )
+    elif status == "insufficient_coverage":
+        reason = (
+            f"有效覆盖不足：仅 {scored}/{total} 维有有效评分（覆盖 {pct}，低于推荐门槛 {min_pct}）；"
+            f"已考察维度均分 {avg}，不据此给出推荐，结论记为待定"
+        )
+    else:
+        reason = f"已考察维度均分 {avg}（{scored}/{total} 维，覆盖 {pct}），按阈值规则给出 {recommendation}"
+        if strong_threshold is not None and avg >= strong_threshold and recommendation != "强烈推荐":
+            reason += "；因未覆盖全部维度或存在高危风险，未给出强烈推荐"
+
+    return {
+        "recommendation": recommendation,
+        "recommendation_reason": reason,
+        "average_score_label": "维度均分" if full_coverage else "已考察维度均分",
+        "score_status": status,
+        "score_confidence": confidence,
+        "score_coverage": {
+            "scored_dimensions": scored,
+            "total_dimensions": total,
+            "coverage_ratio": ratio,
+            "min_coverage_ratio": min_ratio,
+            "full_coverage": full_coverage,
+            "sufficient_for_recommendation": sufficient,
+            "status": status,
+            "confidence": confidence,
+        },
+    }
+
+
 def _final_report_with_runtime(
     state: InterviewState, bundle: ConfigBundle, engine_rt: InterviewRuntime | None = None
 ) -> dict[str, Any]:
@@ -1274,16 +1371,6 @@ def _final_report_with_runtime(
     evaluations = list(state.get("turn_evaluations") or [])
     vals = [float(v) for v in dimensions.values() if isinstance(v, (int, float))]
     avg = round(sum(vals) / len(vals), 2) if vals else None
-    if avg is None:
-        recommendation = "待定"
-    elif avg >= 8.0:
-        recommendation = "强烈推荐"
-    elif avg >= 6.5:
-        recommendation = "推荐"
-    elif avg >= 4.5:
-        recommendation = "待定"
-    else:
-        recommendation = "不推荐"
     persona_id = str(state.get("persona_id") or "")
     stored = state.get("persona_snapshot") if isinstance(state.get("persona_snapshot"), dict) else {}
     config_snapshot = state.get("config_snapshot") if isinstance(state.get("config_snapshot"), dict) else {}
@@ -1373,6 +1460,17 @@ def _final_report_with_runtime(
             evidence_refs.append(ref)
     evaluate_meta = state.get("evaluate_meta") if isinstance(state.get("evaluate_meta"), dict) else {}
     compose_meta = state.get("compose_meta") if isinstance(state.get("compose_meta"), dict) else {}
+    has_high_risk = any("[严重度:高]" in r for r in risks)
+    score_gate = _score_coverage_gate(
+        dimensions,
+        bundle,
+        avg=avg,
+        early_end=bool(state.get("early_end")),
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+        has_high_risk=has_high_risk,
+    )
     report = {
         "report_type": "interview",
         "interview_id": state.get("interview_id"),
@@ -1392,9 +1490,13 @@ def _final_report_with_runtime(
         "strengths": strengths,
         "risks": risks,
         "next_round_suggestions": next_round,
-        "recommendation": recommendation,
-        "recommendation_reason": f"维度均分 {avg}，按阈值规则给出 {recommendation}",
+        "recommendation": score_gate["recommendation"],
+        "recommendation_reason": score_gate["recommendation_reason"],
         "average_score": avg,
+        "average_score_label": score_gate["average_score_label"],
+        "score_status": score_gate["score_status"],
+        "score_confidence": score_gate["score_confidence"],
+        "score_coverage": score_gate["score_coverage"],
         "turn_count": int(state.get("turn_no", 0)),
         "action_history": list(state.get("action_history") or []),
         "evidence_refs": evidence_refs,
@@ -1429,14 +1531,6 @@ async def final_report_node(
     scores = list(state.get("question_scores") or [])
     vals = [float(v) for v in dimensions.values() if isinstance(v, (int, float))]
     avg = round(sum(vals) / len(vals), 2) if vals else None
-    if avg is None:
-        recommendation = "待定"
-    elif avg >= 7.0:
-        recommendation = "推荐"
-    elif avg >= 5.0:
-        recommendation = "待定"
-    else:
-        recommendation = "不推荐"
     persona_id = state.get("persona_id", "")
     snapshot = {
         "persona_id": persona_id,
@@ -1447,6 +1541,15 @@ async def final_report_node(
     strengths = [f"{r['question_id']}:{r['score']}分" for r in scores if float(r.get("score", 0)) >= 6]
     risks = [f"{r['question_id']}:{r['score']}分" for r in scores if float(r.get("score", 0)) < 6]
     unexamined = list(state.get("unexamined_items") or [])
+    score_gate = _score_coverage_gate(
+        dimensions,
+        bundle,
+        avg=avg,
+        early_end=bool(state.get("early_end")),
+        strong_threshold=None,
+        recommend_threshold=7.0,
+        pending_threshold=5.0,
+    )
     report = {
         "report_type": "interview",
         "interview_id": state.get("interview_id"),
@@ -1459,8 +1562,13 @@ async def final_report_node(
         "strengths": strengths,
         "risks": risks,
         "next_round_suggestions": ["对低分维度安排下一轮深挖"],
-        "recommendation": recommendation,
+        "recommendation": score_gate["recommendation"],
+        "recommendation_reason": score_gate["recommendation_reason"],
         "average_score": avg,
+        "average_score_label": score_gate["average_score_label"],
+        "score_status": score_gate["score_status"],
+        "score_confidence": score_gate["score_confidence"],
+        "score_coverage": score_gate["score_coverage"],
         "turn_count": int(state.get("turn_no", 0)),
         "action_history": list(state.get("action_history") or []),
         "evidence_refs": [],

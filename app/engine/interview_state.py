@@ -54,6 +54,7 @@ class InterviewState(TypedDict, total=False):
     rolling_summary: str                   # 有界滚动摘要（最近 N 条事实）
     recent_history: list[dict[str, Any]]   # 最近窗口（脱敏视图）：[{turn_no, question_id, action, answer}]
     early_end: bool                        # 候选人主动提前结束标记
+    skip_evaluation: bool                  # 仅提前结束、未附带真实回答的收尾轮不评分
 
     # ---- plan_turn / validate_turn_plan / fallback_plan 回合规划、校验与兜底 ----
     turn_plan: dict[str, Any] | None       # plan_turn 原始提案

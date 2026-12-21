@@ -987,10 +987,12 @@ class InterviewService:
         turn_no: int | None = None,
         trace_id: str = "",
         early_end: bool = False,
+        skip_evaluation: bool = False,
     ) -> InterviewResult:
         """提交一轮回答；幂等（同一 turn_no 不重复推进/不重复调用 LLM/不重复写库）。
 
         early_end=True：候选人主动提前结束面试（仍生成终评报告，未覆盖维度显式标未充分考察）。
+        skip_evaluation=True：仅用于“只结束、没有新回答”的收尾轮，避免把结束提示语当答案评分。
         """
         self._require()
         assert self._graph is not None and self.store is not None
@@ -1110,6 +1112,8 @@ class InterviewService:
             await self._await_pending_evaluations(iid)
             before_turn = int(values.get("turn_no") or 0)
             resume_value: Any = {"answer": text, "early_end": True} if early_end else text
+            if early_end and skip_evaluation:
+                resume_value["skip_evaluation"] = True
             try:
                 with step_trace_scope(trace_id):
                     result = await self._graph.ainvoke(Command(resume=resume_value), config=self._cfg(iid))

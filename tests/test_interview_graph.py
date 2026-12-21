@@ -614,3 +614,104 @@ async def test_update_state_and_evaluate_follow_plan(bundle):
     assert upd3["ending"] is True
     assert upd3["next_action"] == "end_interview"
     assert should_end({**state, **upd3}) is True
+
+# --------------------------------------------------------------------------- #
+# 9. 终评覆盖门控：只答一题/提前结束不得按首题均分给推荐
+# --------------------------------------------------------------------------- #
+def test_score_coverage_gate_blocks_sparse_or_early_end_recommendation(bundle):
+    sparse = {f"d{i:02d}": (8.0 if i <= 2 else None) for i in range(1, 12)}
+    gate = ig._score_coverage_gate(
+        sparse,
+        bundle,
+        avg=8.0,
+        early_end=False,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+    )
+    assert gate["recommendation"] == "待定"
+    assert gate["score_status"] == "insufficient_coverage"
+    assert gate["score_confidence"] == "low"
+    assert gate["average_score_label"] == "已考察维度均分"
+    assert gate["score_coverage"]["scored_dimensions"] == 2
+    assert gate["score_coverage"]["total_dimensions"] == 11
+    assert gate["score_coverage"]["sufficient_for_recommendation"] is False
+
+    early = ig._score_coverage_gate(
+        {f"d{i:02d}": 9.0 for i in range(1, 12)},
+        bundle,
+        avg=9.0,
+        early_end=True,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+    )
+    assert early["recommendation"] == "待定"
+    assert early["score_status"] == "early_end"
+    assert early["score_coverage"]["sufficient_for_recommendation"] is False
+
+    partial_high = ig._score_coverage_gate(
+        {f"d{i:02d}": (9.0 if i <= 6 else None) for i in range(1, 12)},
+        bundle,
+        avg=9.0,
+        early_end=False,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+    )
+    assert partial_high["recommendation"] == "推荐"
+    assert partial_high["score_status"] == "ok"
+    assert partial_high["score_confidence"] == "medium"
+
+    full = {f"d{i:02d}": 9.0 for i in range(1, 12)}
+    strong = ig._score_coverage_gate(
+        full,
+        bundle,
+        avg=9.0,
+        early_end=False,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+    )
+    assert strong["recommendation"] == "强烈推荐"
+    assert strong["score_confidence"] == "high"
+    risky = ig._score_coverage_gate(
+        full,
+        bundle,
+        avg=9.0,
+        early_end=False,
+        strong_threshold=8.0,
+        recommend_threshold=6.5,
+        pending_threshold=4.5,
+        has_high_risk=True,
+    )
+    assert risky["recommendation"] == "推荐"
+
+
+async def test_early_end_notice_skips_evaluation_and_reports_insufficient(bundle):
+    graph = build_interview_graph(bundle, checkpointer=InMemorySaver())
+    cfg = _cfg("iv-early-notice")
+    state = await graph.ainvoke(_init_state(interview_id="iv-early-notice"), cfg)
+    assert _interrupt_value(state)["type"] == "await_answer"
+    state = await graph.ainvoke(Command(resume=LONG_ANSWER), cfg)
+    assert len(state.get("question_scores") or []) == 1
+    state = await graph.ainvoke(
+        Command(
+            resume={
+                "answer": "候选人主动提前结束面试",
+                "early_end": True,
+                "skip_evaluation": True,
+            }
+        ),
+        cfg,
+    )
+    val = _interrupt_value(state)
+    assert val["type"] == "hr_decide"
+    assert len(state.get("question_scores") or []) == 1, "结束提示语不得被当成答案评分"
+    report = state["final_report"]
+    assert report["recommendation"] == "待定"
+    assert report["score_status"] == "early_end"
+    assert report["score_coverage"]["scored_dimensions"] == 1
+    assert report["score_coverage"]["total_dimensions"] == 2
+    assert report["score_coverage"]["sufficient_for_recommendation"] is False
+    assert "提前结束" in report["recommendation_reason"]

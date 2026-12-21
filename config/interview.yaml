@@ -36,3 +36,6 @@ hr_decide_options: [通过, 待定, 淘汰]
 
 # 未考察维度显式标记，不臆造分数
 uncovered_dimension_label: "未充分考察"
+
+# 终评推荐门控：已评分维度占比低于该阈值或候选人提前结束时，结论只给“待定”（证据不足）
+min_dimension_coverage_for_recommendation: 0.5
