@@ -620,13 +620,15 @@ class ScreeningJobManager:
         row_status = str((row or {}).get("status") or "")
         if row_status in DELIVERABLE_RUN_STATUSES:
             raise ScreeningJobExecuteError("SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
+        interrupts = (getattr(snap, "interrupts", None) or ()) if snap is not None else ()
         if has_snap:
             snap_status = str((values or {}).get("status") or "")
-            interrupts = getattr(snap, "interrupts", None) or ()
             if snap_status in DELIVERABLE_RUN_STATUSES or interrupts:
                 raise ScreeningJobExecuteError("SCREENING_EXISTS", f"申请 {app_id} 已存在运行状态")
         await self.engine.reset_thread(app_id, ver)
-        await self.store.delete_retryable_screening_run(app_id, ver)
+        await self.store.delete_retryable_screening_run(
+            app_id, ver, snapshot_has_interrupt=bool(interrupts)
+        )
 
     async def _execute_screen(self, job: dict[str, Any]) -> None:
         app_id = str(job.get("application_id") or "")

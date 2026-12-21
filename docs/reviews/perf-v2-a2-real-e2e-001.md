@@ -25,6 +25,15 @@
 - 说明：app-001 首轮创建/取消的 HTTP 响应码与毫秒数、以及重试 POST 的 202 响应与耗时，在驱动脚本中因列表索引缺陷未完整落盘；上表状态来自数据库持久化行，取消 API 的响应码/耗时与详情/列表一致性由 `app-a2e2e-002` 的实测补齐（见 §2）。
 - 本地落盘说明：`e2e_result.json` 中 `report_total=null`、`report_dimensions_count=0`、`app2_list_item=null` 系驱动脚本取错嵌套层/列表键；正确报告值取自 `summary.json`（`data.report` 嵌套层）与数据库/接口响应，不构成行为缺口。
 
+#### 证据更正与字段口径（W2 P2-1/P2-4 清尾）
+
+- 原始 `e2e_result.json` 为历史落盘证据，保持原样不重写、不伪造；其中 `report_total`/`report_dimensions_count`/`report_suggestion`/`app2_list_item` 为驱动脚本取错层级/列表键所得 null/0，**不作为验收依据**。
+- 正确口径以 `summary.json` + 隔离库 `recruit.sqlite` 交叉核对为准：报告 `total=57.9`、`dimensions=11`、`decision_suggestion=待定`；`app-a2e2e-002` 列表项 `status=cancelled`、`stage=cancelled`、`screening_job_id` 与详情一致。
+- 本地驱动/汇总脚本已修正：报告字段从 `data.report` 读取，列表从 `data.screenings` 读取，详情/列表一致性比较 `screening_job_id`；离线 fixture 验证可重算出非空 `total=57.9`、11 维、列表 `cancelled`。
+- `app-a2e2e-001` 重试 POST 的 202 与毫秒数当时未落盘：其重试产生新 job 并由 `screening_jobs` 行（`succeeded`/`done`）与 `screening_runs.awaiting_hr` 确认；202 契约由 `app-a2e2e-002` 实测（7.2ms）与自动化用例补足，不补造历史字段。
+- 本地 `summary.json` 已脱敏：`report_hard_gate.span` 移除 `quote`/`doc_id` 正文与文档标识，仅保留 `evidence_id`/`field`/位置/`sha256`/`quote_len` 等定位元数据。PII 扫描已扩展覆盖姓名、文件名/路径、邮箱、手机号、身份证样式、常见 API Key 前缀、JSON 内 Key 值及 `quote`/`doc_id` 键；负样例 fixture 能触发报错。
+- 字段口径更正：`summary.json` 原 `app1_llm_step_count=5` 已改名为 `app1_token_step_row_count=5`（“带 token 的 step 行数”），并新增 `app1_llm_call_count=7`（按 `skill` 列逗号分隔统计 LLM skill 调用次数）；文档继续按“7 次 LLM 调用 / 5 个带 token 的 step 行”表述。
+
 ### 1.2 重试运行阶段观测（`GET /api/screenings/app-a2e2e-001?run_version=1` 轮询）
 
 `resume_extract` → `match_score` → `repair` → `aggregate` → `blue_team` → `match_score`（蓝军二次复核）→ `blue_team` → `done`；连接耗时约 83.8s（重试 job 总墙钟 120s，含首个驱动脚本退出后的执行时间）。
@@ -34,7 +43,7 @@
 - 终态：`GET /api/screenings/app-a2e2e-001` → `200`，`status=awaiting_hr`、`stage=done`、`review_stage=final`；`screening_runs` 1 行：`status=awaiting_hr`、`total=57.9`、`decision_suggestion=待定`。
 - 报告：`GET /api/screenings/app-a2e2e-001/report?run_version=1` → `200`，响应 `data.report` 内 `total=57.9`、`decision_suggestion=待定`、`dimensions` 11 维（9 个 `scored`，含降级后仍为 `scored` 的 d10；d08/d09 为 `optional_missing`）、`hard_gate.status=passed`（学历等级 master ≥ 岗位 bachelor），`flags` 含 `reflection_triggered`/`reflection_unresolved`/`evidence_repair_started:d03,d10`/`evidence_downgraded:d10` 等。
 - `match_reports` 表为 0 行、`hr_decisions` 为 0 行符合当前设计（落表在 HR 决策后的持久化节点；报告内容由创建结果/图快照及 `/report` 返回）。
-- `step_runs`：**app-001 共 11 行，全部 `mode=real`**（本库合计 13 行 = app-001 11 行 + app-002 2 行）；app-001 为 7 次 LLM skill 调用（5 个带 token 的 step 行，match_draft 与首次 blue_team_reflect 各合并 2 次 skill 调用），累计 **84,177 tokens**。注：本地 `summary.json` 字段 `app1_llm_step_count=5` 实为“带 token 的 step 行数”，LLM 调用次数以 7 为准；
+- `step_runs`：**app-001 共 11 行，全部 `mode=real`**（本库合计 13 行 = app-001 11 行 + app-002 2 行）；app-001 为 7 次 LLM skill 调用（5 个带 token 的 step 行，match_draft 与首次 blue_team_reflect 各合并 2 次 skill 调用），累计 **84,177 tokens**。注：本地 `summary.json` 使用 `app1_token_step_row_count=5` 表示“带 token 的 step 行数”，`app1_llm_call_count=7` 表示 LLM 调用次数；
 
 | step 行 | skill（实际调用） | prompt_version | tokens | latency_ms | error |
 | --- | --- | --- | --- | --- | --- |
@@ -66,8 +75,7 @@
 ## 3. 脱敏与写入边界
 
 - `screening_jobs.request_json` 仅含 `job_id`/`resume_doc_id`/`trace_id` 三个键（117 字符），不含简历正文。
-- 本记录与落盘的 `e2e_result.json`/`summary.json` 中未出现简历姓名、简历文件名、简历路径或 `LLM_API_KEY` 键名；但本地 `summary.json` 的 `report_hard_gate.span.quote` 保留了 48 字符的简历证据引文及 `doc_id`（属于简历片段，仅存在本机 gitignored 的 `data/_a2_real_20261221/`，未入库、未在复评文档中输出），且未对全部服务访问日志/全部本地 JSON 字段做逐项 PII 扫描。未读取/打印 `.env` 值；真实 PDF 与隔离 SQLite/MinIO 回退对象仅留本机 `data/_a2_real_20261221/`（gitignored）。
-- 未检查项：未对全部服务访问日志做逐行 PII 扫描（仅核对了本次落盘结果、`request_json` 与已披露的本地引文边界）；未打开/打印 `.env`；未对本地 `summary.json` 做全字段敏感信息扫描。
+- 本记录与落盘的 `e2e_result.json`/`summary.json` 中未出现简历姓名、简历文件名、简历路径、API Key 值或 API Key 环境变量键名字符串；本地 `summary.json` 原 `report_hard_gate.span.quote`/`doc_id` 已在 W2 清尾中移除（仅保留 `sha256`/长度等定位元数据，文件位于本机 gitignored 的 `data/_a2_real_20261221/`，未入库、未在复评文档中输出）。仍保留未检查项：未对全部服务访问日志做逐行 PII 扫描，未打开/打印 `.env`；真实 PDF 与隔离 SQLite/MinIO 回退对象仅留本机 `data/_a2_real_20261221/`（gitignored）。
 
 ## 4. 覆盖矩阵
 

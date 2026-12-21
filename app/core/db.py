@@ -722,22 +722,48 @@ class BusinessStore:
 
     @_serialized_write
     async def delete_retryable_screening_run(
-        self, application_id: str, run_version: int = 1
+        self,
+        application_id: str,
+        run_version: int = 1,
+        *,
+        snapshot_has_interrupt: bool = False,
     ) -> bool:
         """清理可重试首筛残留的产物行（pending/error 运行行 + 同版本旧报告）。
 
-        可交付终态（awaiting_hr/completed/rejected_* 等）永不删除，返回 False 且不写库；
-        用于上一轮首筛任务 failed/cancelled 后的同 app/version 重试。
+        只有“明确可重试的失败态且无交付物”才允许删除：
+        - 运行行存在且状态仅允许 ``pending`` / ``error``；可交付终态
+          （``awaiting_hr`` / ``rejected_*`` / ``unqualified`` / ``completed`` 等）一律拒绝；
+        - 已存在 ``locked`` / ``unqualified`` 题单、HR 决策或调用方确认快照仍在
+          interrupt 时拒绝；
+        - 运行行不存在时若仍有旧报告也拒绝（无法确认其为可丢弃残留）。
+        拒绝时返回 False 且不写库、不 commit。
         """
+        app = str(application_id)
+        ver = int(run_version)
+        cur = await self._conn.execute(
+            "SELECT status FROM screening_runs WHERE application_id=? AND run_version=?",
+            (app, ver),
+        )
+        run_row = await cur.fetchone()
+        if snapshot_has_interrupt or run_row is None or str(run_row["status"]) not in ("pending", "error"):
+            return False
+        for sql in (
+            "SELECT 1 FROM question_sets WHERE application_id=? AND run_version=? "
+            "AND status IN ('locked','unqualified') LIMIT 1",
+            "SELECT 1 FROM hr_decisions WHERE application_id=? AND run_version=? LIMIT 1",
+        ):
+            cur = await self._conn.execute(sql, (app, ver))
+            if await cur.fetchone() is not None:
+                return False
         cur = await self._conn.execute(
             "DELETE FROM screening_runs WHERE application_id=? AND run_version=? "
             "AND status IN ('pending','error')",
-            (application_id, int(run_version)),
+            (app, ver),
         )
         deleted = int(cur.rowcount or 0) > 0
         await self._conn.execute(
             "DELETE FROM match_reports WHERE application_id=? AND run_version=?",
-            (application_id, int(run_version)),
+            (app, ver),
         )
         await self._conn.commit()
         return deleted

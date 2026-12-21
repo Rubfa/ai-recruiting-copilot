@@ -212,6 +212,84 @@ async def test_claim_stale_uses_attempt_cas_and_stale_list(tmp_path: Path):
         await store.close()
 
 
+async def _seed_run_and_report(store: BusinessStore, app_id: str, status: str) -> None:
+    await store.upsert_run(app_id, 1, status=status)
+    await store.save_match_report(
+        app_id,
+        1,
+        0,
+        {"total": 1.0},
+        total=1.0,
+        score_status="scored",
+    )
+
+
+async def _run_report_counts(store: BusinessStore, app_id: str) -> tuple[int, int]:
+    cur = await store._conn.execute(
+        "SELECT COUNT(*) FROM screening_runs WHERE application_id=? AND run_version=1",
+        (app_id,),
+    )
+    runs = int((await cur.fetchone())[0])
+    cur = await store._conn.execute(
+        "SELECT COUNT(*) FROM match_reports WHERE application_id=? AND run_version=1",
+        (app_id,),
+    )
+    reports = int((await cur.fetchone())[0])
+    return runs, reports
+
+
+async def test_delete_retryable_screening_run_guards_deliverables(tmp_path: Path):
+    """P2-5：仅 pending/error 且无交付物时删除；可交付终态/中断/锁版题单不删不 commit。"""
+    store = await BusinessStore.open(tmp_path / "delete-guard.sqlite")
+    try:
+        # 可交付终态（awaiting_hr）拒绝，且运行行与报告均保留
+        await _seed_run_and_report(store, "app-awaiting", "awaiting_hr")
+        assert await store.delete_retryable_screening_run("app-awaiting", 1) is False
+        assert await _run_report_counts(store, "app-awaiting") == (1, 1)
+
+        # 其余可交付终态（completed）同样拒绝
+        await _seed_run_and_report(store, "app-completed", "completed")
+        assert await store.delete_retryable_screening_run("app-completed", 1) is False
+        assert await _run_report_counts(store, "app-completed") == (1, 1)
+
+        # interrupt 由调用方快照确认：即使运行行是 error 也拒绝且不写库
+        await _seed_run_and_report(store, "app-interrupt", "error")
+        assert (
+            await store.delete_retryable_screening_run(
+                "app-interrupt", 1, snapshot_has_interrupt=True
+            )
+            is False
+        )
+        assert await _run_report_counts(store, "app-interrupt") == (1, 1)
+
+        # 已锁题单（locked）拒绝删除
+        await _seed_run_and_report(store, "app-locked", "error")
+        await store.save_question_set(
+            "app-locked",
+            1,
+            {"id": "qs-app-locked-v1", "version": 1, "status": "locked", "hash": "h-locked"},
+        )
+        assert await store.delete_retryable_screening_run("app-locked", 1) is False
+        assert await _run_report_counts(store, "app-locked") == (1, 1)
+
+        # 无运行行但残留报告：无法确认可丢弃，拒绝
+        await store.save_match_report(
+            "app-orphan", 1, 0, {"total": 2.0}, total=2.0, score_status="scored"
+        )
+        assert await store.delete_retryable_screening_run("app-orphan", 1) is False
+        assert await _run_report_counts(store, "app-orphan") == (0, 1)
+
+        # 可重试失败态（error）且无交付物：正常清理运行行与旧报告
+        await _seed_run_and_report(store, "app-error", "error")
+        assert await store.delete_retryable_screening_run("app-error", 1) is True
+        assert await _run_report_counts(store, "app-error") == (0, 0)
+
+        # 无运行行且无报告：幂等返回 False
+        assert await store.delete_retryable_screening_run("app-empty", 1) is False
+    finally:
+        await store.close()
+
+
 def test_decode_screening_job_row_tolerates_bad_json():
     row = _decode_screening_job_row(
         {
