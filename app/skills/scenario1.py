@@ -356,85 +356,150 @@ _DEGREE_EN_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 
 # 美式简历里州名缩写 MA（马萨诸塞州）不是学位 MA：常见写法包括 "Boston, MA"、"Cambridge, MA 02139"、
 # "Boston, ma"、"boston ma"、"Boston,ma"、"Bachelor of Science, MA"、裸 ", MA"；以及分号、斜杠、圆括号、
-# 连字符/破折号、句点后的 MA（"Bachelor of Science; MA"、"Bachelor of Science / MA"、
-# "Bachelor of Science (MA)"、"Bachelor of Science - MA"、"Bachelor of Science — MA"、
-# "Bachelor of Science. MA"）。逗号可带/不带空格、可多逗号、大小写不敏感；
-# 学位语境（"MA in Economics"、"I hold MA"、两学位并列 "BA, MA"）不得误剔除。
-# 通用分隔符形态单独匹配：即使前面是学位/字段词（Science/Computer Science 等）或无前置词，`MA` 也优先
-# 按州名剥离；只有前词是学位缩写（双学位并列 "BA, MA"/"B.S., MA"）时保留 MA 学位语义。
-_US_STATE_MA_SEP_RE = re.compile(
-    r"(?:(?P<before>[A-Za-z][A-Za-z.]*)[ \t]*)?"
-    r"(?P<sep>[ \t]*(?:"
-    r"(?:,[ \t]*)+"
-    r"|;[ \t]*"
-    r"|/[ \t]*"
-    r"|\([ \t]*"
-    r"|[ \t]+[-–—][ \t]*"
-    r"|\.[ \t]+"
-    r"))"
-    r"(?P<state>ma\b)(?P<close>[ \t]*\))?",
-    re.IGNORECASE,
-)
-# 前词为这些独立学位缩写时，`<缩写>, MA` 视为双学位并列（MA 为学位，不按州名剔除）。
+# 连字符/破折号、冒号、竖线、换行、不换行空格、句点后的 MA（"Bachelor of Science; MA"、
+# "Bachelor of Science / MA"、"Bachelor of Science (MA)"、"Bachelor of Science - MA"、
+# "Bachelor of Science — MA"、"Bachelor of Science. MA" 等）。大小写不敏感；
+# 学位语境（"MA in Economics"、"MA Linguistics"、"I hold MA"、两学位并列 "BA, MA"）不得误剔除。
+# 为防继续枚举分隔符造成 fail-open（如 "- MA"、"(Hons) MA"、") MA"、"\nMA"、".MA" 等），
+# 改为逐个定位裸 MA 标记，统一用“左邻语境白名单”判断是否保留；其余一律剥离 MA 及其左侧紧邻分隔符。
+_US_STATE_MA_TOKEN_RE = re.compile(r"(?<![A-Za-z])ma(?![A-Za-z])(?!\.)", re.IGNORECASE)
+# 含 MA 缩写但不含学位语义的常见词/称谓不在此匹配（ASCII 词边界），如 "Master"、"diploma"。
+# 前词为这些独立学位缩写且以逗号连接时，`<缩写>, MA` 视为双学位并列（MA 为学位，不按州名剔除）。
 _US_STATE_MA_DOUBLE_DEGREE_BEFORE = frozenset(
     {
         "ba", "bs", "bsc", "bba", "beng", "ma", "ms", "msc", "mba", "meng", "mphil", "phd", "dphil",
         "edd", "md", "jd", "llb", "llm",
     }
 )
-# 无逗号形态 "Boston MA"：城市位置出现这些词时，MA 更可能是学位而非州名（不剔除）；
-# 注意不包含 science/computer/economics 等学位字段词，避免 "Bachelor of Science MA" 被抬成硕士。
-_US_STATE_MA_SPACE_RE = re.compile(
-    r"(?P<city>[A-Za-z]{2,})(?P<sep>[ \t]+)(?P<state>ma\b)",
-    re.IGNORECASE,
-)
-_US_STATE_MA_EXCLUDE_BEFORE = frozenset(
-    {
-        "ba", "bs", "bsc", "bba", "beng", "ma", "ms", "msc", "mba", "meng", "mphil", "phd", "dphil",
-        "edd", "md", "jd", "llb", "llm",
-        "bachelor", "master", "doctor", "doctorate", "degree", "diploma",
-        "honors", "honours", "gpa", "major", "minor", "concentration", "thesis", "dissertation",
-        "graduated", "graduation", "studied", "study", "hold", "holds", "holding", "held",
-        "earned", "earn", "received", "receive", "completed", "complete", "obtained", "obtain",
-        "awarded", "award", "has", "have", "had", "with", "and", "or",
-        "the", "in", "of", "at", "from", "for", "is", "as", "an", "a",
-    }
-)
+# `BA, MA` / `B.A., MA` 等双学位并列的逗号前词匹配（只取 MA 左侧紧邻的最后一个逗号前词）。
+_US_STATE_MA_COMMA_BEFORE_RE = re.compile(r"(?:(?P<before>[A-Za-z][A-Za-z.]*)[ \t]*,[ \t]*)$")
 # MA 后紧跟这些词时是学位语境（如 "MA in Economics"、"MA degree"），不按州名剔除。
 _US_STATE_MA_AFTER = re.compile(
     r"^[ \t]*(?:in\b|degree\b|of\b|program(?:me)?\b|major\b|thesis\b|dissertation\b|studies\b)",
     re.IGNORECASE,
 )
+# MA 后直接跟这些学位领域词时视为学位语境（如 "MA Economics"、"2018. MA Linguistics"），
+# 用于避免 "2018. MA Economics" 这类年份/分隔符前缀被误当州名；不包含普通英文停用词。
+# 注意不覆盖 "Bachelor of Science MA"（Science 不在集合内，且其前为本科词），保持 strict 剥离。
+_US_STATE_MA_FIELD_WORDS = frozenset(
+    {
+        "arts", "science", "sciences", "engineering", "business", "administration",
+        "economics", "linguistics", "media", "computer", "computing", "data",
+        "mathematics", "statistics", "physics", "chemistry", "biology", "medicine",
+        "nursing", "law", "laws", "education", "finance", "accounting", "management",
+        "marketing", "psychology", "sociology", "history", "philosophy", "literature",
+        "languages", "communication", "journalism", "architecture", "design", "music",
+        "technology", "information", "cybersecurity", "intelligence", "analytics",
+        "research", "health", "policy", "international", "relations", "digital",
+        "studies", "public", "social", "work", "fine", "performing", "visual",
+    }
+)
+# MA 左侧紧邻这些学位语境动词/连接词时保留（如 "I hold MA"、"and MA"）；
+# 不含本科/硕士缩写与普通地名，避免 "B.Sc. MA"、"Bachelor of Science MA" 被误保留。
+_US_STATE_MA_DEGREE_LEFT_WORDS = frozenset(
+    {
+        "hold", "holds", "holding", "held", "earned", "earn", "received", "receive",
+        "completed", "complete", "obtained", "obtain", "awarded", "award",
+        "has", "have", "had", "with", "and", "or", "degree",
+    }
+)
+# 括号前短语含这些学历词时，括号内 MA 仍按学位缩写处理前的反例（如 "Bachelor of Science (MA)"）。
+_US_DEGREE_TITLE_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"bachelor|baccalaureate|master|doctor(?:ate|al)?|associate|diploma|"
+    r"b\.?\s?a\.?|b\.?\s?s\.?|b\.?\s?sc\.?|b\.?\s?eng\.?|bba|"
+    r"m\.?\s?a\.?|m\.?\s?s\.?|m\.?\s?sc\.?|m\.?\s?eng\.?|m\.?\s?phil\.?|mba|"
+    r"p\.?\s?h\.?\s?d\.?|d\.?\s?phil\.?|e\.?\s?d\.?\s?d\.?|md|jd|llb|llm"
+    r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def _normalize_degree_token(token: str | None) -> str:
-    """归一前词：去掉缩写中的句点（B.S.→bs）并按小写比较，仅用于双学位/排除词判断。"""
+    """归一前词：去掉缩写中的句点（B.S.→bs）并按小写比较，仅用于双学位判断。"""
     return (token or "").replace(".", "").lower()
 
 
+def _ma_in_field_parens(left: str, right: str) -> bool:
+    """判断 `MA` 是否位于字段词后的括号补充（如 "Economics (MA)"、"Digital Media (MA)"）。
+
+    仅当前置短语末词是学位领域词且短语中不含学历词/缩写时保留；
+    "Bachelor of Science (MA)"、"BS Computer Science (MA)"、"Computer Science (MA)" 中前者因含
+    Bachelor/BS 被剥离，后者保留（Computer Science 末词 Science 是领域词且无学历词）。
+    """
+    paren = re.search(r"\([ \t]*$", left)
+    if not paren or not re.match(r"^[ \t]*\)", right):
+        return False
+    # 只取同一括号前最近一段短语（行/逗号/分号等之后），避免整句前文学历词干扰。
+    before_paren = left[: paren.start()]
+    phrase = re.split(r"[,;:/|\n\r]", before_paren)[-1]
+    if _US_DEGREE_TITLE_RE.search(phrase):
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z-]*", phrase)
+    return bool(words and words[-1].lower() in _US_STATE_MA_FIELD_WORDS)
+
+
+def _ma_is_degree_context(quote: str, m: re.Match[str]) -> bool:
+    """判断裸 MA 标记是否处于学位语境（保留而非按州名剥离）。"""
+    start, end = m.start(), m.end()
+    left, right = quote[:start], quote[end:]
+    # 引文以 MA 开头（如 "MA Linguistics"、"MA in Economics"）直接视为学位语境。
+    if start == 0:
+        return True
+    # 右侧学位语境："MA in Economics"、"MA degree"、"MA Economics"、"2018. MA Linguistics"。
+    if _US_STATE_MA_AFTER.match(right):
+        return True
+    right_word = re.match(r"^[ \t]*([A-Za-z][A-Za-z-]*)", right)
+    if right_word and right_word.group(1).lower() in _US_STATE_MA_FIELD_WORDS:
+        return True
+    # 双学位并列："BA, MA"、"B.A., MA"；要求逗号前紧邻词是学历缩写（避免城市 "Boston, MA"）。
+    if left.endswith(",") or re.search(r",[ \t]*$", left):
+        comma_before = _US_STATE_MA_COMMA_BEFORE_RE.search(left)
+        if comma_before and _normalize_degree_token(comma_before.group("before")) in _US_STATE_MA_DOUBLE_DEGREE_BEFORE:
+            return True
+    # 字段词后的括号补充："Economics (MA)"、"Digital Media (MA)"、"Computer Science (MA)"。
+    if right.lstrip(" \t").startswith(")") and _ma_in_field_parens(left, right):
+        return True
+    # 学位语境动词/连接词后的裸 MA："I hold MA"、"and MA"。
+    left_word = re.search(r"([A-Za-z]+)[ \t]+$", left)
+    if left_word and left_word.group(1).lower() in _US_STATE_MA_DEGREE_LEFT_WORDS:
+        return True
+    return False
+
+
 def _strip_us_state_ma(quote: str) -> str:
-    """剔除美式州名缩写 MA（马萨诸塞州），保留城市/前置词；学位语境下的 MA 不剔除。"""
+    """剔除美式州名缩写 MA（马萨诸塞州）；学位语境下的 MA 保留。
 
-    def _replace_sep(m: re.Match[str]) -> str:
-        before = m.group("before")
-        if _normalize_degree_token(before) in _US_STATE_MA_DOUBLE_DEGREE_BEFORE:
-            return m.group(0)
-        if _US_STATE_MA_AFTER.match(quote[m.end():]):
-            return m.group(0)
-        # 剥离通用分隔符（逗号/分号/斜杠/圆括号/连字符/句点）与 MA，仅保留前置词；裸分隔符+MA 剥离为空串。
-        return before or ""
-
-    stripped = _US_STATE_MA_SEP_RE.sub(_replace_sep, quote)
-
-    def _replace_space(m: re.Match[str]) -> str:
-        city = m.group("city")
-        if _normalize_degree_token(city) in _US_STATE_MA_EXCLUDE_BEFORE:
-            return m.group(0)
-        if _US_STATE_MA_AFTER.match(stripped[m.end():]):
-            return m.group(0)
-        return city
-
-    return _US_STATE_MA_SPACE_RE.sub(_replace_space, stripped)
+    逐个扫描裸 MA 标记：学位语境按上述白名单保留，其余从该标记向左吞掉紧邻的非字母数字分隔符
+    （遇到字母数字或右括号 `)]}` 即停，避免破坏 "(Hons) MA" 的括号），并吞掉 MA 右侧紧邻的
+    右括号（处理 "(MA)"），从而一次性覆盖连字符/破折号/冒号/竖线/换行/不换行空格/句点/括号/
+    任意多逗号等变体，而非逐个枚举分隔符。
+    """
+    parts: list[str] = []
+    pos = 0
+    for m in _US_STATE_MA_TOKEN_RE.finditer(quote):
+        if _ma_is_degree_context(quote, m):
+            continue
+        start, end = m.start(), m.end()
+        # 向左吞掉分隔符，遇到字母数字（含中文等 Unicode 字母数字）或右括号停止。
+        while start > 0:
+            ch = quote[start - 1]
+            if ch.isalnum() or ch in ")]}":
+                break
+            start -= 1
+        # 向右吞掉 MA 后紧跟的空白与右括号（"(MA)" / "(MA )"），其他标点不动。
+        j = end
+        while j < len(quote) and quote[j] in " \t":
+            j += 1
+        if j < len(quote) and quote[j] == ")":
+            end = j + 1
+        if start < pos:
+            # 覆盖：保留前面已写入部分（极少数相邻标记），跳过重叠的旧分隔符。
+            start = pos
+        parts.append(quote[pos:start])
+        pos = end
+    parts.append(quote[pos:])
+    return "".join(parts)
 
 
 def _degree_quote_matches(degree: DegreeLevel, quote: str) -> bool:
