@@ -215,6 +215,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_screening_jobs_idem
 
 **生效规则**：`effective_max_tokens = min(运行时显式配置, manifest.max_tokens（若技能有 manifest）)`；无显式配置时取 manifest；无 manifest 时取全局/新增面试 purpose 配置；**显式配置 > manifest 上限时在配置加载/`config_sync` 阶段 fail-closed 报错（拒绝启动/同步），不静默截断**；`effective_model = purpose.model or 全局 model`（缺省与现状一致）；`effective_timeout` 同理。响应记录实际生效 `model/max_tokens/timeout`；若 `finish_reason=="length"` → 标 `truncated=true` 并走既有 JSON 修复/失败路径，**不静默接受不完整输出**；A1 必须补 `finish_reason=length` 测试（修复成功/修复耗尽失败两种）。
 
+> **A1 实施注记（2026-12-21）**：实际仓库中 `app/skills/manifests_scenario2/` 的 4 个面试技能也都有 `manifest.json`，均声明了 `max_tokens`（`analyze-answer 2048`、`plan-turn 1024`、`compose-reply 2048`、`evaluate-answer 4096`）；因此上述“面试技能无 manifest”的前提已过时。A1 实际行为是：阶段 1 不换模型，但 `purposes: {}` 时真实模式也会按 13 个 manifest 上限下发 `max_tokens`（不再是“零行为变化”）；真实 `.env` 验收必须跑至少 1 次筛选 + 1 轮面试并检查 `finish_reason=length` / `truncated`，未执行前记为未验收。未知 purpose key 与显式超 manifest 上限均在配置加载与 `config_sync` 阶段 fail-closed；同一次调用内重试/修复的 usage 累计记录（失败路径也保留）。
+
 **模型分层建议（需用户拍板是否允许及供应商/成本上限；阶段 1 不换模型）**
 - 保持强模型/不改口径：`match_scores`、`repair_evidence`（影响评分与证据回验）。
 - 可配置快模或降 max_tokens（阶段 2 经授权后）：`extract_profile`、`resume_extract`、`blue_team_review`、`question_gen`/`supplement_questions`、`interview_analyze_answer`、`interview_plan_turn`、`interview_compose_reply`、`interview_answer_evaluate`。注意当前真实模型已是 `deepseek-flash`，是否存在更快档位/更低价格需先由用户确认，不假定必然可换。

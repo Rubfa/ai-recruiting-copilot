@@ -51,7 +51,7 @@ Invoke-RestMethod "http://127.0.0.1:8001/api/screenings/$app" | ConvertTo-Json -
 ```
 
 验收标准：
-- 运行中 `GET /api/screenings/{app}` 返回 200（任务完成前不再 404），`data.status` 为 `pending`（或已有状态的等价非终态），并出现 `data.stage` 字段；
+- 运行中 `GET /api/screenings/{app}` 返回 200（任务完成前不再 404），`data.status` 为 `running`（或已有状态的等价非终态），并出现 `data.stage` 字段；
 - `stage` 随进度变化，例如 `extract` / `resume_extract` / `match_score` / `blue_team` / `question_gen` 等（节点/Skill 开始时更新）；
 - `GET /api/screenings/{app}/events` 的事件流中能看到 `type=stage` 事件；
 - 任务结束进入 `awaiting_hr` 后，接口行为与旧版一致（不再暴露 `stage`，进行时态字段消失）。

@@ -264,10 +264,11 @@ def test_purpose_config_above_manifest_fails_closed_on_validation_and_runtime() 
     unknown = resolve_llm_budget("custom_purpose", {"purposes": {}})
     assert unknown.max_tokens is None and unknown.manifest_max_tokens is None
     assert unknown.model is None and unknown.timeout_seconds is None
-    configured = resolve_llm_budget(
-        "custom_purpose", {"purposes": {"custom_purpose": {"max_tokens": 1234}}}
-    )
-    assert configured.max_tokens == 1234
+    # 显式配置未知 purpose（拼写错误）时必须 fail-closed，不得静默不生效
+    with pytest.raises(LLMConfigError):
+        resolve_llm_budget(
+            "custom_purpose", {"purposes": {"custom_purpose": {"max_tokens": 1234}}}
+        )
     assert (
         resolve_llm_budget(
             "resume_extract", {"purposes": {"resume_extract": {"max_tokens": 4096}}}

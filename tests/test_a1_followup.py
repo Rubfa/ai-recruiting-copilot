@@ -76,6 +76,14 @@ def _req(**kwargs: Any):
     return LLMRequest(**base)
 
 
+def test_resolve_llm_budget_rejects_explicit_unknown_purpose() -> None:
+    # 空配置下未知 purpose 仍回退未设置（兼容未来/临时 purpose），但显式写在 purposes 中必须拒绝
+    assert resolve_llm_budget("resume_extrcat", {"purposes": {}}).max_tokens is None
+    with pytest.raises(LLMConfigError) as ei:
+        resolve_llm_budget("resume_extrcat", {"purposes": {"resume_extrcat": {"max_tokens": 1024}}})
+    assert "未知 purpose" in str(ei.value) and "resume_extrcat" in str(ei.value)
+
+
 def test_validate_llm_purposes_rejects_unknown_purpose_typo() -> None:
     with pytest.raises(LLMConfigError) as ei:
         validate_llm_purposes({"resume_extrcat": {"model": "fast-model"}})
