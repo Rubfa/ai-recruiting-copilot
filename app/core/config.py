@@ -25,6 +25,7 @@ from typing import Any
 import yaml
 
 from app.core.immutable import deep_freeze
+from app.core.llm_budget import LLMConfigError, load_manifest_max_tokens, validate_llm_purposes
 from app.core.redaction import find_secret_fields, redact_text
 from app.domain.models import ConfigSnapshot
 
@@ -457,6 +458,15 @@ def validate_settings_config(cfg: dict[str, Any]) -> None:
     _require_int(
         llm.get("json_repair_max", 0), "llm.json_repair_max", minimum=0, maximum=2
     )
+    # A1：per-purpose 预算配置（非密钥）；显式 max_tokens 超过 manifest 上限时 fail-closed
+    try:
+        validate_llm_purposes(
+            llm.get("purposes"),
+            manifest_limits=load_manifest_max_tokens(),
+            prefix="llm.purposes",
+        )
+    except LLMConfigError as exc:
+        raise ConfigError(str(exc)) from exc
     storage = _require_mapping(cfg, "storage", "settings.yaml")
     for key in ("business_db", "checkpoints_db", "local_objects"):
         val = storage.get(key)

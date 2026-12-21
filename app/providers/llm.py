@@ -29,11 +29,15 @@ class ProviderConfigError(ValueError):
 class LLMProviderError(RuntimeError):
     """LLM 调用 / 输出解析失败。"""
 
-    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, code: str, message: str, *, retryable: bool = False, truncated: bool = False
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
+        # A1：finish_reason == "length" 的截断失败显式标记，供 SkillMeta/step_runs 记录 truncated=true
+        self.truncated = bool(truncated)
 
 
 @dataclass
@@ -45,12 +49,16 @@ class LLMRequest:
     - input_data：结构化输入（Mock 的唯一输入来源；真实模式下与 messages 同源）。
     - messages：真实模式发送的对话消息（system + user）。
     - expected_keys：真实模式期望 JSON 顶层必须包含的字段；缺失触发修复重试，仍缺则 LLM_BAD_SCHEMA。
+    - model / max_tokens / timeout_seconds：A1 新增的可选覆盖；None 表示使用 Provider 全局默认。
     """
 
     purpose: str
     input_data: dict[str, Any] = field(default_factory=dict)
     messages: list[dict[str, str]] = field(default_factory=list)
     expected_keys: list[str] = field(default_factory=list)
+    model: str | None = None
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
 
 
 @dataclass
@@ -60,6 +68,11 @@ class LLMResponse:
     tokens: int = 0
     mode: LLMMode = LLMMode.MOCK
     repaired: bool = False
+    # A1：分项 usage 与 finish_reason（无 usage 时为 None / 空串，兼容 Mock 与旧断言）
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    finish_reason: str = ""
+    truncated: bool = False
 
 
 @runtime_checkable
@@ -139,30 +152,59 @@ class OpenAICompatibleProvider:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
 
-    def _build_body(self, messages: list[dict[str, str]]) -> dict[str, Any]:
-        return {
-            "model": self.model,
+    def _build_body(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """构造 Chat Completions 请求体；max_tokens 仅在为合法正整数时下发。"""
+        body: dict[str, Any] = {
+            "model": model.strip() if isinstance(model, str) and model.strip() else self.model,
             "messages": messages,
             "temperature": 0,
             "response_format": {"type": "json_object"},
         }
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+            body["max_tokens"] = int(max_tokens)
+        return body
 
-    async def _post(self, messages: list[dict[str, str]]) -> tuple[str, str, int]:
-        """发送一次请求，返回 (content, model, tokens)；HTTP/网络错误映射为结构化错误。"""
+    async def _post(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[str, str, int, int | None, int | None, str]:
+        """发送一次请求，返回 (content, model, total_tokens, prompt_tokens, completion_tokens, finish_reason)。"""
         url = f"{self.base_url}/chat/completions"
-        body = self._build_body(messages)
+        body = self._build_body(messages, model=model, max_tokens=max_tokens)
+        effective_timeout = self.timeout_seconds
+        if (
+            isinstance(timeout_seconds, (int, float))
+            and not isinstance(timeout_seconds, bool)
+            and float(timeout_seconds) > 0
+        ):
+            effective_timeout = float(timeout_seconds)
         try:
             if self._injected_client is not None:
-                resp = await self._injected_client.post(url, headers=self._headers(), json=body)
+                if timeout_seconds is not None:
+                    resp = await self._injected_client.post(
+                        url, headers=self._headers(), json=body, timeout=effective_timeout
+                    )
+                else:
+                    resp = await self._injected_client.post(url, headers=self._headers(), json=body)
             else:
                 async with httpx.AsyncClient(
-                    timeout=self.timeout_seconds, transport=self._transport
+                    timeout=effective_timeout, transport=self._transport
                 ) as client:
                     resp = await client.post(url, headers=self._headers(), json=body)
         except httpx.TimeoutException as exc:
             raise LLMProviderError(
                 "LLM_TIMEOUT",
-                f"LLM 请求超时（{self.timeout_seconds}s）: {type(exc).__name__}",
+                f"LLM 请求超时（{effective_timeout}s）: {type(exc).__name__}",
                 retryable=True,
             ) from exc
         except httpx.HTTPError as exc:
@@ -180,10 +222,24 @@ class OpenAICompatibleProvider:
             )
         try:
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            choice0 = data["choices"][0]
+            content = choice0["message"]["content"]
             usage = data.get("usage") or {}
-            model_name = str(data.get("model") or self.model)
+            model_name = str(data.get("model") or body.get("model") or self.model)
             tokens = int(usage.get("total_tokens") or 0)
+            raw_prompt_tokens = usage.get("prompt_tokens")
+            raw_completion_tokens = usage.get("completion_tokens")
+            prompt_tokens = (
+                int(raw_prompt_tokens)
+                if raw_prompt_tokens is not None and not isinstance(raw_prompt_tokens, bool)
+                else None
+            )
+            completion_tokens = (
+                int(raw_completion_tokens)
+                if raw_completion_tokens is not None and not isinstance(raw_completion_tokens, bool)
+                else None
+            )
+            finish_reason = str(choice0.get("finish_reason") or "")
         except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise LLMProviderError(
                 "LLM_BAD_RESPONSE",
@@ -192,7 +248,7 @@ class OpenAICompatibleProvider:
             ) from exc
         if not isinstance(content, str) or not content.strip():
             raise LLMProviderError("LLM_EMPTY_OUTPUT", "LLM 返回空内容", retryable=True)
-        return content, model_name, tokens
+        return content, model_name, tokens, prompt_tokens, completion_tokens, finish_reason
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         messages: list[dict[str, str]] = [
@@ -206,7 +262,19 @@ class OpenAICompatibleProvider:
         repair_used = 0
         while True:
             try:
-                content, model_name, tokens = await self._post(messages)
+                (
+                    content,
+                    model_name,
+                    tokens,
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason,
+                ) = await self._post(
+                    messages,
+                    model=request.model,
+                    max_tokens=request.max_tokens,
+                    timeout_seconds=request.timeout_seconds,
+                )
             except LLMProviderError as exc:
                 # 仅可重试错误按 max_retries 重试；401/403 等立即显式失败
                 if exc.retryable and http_attempt < self.max_retries:
@@ -215,21 +283,30 @@ class OpenAICompatibleProvider:
                 raise
 
             err: LLMProviderError | None = None
-            try:
-                parsed = json.loads(content)
-            except (json.JSONDecodeError, TypeError):
-                err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是合法 JSON", retryable=True)
+            if finish_reason == "length":
+                # A1：截断输出不静默接受；按可重试错误走既有 JSON 修复/失败路径
+                err = LLMProviderError(
+                    "LLM_TRUNCATED",
+                    f"LLM 输出因 max_tokens 截断（finish_reason=length，max_tokens={request.max_tokens}）",
+                    retryable=True,
+                    truncated=True,
+                )
             else:
-                if not isinstance(parsed, dict):
-                    err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是 JSON 对象", retryable=True)
+                try:
+                    parsed = json.loads(content)
+                except (json.JSONDecodeError, TypeError):
+                    err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是合法 JSON", retryable=True)
                 else:
-                    missing = [k for k in request.expected_keys if k not in parsed]
-                    if missing:
-                        err = LLMProviderError(
-                            "LLM_BAD_SCHEMA",
-                            f"LLM 输出缺少必需字段: {', '.join(missing)}",
-                            retryable=True,
-                        )
+                    if not isinstance(parsed, dict):
+                        err = LLMProviderError("LLM_BAD_JSON", "LLM 输出不是 JSON 对象", retryable=True)
+                    else:
+                        missing = [k for k in request.expected_keys if k not in parsed]
+                        if missing:
+                            err = LLMProviderError(
+                                "LLM_BAD_SCHEMA",
+                                f"LLM 输出缺少必需字段: {', '.join(missing)}",
+                                retryable=True,
+                            )
 
             if err is None:
                 return LLMResponse(
@@ -238,13 +315,22 @@ class OpenAICompatibleProvider:
                     tokens=tokens,
                     mode=self.mode,
                     repaired=repair_used > 0,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    finish_reason=finish_reason,
+                    truncated=False,
                 )
 
-            # 非 JSON / 缺字段 → 携带修复指令重试（≤ json_repair_max）；仍失败则显式抛错
+            # 非 JSON / 缺字段 / 截断 → 携带修复指令重试（≤ json_repair_max）；仍失败则显式抛错
             if repair_used >= self.json_repair_max:
                 raise err
             repair_used += 1
-            if err.code == "LLM_BAD_SCHEMA" and request.expected_keys:
+            if err.code == "LLM_TRUNCATED":
+                repair_hint = (
+                    "上一次输出因达到 max_tokens 上限被截断（finish_reason=length），不是完整 JSON。"
+                    "请只输出一个合法、完整的 JSON 对象，不要输出 Markdown 代码围栏、解释文字或额外内容。"
+                )
+            elif err.code == "LLM_BAD_SCHEMA" and request.expected_keys:
                 repair_hint = (
                     f"上一次输出无法通过 JSON 校验（{err.code}: {err.message}）。"
                     f"请只输出一个合法 JSON 对象，且顶层必须包含字段：{', '.join(request.expected_keys)}；"

@@ -1669,6 +1669,7 @@ def manifest_to_spec(manifest: SkillManifest, handler: SkillHandler) -> SkillSpe
         input_schema=manifest.input_schema,
         output_schema=manifest.output_schema,
         asset_sha256=manifest.asset_sha256,
+        max_tokens=manifest.max_tokens,
     )
 
 

@@ -44,6 +44,7 @@ from app.core.object_store import (
 from app.core.error_summary import summarize_run_error
 from app.core.redaction import redact_text
 from app.core.settings import Settings, load_settings
+from app.core.stage_tracker import get_stage, is_running_stage
 from app.domain.enums import DegreeLevel, DocumentKind, HRDecision, RerunFrom
 from app.domain.models import JobSpec
 from app.engine.interview_service import (
@@ -1186,8 +1187,28 @@ def create_app(
         snap = await engine.get_snapshot(application_id, run_version)
         row = await store.get_run(application_id, run_version)
         view = _snapshot_view(application_id, run_version, snap, _decode_run_row(dict(row)) if row else None)
+        stage_info = get_stage(application_id, run_version)
         if view is None:
+            if is_running_stage(stage_info):
+                return _ok(
+                    request,
+                    {
+                        "application_id": application_id,
+                        "run_version": int(run_version),
+                        "status": "running",
+                        "stage": stage_info.get("stage") or "",
+                        "stage_state": stage_info.get("state") or "",
+                        "stage_updated_at": stage_info.get("updated_at") or "",
+                        "interrupted": False,
+                        "interrupt": None,
+                    },
+                )
             raise ApiError(404, "SCREENING_NOT_FOUND", f"申请 {application_id} v{run_version} 不存在")
+        if is_running_stage(stage_info):
+            view = dict(view)
+            view["stage"] = stage_info.get("stage") or ""
+            view["stage_state"] = stage_info.get("state") or ""
+            view["stage_updated_at"] = stage_info.get("updated_at") or ""
         return _ok(request, view)
 
     @application.get("/api/screenings/{application_id}/report")
@@ -1252,7 +1273,8 @@ def create_app(
         )
         snap = await engine.get_snapshot(application_id, current_ver)
         snap_view = _snapshot_view(application_id, current_ver, snap, None)
-        if not runs and snap_view is None:
+        stage_info = get_stage(application_id, current_ver)
+        if not runs and snap_view is None and not is_running_stage(stage_info):
             raise ApiError(404, "SCREENING_NOT_FOUND", f"申请 {application_id} v{current_ver} 不存在")
 
         events: list[dict[str, Any]] = []
@@ -1317,12 +1339,25 @@ def create_app(
                     "current": True,
                 }
             )
+        if is_running_stage(stage_info):
+            events.append(
+                {
+                    "type": "stage",
+                    "run_version": current_ver,
+                    "stage": stage_info.get("stage") or "",
+                    "state": stage_info.get("state") or "",
+                    "created_at": stage_info.get("updated_at") or "",
+                    "updated_at": stage_info.get("updated_at") or "",
+                }
+            )
         events.sort(key=lambda e: str(e.get("created_at") or ""))
         for seq, ev in enumerate(events, start=1):
             ev["seq"] = seq
         latest_status = snap_view.get("status") if snap_view else None
         if latest_status is None and runs:
             latest_status = max(runs, key=lambda r: int(r.get("run_version") or 1)).get("status")
+        if latest_status is None and is_running_stage(stage_info):
+            latest_status = "running"
         return _ok(
             request,
             {

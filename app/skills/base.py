@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from app.core.config import ConfigBundle
+from app.core.llm_budget import LLMConfigError, resolve_llm_budget
+from app.core.stage_tracker import report_stage, skill_stage_name
 from app.domain.models import SkillError, SkillMeta, SkillResult
 from app.providers.llm import LLMProvider, LLMProviderError
 from app.skills.manifest import validate_payload
@@ -59,6 +61,11 @@ class SkillContext:
     audit_sink: list[dict[str, Any]] | None = None
     # 当前 manifest 期望的 prompt_version（handler 渲染结果不一致时 fail-closed）
     expected_prompt_version: str = ""
+    # A1：当前调用 skill 名与 manifest 声明的 max_tokens 上限（由 SkillRegistry.invoke 设置）
+    skill_name: str = ""
+    skill_max_tokens: int | None = None
+    # A1：本次 invoke 内每次 LLM 调用的审计记录（purpose/model/max_tokens/usage/finish_reason）
+    llm_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -86,6 +93,8 @@ class SkillSpec:
     input_schema: dict[str, Any] = field(default_factory=dict)
     output_schema: dict[str, Any] = field(default_factory=dict)
     asset_sha256: str = ""
+    # A1：manifest 声明的 max_tokens 输出上限（0 表示无 manifest 声明）
+    max_tokens: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -104,7 +113,42 @@ async def call_llm_json(
     user_prompt: str,
     input_data: dict[str, Any],
 ) -> tuple[dict[str, Any], int, str]:
-    """调用注入的 LLMProvider 并解析为 JSON 对象（失败映射为 SkillExecutionError）。"""
+    """调用注入的 LLMProvider 并解析为 JSON 对象（失败映射为 SkillExecutionError）。
+
+    A1：按 purpose 解析生效预算（manifest max_tokens / settings.yaml llm.purposes / 全局默认），
+    并把请求/响应的 model、max_tokens、usage、finish_reason 记入 ctx.llm_calls 供审计与 step_runs。
+    """
+    llm_cfg: dict[str, Any] | None = None
+    bundle = getattr(ctx, "bundle", None)
+    if bundle is not None and isinstance(getattr(bundle, "settings", None), dict):
+        raw_llm = bundle.settings.get("llm")
+        if isinstance(raw_llm, dict):
+            llm_cfg = raw_llm
+    try:
+        budget = resolve_llm_budget(
+            purpose,
+            llm_cfg,
+            manifest_max_tokens=getattr(ctx, "skill_max_tokens", None),
+        )
+    except LLMConfigError as exc:
+        raise SkillExecutionError("LLM_CONFIG_ERROR", str(exc), retryable=False) from exc
+
+    call_record: dict[str, Any] = {
+        "purpose": purpose,
+        "model": budget.model or "",
+        "max_tokens": budget.max_tokens,
+        "timeout_seconds": budget.timeout_seconds,
+        "tokens": 0,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "finish_reason": "",
+        "truncated": False,
+        "error_code": "",
+    }
+    calls = getattr(ctx, "llm_calls", None)
+    if isinstance(calls, list):
+        calls.append(call_record)
+
     request = {
         "purpose": purpose,
         "input_data": input_data,
@@ -112,18 +156,39 @@ async def call_llm_json(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        "model": budget.model,
+        "max_tokens": budget.max_tokens,
+        "timeout_seconds": budget.timeout_seconds,
     }
     try:
         from app.providers.llm import LLMRequest
 
         resp = await ctx.provider.complete(LLMRequest(**request))
     except LLMProviderError as exc:
+        call_record["error_code"] = exc.code
+        call_record["truncated"] = bool(getattr(exc, "truncated", False))
+        if call_record["truncated"]:
+            call_record["finish_reason"] = "length"
         raise SkillExecutionError(
-            exc.code, exc.message, retryable=exc.retryable
+            exc.code,
+            exc.message,
+            retryable=exc.retryable,
+            tokens=int(call_record.get("tokens") or 0),
         ) from exc
+    call_record.update(
+        {
+            "model": str(resp.model or call_record.get("model") or ""),
+            "tokens": int(resp.tokens),
+            "prompt_tokens": resp.prompt_tokens,
+            "completion_tokens": resp.completion_tokens,
+            "finish_reason": str(resp.finish_reason or ""),
+            "truncated": bool(resp.truncated),
+        }
+    )
     try:
         parsed = json.loads(resp.content)
     except (json.JSONDecodeError, TypeError) as exc:
+        call_record["error_code"] = "LLM_BAD_JSON"
         raise SkillExecutionError(
             "LLM_BAD_JSON",
             f"LLM 输出不是合法 JSON: {str(exc)[:160]}",
@@ -132,6 +197,7 @@ async def call_llm_json(
             model=str(resp.model),
         ) from exc
     if not isinstance(parsed, dict):
+        call_record["error_code"] = "LLM_BAD_SCHEMA"
         raise SkillExecutionError(
             "LLM_BAD_SCHEMA",
             "LLM 输出 JSON 顶层必须是对象",
@@ -213,6 +279,7 @@ class SkillRegistry:
         """
         started = time.perf_counter()
         self.call_log.append(name)
+        call_start = len(ctx.llm_calls) if isinstance(ctx.llm_calls, list) else 0
 
         def _emit(meta: SkillMeta, *, ok: bool, error: SkillError | None = None) -> None:
             sink = ctx.audit_sink
@@ -226,6 +293,36 @@ class SkillRegistry:
                     }
                 )
 
+        def _llm_summary(start_idx: int) -> dict[str, Any]:
+            """聚合本次 invoke 的 LLM 调用审计记录（无调用时返回空默认值）。"""
+            calls = ctx.llm_calls[start_idx:] if isinstance(ctx.llm_calls, list) else []
+            prompt_values = [c.get("prompt_tokens") for c in calls if c.get("prompt_tokens") is not None]
+            completion_values = [
+                c.get("completion_tokens") for c in calls if c.get("completion_tokens") is not None
+            ]
+            finish_values = [str(c.get("finish_reason") or "") for c in calls if c.get("finish_reason")]
+            last_model = ""
+            last_max_tokens: int | None = None
+            total_tokens = 0
+            for call in calls:
+                if call.get("model"):
+                    last_model = str(call["model"])
+                if call.get("max_tokens") is not None:
+                    last_max_tokens = int(call["max_tokens"])
+                try:
+                    total_tokens += int(call.get("tokens") or 0)
+                except (TypeError, ValueError):
+                    pass
+            return {
+                "prompt_tokens": sum(int(v) for v in prompt_values) if prompt_values else None,
+                "completion_tokens": sum(int(v) for v in completion_values) if completion_values else None,
+                "max_tokens": last_max_tokens,
+                "finish_reason": finish_values[-1] if finish_values else "",
+                "truncated": any(bool(c.get("truncated")) for c in calls),
+                "model": last_model,
+                "tokens": total_tokens,
+            }
+
         def _meta(
             spec: SkillSpec | None,
             *,
@@ -234,16 +331,24 @@ class SkillRegistry:
             pv: str = "",
             ph: str = "",
         ) -> SkillMeta:
+            summary = _llm_summary(call_start)
+            effective_tokens = int(tokens) if tokens else int(summary.get("tokens") or 0)
+            effective_model = model or str(summary.get("model") or "")
             return SkillMeta(
                 skill=name,
                 skill_version=skill_version or (spec.version if spec else ""),
                 prompt_version=pv or (spec.prompt_version if spec else ""),
                 prompt_hash=ph,
-                model=model or f"{ctx.provider.mode.value}:{ctx.provider.model}",
+                model=effective_model or f"{ctx.provider.mode.value}:{ctx.provider.model}",
                 mode=ctx.provider.mode.value,
                 latency_ms=round((time.perf_counter() - started) * 1000.0, 3),
-                tokens=tokens,
+                tokens=effective_tokens,
                 asset_sha256=(spec.asset_sha256 if spec else ""),
+                prompt_tokens=summary.get("prompt_tokens"),
+                completion_tokens=summary.get("completion_tokens"),
+                max_tokens=summary.get("max_tokens"),
+                finish_reason=str(summary.get("finish_reason") or ""),
+                truncated=bool(summary.get("truncated")),
             )
 
         def _fail(
@@ -283,10 +388,18 @@ class SkillRegistry:
                 )
         # 把 manifest 期望的 prompt_version 交给 handler：模板渲染结果与 manifest 不一致时 fail-closed
         prev_expected = ctx.expected_prompt_version
+        prev_skill_name = ctx.skill_name
+        prev_skill_max = ctx.skill_max_tokens
         ctx.expected_prompt_version = spec.prompt_version or ""
+        ctx.skill_name = name
+        ctx.skill_max_tokens = spec.max_tokens if spec.max_tokens > 0 else None
+        stage = skill_stage_name(name)
+        report_stage(stage, phase="start")
+        handler_phase = "end"
         try:
             outcome = await spec.handler(payload, ctx)
         except SkillExecutionError as exc:
+            handler_phase = "error"
             return _fail(
                 spec,
                 SkillError(
@@ -301,8 +414,10 @@ class SkillRegistry:
                 ph=exc.prompt_hash,
             )
         except LLMProviderError as exc:
+            handler_phase = "error"
             return _fail(spec, SkillError(code=exc.code, message=exc.message, retryable=exc.retryable))
         except Exception as exc:  # noqa: BLE001 - 统一返回协议：内部错误也必须结构化
+            handler_phase = "error"
             return _fail(
                 spec,
                 SkillError(
@@ -313,9 +428,13 @@ class SkillRegistry:
             )
         finally:
             ctx.expected_prompt_version = prev_expected
+            ctx.skill_name = prev_skill_name
+            ctx.skill_max_tokens = prev_skill_max
+            report_stage(stage, phase=handler_phase)
         if spec.output_schema:
             output_errors = validate_payload(spec.output_schema, outcome.data)
             if output_errors:
+                report_stage(stage, phase="error")
                 return _fail(
                     spec,
                     SkillError(

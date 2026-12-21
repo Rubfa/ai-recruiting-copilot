@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 
 from app.core.redaction import redact_text
+from app.core.stage_tracker import node_stage_name, report_stage
 from app.domain.models import utc_now_iso
 from app.core.error_summary import sanitize_schema_feedback
 
@@ -419,6 +421,12 @@ def _summarize_skills(audit: list[dict[str, Any]] | None) -> list[dict[str, Any]
                 "tokens": int(meta.get("tokens") or 0),
                 "latency_ms": float(meta.get("latency_ms") or 0.0),
                 "asset_sha256": str(meta.get("asset_sha256") or ""),
+                # A1：LLM 预算与 usage 明细（无 usage 时为 null / 空串，保留旧 run 兼容）
+                "prompt_tokens": meta.get("prompt_tokens"),
+                "completion_tokens": meta.get("completion_tokens"),
+                "max_tokens": meta.get("max_tokens"),
+                "finish_reason": str(meta.get("finish_reason") or ""),
+                "truncated": bool(meta.get("truncated") or False),
             }
         )
     return out
@@ -493,12 +501,19 @@ def wrap_node_with_recorder(
         result: Any = None
         error_text = ""
         interrupted = False
+        cancelled = False
+        stage = node_stage_name(node_name)
+        report_stage(stage, phase="start")
         try:
             result = await node_fn(state)
         except GraphInterrupt:
             # interrupt 是 LangGraph 控制流异常：记录后原样抛出，不算业务失败
             interrupted = True
             error_text = "interrupted"
+            raise
+        except asyncio.CancelledError:
+            cancelled = True
+            error_text = "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001 - 记录后原样抛出，不吞异常
             error_text = _redact_short(f"{type(exc).__name__}: {exc}", 500)
@@ -571,6 +586,16 @@ def wrap_node_with_recorder(
                 "mode": str(meta.get("mode") or default_mode or "mock"),
                 "created_at": utc_now_iso(),
             }
+            # A1：节点终态同步到内存阶段跟踪器（等待 HR 用 interrupt；取消/异常不伪装成完成）
+            if interrupted:
+                stage_phase = "interrupt"
+            elif cancelled:
+                stage_phase = "cancelled"
+            elif error_text:
+                stage_phase = "error"
+            else:
+                stage_phase = "end"
+            report_stage(stage, phase=stage_phase)
             # 记录失败不得覆盖/吞掉节点原始异常：仅告警（脱敏）
             if store is not None:
                 try:

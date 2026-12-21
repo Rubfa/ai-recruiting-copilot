@@ -27,6 +27,7 @@ from app.domain.enums import RunStatus
 from app.domain.models import JobSpec
 from app.engine.graph import EngineDeps, build_screening_graph
 from app.engine.step_recorder import step_trace_scope
+from app.core.stage_tracker import stage_scope
 from app.providers.llm import LLMProvider, create_provider
 from app.skills import SkillRegistry, build_registry
 
@@ -316,7 +317,7 @@ class ScreeningEngine:
             "status": RunStatus.PENDING.value,
             "error": None,
         }
-        with step_trace_scope(trace_id):
+        with step_trace_scope(trace_id), stage_scope(application_id, run_version):
             result = await self._graph.ainvoke(init, config=self._cfg(application_id, run_version))
         return self._to_result(tid, result)
 
@@ -374,7 +375,7 @@ class ScreeningEngine:
             )
         if not interrupts:
             raise RuntimeError(f"线程 {tid} 当前不处于可恢复的中断点（可能已完成）")
-        with step_trace_scope(trace_id):
+        with step_trace_scope(trace_id), stage_scope(application_id, run_version):
             result = await self._graph.ainvoke(
                 Command(resume=resume_payload),
                 config=self._cfg(application_id, run_version),
@@ -404,7 +405,7 @@ class ScreeningEngine:
                 )
             async with self.run_guard(application_id, new_ver):
                 seed = self._rerun_seed(application_id, new_ver, new_tid, tid, {**values, **res.state})
-                with step_trace_scope(trace_id):
+                with step_trace_scope(trace_id), stage_scope(application_id, new_ver):
                     result2 = await self._graph.ainvoke(seed, config=self._cfg(application_id, new_ver))
                 return self._to_result(new_tid, result2)
         return res

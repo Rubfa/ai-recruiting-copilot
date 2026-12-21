@@ -8,6 +8,17 @@ llm:
   timeout_seconds: 60
   max_retries: 2
   json_repair_max: 2           # M1 接入：schema 违规修复 <=2 次
+  # A1：按 purpose 的运行时预算覆盖（非密钥；默认留空 = 不改变全局模型/超时与 manifest 上限）
+  # - model：覆盖该 purpose 的模型名；缺省回退全局 LLM_MODEL（阶段 1 默认不换模型）
+  # - max_tokens：不得超过对应 manifest 声明的 max_tokens（超限在 load_config/config_sync fail-closed）；
+  #   未配置时默认取 manifest 声明值（如 resume_extract 8192 / match_scores 2048）
+  # - timeout_seconds：覆盖该 purpose 的 LLM 请求超时；缺省回退全局 llm.timeout_seconds
+  # 示例（阶段 2 经用户授权后再填）：
+  # purposes:
+  #   resume_extract:
+  #     timeout_seconds: 90
+  #     max_tokens: 8192
+  purposes: {}
 
 storage:
   business_db: "data/recruit.sqlite"        # env DATABASE_URL 可覆盖

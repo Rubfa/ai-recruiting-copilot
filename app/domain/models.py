@@ -449,6 +449,12 @@ class SkillMeta(BaseModel):
     tokens: int = 0
     # 证据 v2：代码资产（如简历模板 JSON）的 sha256，空表示该 skill 不使用代码资产
     asset_sha256: str = ""
+    # A1：LLM 预算与 usage 明细（无 usage 时写 null，不伪造 0）
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    max_tokens: int | None = None
+    finish_reason: str = ""
+    truncated: bool = False
 
 
 class SkillResult(BaseModel):
